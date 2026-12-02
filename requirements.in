@@ -5,7 +5,7 @@
 # SSH/SFTP tools; the 3.x -> 5.x bump was live-tested against a real device
 # and on the Pi deployment.
 fastapi==0.162.0
-uvicorn[standard]==0.54.0
+uvicorn[standard]==0.55.0
 paramiko==5.1.0
 httpx==0.28.1
 argon2-cffi==25.1.0
