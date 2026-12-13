@@ -96,6 +96,10 @@
       var(--bg);
   }
 
+  /* applyTheme sets this class for the moment of a theme swap, so every
+     element changes color at once instead of fading through its transition */
+  body.no-transitions *, body.no-transitions *::before, body.no-transitions *::after { transition:none !important; }
+
   /* ---- app grid ---- */
   .app {
     display: grid;
@@ -718,7 +722,12 @@ let currentTheme = "dark";
 const LIVE_TERMINALS = new Map(); // device_id -> the one current, view-only terminal box
 function applyTheme(theme){
   currentTheme = (theme === "light") ? "light" : "dark";
+  // Transitions are off during the swap. Reading offsetHeight makes the
+  // browser apply the new colors before they are switched back on.
+  document.body.classList.add("no-transitions");
   document.body.classList.toggle("light", currentTheme === "light");
+  void document.body.offsetHeight;
+  document.body.classList.remove("no-transitions");
   LIVE_TERMINALS.forEach(updateTerminalTheme);
 }
 function toggleTheme(){
