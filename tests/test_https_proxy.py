@@ -847,6 +847,25 @@ if remove_dashboard_ufw_rules; then exit 10; fi
     assert "deleted-3" not in result.stdout
 
 
+def test_uninstall_ufw_lookup_failure_is_reported_and_deletes_nothing() -> None:
+    result = _run_uninstall(
+        r'''
+ufw() {
+    if [ "$1" = status ]; then
+        printf '[ 2] 443/tcp ALLOW IN Anywhere # Simple Network Dashboard HTTPS\n'
+        return 1
+    fi
+    printf 'deleted-%s\n' "$3"
+}
+if remove_dashboard_ufw_rules; then exit 10; fi
+'''
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "could not read the firewall rules" in result.stdout
+    assert "deleted-" not in result.stdout
+
+
 def test_uninstall_refuses_bare_dashboard_import() -> None:
     result = _run_uninstall(
         r'''

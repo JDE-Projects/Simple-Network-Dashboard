@@ -294,12 +294,18 @@ remove_dashboard_caddy() {
 }
 
 remove_dashboard_ufw_rules() {
-    local rule_numbers
+    local numbered rule_numbers
 
     command -v ufw &>/dev/null || return 0
-    rule_numbers=$(ufw status numbered 2>/dev/null | awk -v comment="$UFW_COMMENT" '
+    # Read the rules on their own first: a failed lookup must stop the
+    # uninstall, not read as "no dashboard rules to remove".
+    if ! numbered=$(ufw status numbered 2>/dev/null); then
+        echo "Error: could not read the firewall rules to find the dashboard HTTPS rule."
+        return 1
+    fi
+    rule_numbers=$(awk -v comment="$UFW_COMMENT" '
         $0 ~ ("# " comment "[[:space:]]*$") { line=$0; sub(/^[[:space:]]*\[/, "", line); sub(/\].*/, "", line); gsub(/^[[:space:]]+|[[:space:]]+$/, "", line); print line }
-    ' | sort -rn) || return 1
+    ' <<< "$numbered" | sort -rn) || return 1
     while IFS= read -r rule; do
         [ -n "$rule" ] || continue
         ufw --force delete "$rule" || return 1
