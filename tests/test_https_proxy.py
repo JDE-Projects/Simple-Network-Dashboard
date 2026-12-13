@@ -866,6 +866,85 @@ if remove_dashboard_ufw_rules; then exit 10; fi
     assert "deleted-" not in result.stdout
 
 
+# Runs the whole uninstall with every system-changing helper replaced, so only
+# the order of steps, the messages, and the exit status are exercised.
+_FULL_UNINSTALL_STUBS = r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+APP_DIR="$tmp/app"
+DATA_DIR="$tmp/data"
+LOG_DIR="$tmp/logs"
+mkdir -p "$APP_DIR" "$DATA_DIR" "$LOG_DIR"
+require_root() { :; }
+id() { echo tester; }
+classify_uninstall_account_state() { REMOVE_SND_IDENTITIES=false; RETAIN_SND_REASON="this is a test"; }
+has_private_config() { return 1; }
+remove_dashboard_caddy_integration() { :; }
+systemctl() { return 1; }
+remove_owned_reset_command() { :; }
+remove_snd_identities_if_verified() { SND_IDENTITIES_REMOVED=false; }
+'''
+
+
+@pytest.mark.parametrize("failure", ["lookup", "delete"])
+def test_uninstall_finishes_and_warns_when_firewall_cleanup_fails(failure: str) -> None:
+    ufw_stub = (
+        "ufw() { [ \"$1\" = status ] && return 1; echo deleted; }"
+        if failure == "lookup"
+        else "ufw() { if [ \"$1\" = status ]; then printf '[ 2] 8443/tcp ALLOW IN Anywhere "
+        "# Simple Network Dashboard HTTPS\\n'; else return 1; fi; }"
+    )
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + ufw_stub
+        + r'''
+status=0
+(main --yes) || status=$?
+[ ! -e "$APP_DIR" ] && [ ! -e "$DATA_DIR" ] && [ ! -e "$LOG_DIR" ] && echo files-removed
+exit "$status"
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "files-removed" in result.stdout
+    assert "Simple Network Dashboard has been removed." in result.stdout
+    warning = result.stdout.index("Warning: the dashboard HTTPS firewall rule may still be open.")
+    assert warning > result.stdout.index("Simple Network Dashboard has been removed.")
+    tail = result.stdout[warning:]
+    assert "sudo ufw status numbered" in tail
+    assert "sudo ufw delete <number>" in tail
+    assert '"Simple Network Dashboard HTTPS"' in tail
+
+
+def test_uninstall_warns_about_firewall_when_a_later_step_stops_it() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + r'''
+ufw() { [ "$1" = status ] && return 1; echo deleted; }
+remove_snd_identities_if_verified() { return 1; }
+main --yes
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd account cleanup was incomplete" in result.stdout
+    assert "Warning: the dashboard HTTPS firewall rule may still be open." in result.stdout
+
+
+def test_uninstall_with_clean_firewall_exits_zero_without_warning() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + r'''
+ufw() { [ "$1" = status ] && printf 'Status: inactive\n'; }
+main --yes
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Simple Network Dashboard has been removed." in result.stdout
+    assert "firewall rule may still be open" not in result.stdout
+
+
 def test_uninstall_refuses_bare_dashboard_import() -> None:
     result = _run_uninstall(
         r'''

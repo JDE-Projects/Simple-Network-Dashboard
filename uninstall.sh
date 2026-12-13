@@ -297,8 +297,8 @@ remove_dashboard_ufw_rules() {
     local numbered rule_numbers
 
     command -v ufw &>/dev/null || return 0
-    # Read the rules on their own first: a failed lookup must stop the
-    # uninstall, not read as "no dashboard rules to remove".
+    # Read the rules on their own first: a failed lookup must be reported as
+    # a failure, not read as "no dashboard rules to remove".
     if ! numbered=$(ufw status numbered 2>/dev/null); then
         echo "Error: could not read the firewall rules to find the dashboard HTTPS rule."
         return 1
@@ -308,8 +308,20 @@ remove_dashboard_ufw_rules() {
     ' <<< "$numbered" | sort -rn) || return 1
     while IFS= read -r rule; do
         [ -n "$rule" ] || continue
-        ufw --force delete "$rule" || return 1
+        if ! ufw --force delete "$rule"; then
+            echo "Error: could not delete firewall rule ${rule}, the dashboard HTTPS rule."
+            return 1
+        fi
     done <<< "$rule_numbers"
+}
+
+# Printed as the uninstaller exits, on any path, once firewall cleanup failed.
+report_ufw_cleanup_failure() {
+    echo ""
+    echo "Warning: the dashboard HTTPS firewall rule may still be open."
+    echo "The uninstaller could not read or delete the firewall rules. To finish by hand:"
+    echo "  sudo ufw status numbered"
+    echo "  sudo ufw delete <number>   (for each rule labelled \"${UFW_COMMENT}\")"
 }
 
 read_install_state() {
@@ -675,15 +687,19 @@ if [ "$AUTO_YES" = false ]; then
 fi
 
 # Remove only the dashboard-owned proxy integration and labelled firewall
-# rules before application files are touched. A failed cleanup leaves the
-# installation in place for an administrator to inspect and retry.
+# rules before application files are touched. A failed Caddy cleanup leaves
+# the installation in place for an administrator to inspect and retry. A
+# failed firewall cleanup does not: removal carries on, and the manual
+# firewall steps are printed as the uninstaller exits, which is then non-zero.
 if ! remove_dashboard_caddy_integration; then
     echo "Error: dashboard Caddy integration cleanup failed. Application files were not removed."
     exit 1
 fi
+UFW_CLEANUP_FAILED=false
 if ! remove_dashboard_ufw_rules; then
-    echo "Error: dashboard HTTPS firewall cleanup failed. Caddy cleanup may already have completed; application files were not removed."
-    exit 1
+    UFW_CLEANUP_FAILED=true
+    echo "Warning: dashboard HTTPS firewall cleanup failed. Continuing with the removal; the steps to finish it by hand are shown at the end."
+    trap report_ufw_cleanup_failure EXIT
 fi
 
 # ---------------------------------------------------------------------------
@@ -779,6 +795,9 @@ fi
 if [ -n "$BACKUP_DIR" ]; then
     echo ""
     echo "Config backup: $BACKUP_DIR"
+fi
+if [ "$UFW_CLEANUP_FAILED" = true ]; then
+    exit 1
 fi
 }
 
