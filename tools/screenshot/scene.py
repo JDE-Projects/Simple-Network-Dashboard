@@ -28,8 +28,8 @@ COMMANDS = [
      "sudo": False, "confirm": ""},
     {"name": "Service Health", "command": "systemctl --failed",
      "sudo": False, "confirm": ""},
-    {"name": "Update Packages", "command": "apt update && apt full-upgrade -y",
-     "sudo": True, "confirm": "Update all packages now?"},
+    {"name": "Upgrade Packages", "command": "apt upgrade",
+     "sudo": True, "confirm": "Upgrade all packages now?"},
 ]
 
 DEVICES = [
@@ -47,6 +47,7 @@ DEVICES = [
 # staged device configuration before display-only address tidying.
 FEATURED = DEVICES[0]
 
+# Finished commands, shown as console history above the running one.
 # (text, level). Levels are the console's own classes: cmd, out, ok, err,
 # warn, muted.
 CONSOLE = [
@@ -62,30 +63,26 @@ CONSOLE = [
     ),
     ("wg0              UNKNOWN        10.44.0.1/24", "out"),
     ("✓ Interface Status finished.", "ok"),
-    ("$ Routing Table", "cmd"),
-    (
-        (
-            f"default via {PRETTY_PREFIX}254 dev eth0 proto dhcp src "
-            f"{PRETTY_PREFIX}1 metric 100"
-        ),
-        "out",
-    ),
-    (
-        (
-            f"{PRETTY_PREFIX}0/24 dev eth0 proto kernel scope link src "
-            f"{PRETTY_PREFIX}1"
-        ),
-        "out",
-    ),
-    ("10.44.0.0/24 dev wg0 proto kernel scope link src 10.44.0.1", "out"),
-    ("✓ Routing Table finished.", "ok"),
-    ("$ Service Health", "cmd"),
-    ("  UNIT LOAD ACTIVE SUB DESCRIPTION", "out"),
-    ("0 loaded units listed.", "out"),
-    ("✓ Service Health finished.", "ok"),
     ("$ Disk Usage", "cmd"),
     ("Filesystem      Size  Used Avail Use% Mounted on", "out"),
     ("/dev/mmcblk0p2   62G   24G   38G  39% /", "out"),
     ("/dev/sda1        20G   12G  7.8G  61% /var/log", "out"),
     ("✓ Disk Usage finished.", "ok"),
 ]
+
+# The command still running in the live terminal box: its library name, and
+# what the device has printed so far. apt upgrade (unlike apt update) stops to
+# ask before changing anything, which is the moment the screenshot shows.
+RUNNING_LABEL = "Upgrade Packages"
+RUNNING_OUTPUT = [
+    "Reading package lists... Done",
+    "Building dependency tree... Done",
+    "Reading state information... Done",
+    "Calculating upgrade... Done",
+    "The following packages will be upgraded:",
+    "  curl libcurl4t64 libssl3t64 openssl tzdata wireguard-tools",
+    "6 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.",
+    "Need to get 4,812 kB of archives.",
+    "After this operation, 12.3 kB of additional disk space will be used.",
+]
+RUNNING_PROMPT = "Do you want to continue? [Y/n] "

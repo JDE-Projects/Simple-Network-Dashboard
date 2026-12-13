@@ -142,13 +142,18 @@ def build_stats() -> dict:
 
 
 def build_setup_script(stats: dict) -> str:
-    """JavaScript that dresses the page: an open SSH session with output, a
-    fixed console clock, injected metrics, and (optionally) tidied addresses.
+    """JavaScript that dresses the page: an open SSH session with finished
+    output, a command still running in the live terminal box, a fixed console
+    clock, injected metrics, and (optionally) tidied addresses.
 
     It calls the page's own functions, the same ones the WebSocket calls when
     a real session runs, so nothing about the app is bypassed or stubbed.
     """
     device_id = json.dumps(scene.FEATURED["id"])
+    # A terminal needs a carriage return as well as a line feed to start
+    # each new line at the left edge, as a device's terminal sends them.
+    running_output = "".join(
+        line + "\r\n" for line in scene.RUNNING_OUTPUT) + scene.RUNNING_PROMPT
     parts = [
         f"window.__screenshotDeviceId = {device_id};",
         f"window.__screenshotMetrics = {json.dumps(stats)};",
@@ -201,6 +206,14 @@ def build_setup_script(stats: dict) -> str:
             f"for (const [text, level] of {json.dumps(scene.CONSOLE)}) "
             f"  addLine({device_id}, text, level);"
         ),
+        # The running command arrives the way a real one does: the status
+        # change, its "$ name" console line, then term_start, term_control,
+        # and term_data, each handed to the same function the WebSocket
+        # message would reach. The run id is invented, so the page's own
+        # messages back to the server about it (resize, acknowledgement) are
+        # refused there and change nothing.
+        f"handleSSHStatus({device_id}, 'running');",
+        f"addLine({device_id}, {json.dumps('$ ' + scene.RUNNING_LABEL)}, 'cmd');",
         # Use the page's formatter with fixed Date values, so locale-specific
         # 12-hour and 24-hour rendering stays faithful and deterministic.
         (
@@ -214,10 +227,37 @@ def build_setup_script(stats: dict) -> str:
             "  }"
             "})();"
         ),
+        # Awaited by the capture tool, so the shots wait for the terminal to
+        # finish drawing. Focusing the box is what a click in it does, and
+        # sets the strip to say typing goes to the command.
+        (
+            "(async () => {"
+            f"  const id = {device_id};"
+            "  const runId = 'screenshot-run';"
+            "  const size = await terminalRunSize(id);"
+            "  startLiveTerminal({device_id: id, run_id: runId, ...size});"
+            "  updateTerminalControl({device_id: id, run_id: runId,"
+            "    yours: true, rev: 1});"
+            "  writeTerminalData({device_id: id, run_id: runId, seq: 0,"
+            f"    data: {json.dumps(running_output)}}});"
+            "  const live = LIVE_TERMINALS.get(id);"
+            "  if (!live) throw new Error('the live terminal did not start');"
+            "  await new Promise(done => live.terminal.write('', done));"
+            "  live.terminal.focus();"
+            "  if (!terminalHasFocus(live)) {"
+            "    throw new Error('the live terminal did not take focus');"
+            "  }"
+            # A headless browser window never has focus, so focus() moves the
+            # page's focus without firing the focus event that the page and
+            # the terminal draw from. Fire it as a focused window would.
+            "  live.terminal.textarea.dispatchEvent(new FocusEvent('focus'));"
+            "  if (!live.box.classList.contains('terminal-focused')) {"
+            "    throw new Error('the live terminal is not drawn as focused');"
+            "  }"
+            "  if (window.__tidyAddresses) window.__tidyAddresses();"
+            "})()"
+        ),
     ]
-
-    if scene.PRETTY_ADDRESSES:
-        parts.append("window.__tidyAddresses();")
     return " ".join(parts)
 
 
