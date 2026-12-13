@@ -8,14 +8,16 @@ fastapi      MIT           github.com/tiangolo/fastapi
 uvicorn      BSD-3-Clause  github.com/encode/uvicorn
 paramiko     LGPL-2.1+     github.com/paramiko/paramiko
 httpx        BSD-3-Clause  github.com/encode/httpx
+argon2-cffi  MIT           github.com/hynek/argon2-cffi
 
 # Required notices
 fastapi   Copyright (c) 2018 Sebastián Ramírez
 uvicorn   Copyright (c) 2017-present, Encode OSS Ltd.
 paramiko  Copyright (c) 2003-2009 Robey Pointer; Copyright (c) 2013-2024 Jeff Forcier
 httpx     Copyright (c) 2019, Encode OSS Ltd.
+argon2-cffi  Copyright (c) 2015 Hynek Schlawack and the argon2-cffi contributors
 
-# Bundled fonts (static/fonts/, shipped in the repo and tarball)
+# Bundled fonts (simple_network_dashboard/static/fonts/, shipped in the repo and tarball)
 Sora
   Copyright 2019 The Sora Project Authors
   License: SIL Open Font License 1.1 (OFL-1.1)
@@ -28,9 +30,9 @@ JetBrains Mono
   https://github.com/JetBrains/JetBrainsMono
   https://openfontlicense.org
 
-Full OFL-1.1 text for both fonts: static/fonts/OFL.txt
+Full OFL-1.1 text for both fonts: simple_network_dashboard/static/fonts/OFL.txt
 
-# Bundled browser libraries (static/vendor/xterm/, shipped in the repo and tarball)
+# Bundled browser libraries (simple_network_dashboard/static/vendor/xterm/, shipped in the repo and tarball)
 xterm.js 5.5.0
   Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
   Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
@@ -43,4 +45,5 @@ xterm.js 5.5.0
   License: MIT
   https://github.com/xtermjs/xterm.js
 
-Full MIT license texts: static/vendor/xterm/LICENSE-xterm.txt and static/vendor/xterm/LICENSE-addon-fit.txt
+Full MIT license texts: simple_network_dashboard/static/vendor/xterm/LICENSE-xterm.txt and
+simple_network_dashboard/static/vendor/xterm/LICENSE-addon-fit.txt
