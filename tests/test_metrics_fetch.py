@@ -7,7 +7,7 @@ follows redirects.
 
 DNS is faked by monkeypatching asyncio's BaseEventLoop.getaddrinfo (the
 method fetch_metrics calls through loop.getaddrinfo). The HTTP layer is
-faked with httpx.MockTransport, injected by monkeypatching httpx.AsyncClient
+faked with httpx2.MockTransport, injected by monkeypatching httpx2.AsyncClient
 to a partial that always supplies our transport; fetch_metrics's production
 code is unchanged and never takes a transport argument.
 """
@@ -16,7 +16,7 @@ import asyncio
 import functools
 import socket
 
-import httpx
+import httpx2
 
 from simple_network_dashboard import metrics_poller
 from simple_network_dashboard.config import METRICS_MAX_RESPONSE_BYTES
@@ -26,7 +26,7 @@ from simple_network_dashboard.metrics_poller import fetch_metrics
 NODE_EXPORTER_SAMPLE = 'node_load1 0.5\n'
 
 
-class _AsyncIteratorStream(httpx.AsyncByteStream):
+class _AsyncIteratorStream(httpx2.AsyncByteStream):
     def __init__(self, iterator):
         self._iterator = iterator
 
@@ -39,12 +39,12 @@ class _AsyncIteratorStream(httpx.AsyncByteStream):
 
 
 def _install_mock_transport(monkeypatch, handler):
-    """Make every httpx.AsyncClient created by fetch_metrics use `handler`
+    """Make every httpx2.AsyncClient created by fetch_metrics use `handler`
     as its transport, and return the MockTransport so tests can assert
     on call counts."""
-    transport = httpx.MockTransport(handler)
+    transport = httpx2.MockTransport(handler)
     monkeypatch.setattr(
-        httpx, "AsyncClient", functools.partial(httpx.AsyncClient, transport=transport)
+        httpx2, "AsyncClient", functools.partial(httpx2.AsyncClient, transport=transport)
     )
     return transport
 
@@ -85,7 +85,7 @@ def test_allowed_ip_literal_is_fetched_and_parsed(monkeypatch):
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(200, text=NODE_EXPORTER_SAMPLE)
+        return httpx2.Response(200, text=NODE_EXPORTER_SAMPLE)
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -98,7 +98,7 @@ def test_allowed_ip_literal_is_fetched_and_parsed(monkeypatch):
 
 def test_fetch_with_nan_reading_returns_other_readings(monkeypatch):
     def handler(request):
-        return httpx.Response(200, text="node_load1 NaN\nnode_load5 0.5\nnode_memory_MemTotal_bytes 100\nnode_memory_MemAvailable_bytes 25\n")
+        return httpx2.Response(200, text="node_load1 NaN\nnode_load5 0.5\nnode_memory_MemTotal_bytes 100\nnode_memory_MemAvailable_bytes 25\n")
 
     _install_mock_transport(monkeypatch, handler)
     result = asyncio.run(fetch_metrics("10.0.0.4"))
@@ -113,7 +113,7 @@ def test_response_exactly_at_size_cap_is_parsed(monkeypatch):
     body += b"#" * (METRICS_MAX_RESPONSE_BYTES - len(body))
 
     def handler(request):
-        return httpx.Response(200, content=body)
+        return httpx2.Response(200, content=body)
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -126,7 +126,7 @@ def test_response_over_size_cap_is_rejected_with_content_length(monkeypatch):
     body = b"x" * (METRICS_MAX_RESPONSE_BYTES + 1)
 
     def handler(request):
-        return httpx.Response(200, headers={"Content-Length": str(len(body))}, content=body)
+        return httpx2.Response(200, headers={"Content-Length": str(len(body))}, content=body)
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -139,7 +139,7 @@ def test_invalid_content_length_returns_bad_response_without_echoing_it(monkeypa
     marker = "abc<secret>"
 
     def handler(request):
-        return httpx.Response(200, headers={"Content-Length": marker}, text=NODE_EXPORTER_SAMPLE)
+        return httpx2.Response(200, headers={"Content-Length": marker}, text=NODE_EXPORTER_SAMPLE)
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -151,7 +151,7 @@ def test_invalid_content_length_returns_bad_response_without_echoing_it(monkeypa
 
 def test_http_status_error_returns_status_without_response_text(monkeypatch):
     def handler(request):
-        return httpx.Response(404, text="marker response text")
+        return httpx2.Response(404, text="marker response text")
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -177,7 +177,7 @@ def test_response_over_size_cap_is_rejected_without_content_length(monkeypatch):
         yield b"x" * (METRICS_MAX_RESPONSE_BYTES + 1)
 
     def handler(request):
-        return httpx.Response(200, stream=_AsyncIteratorStream(body()))
+        return httpx2.Response(200, stream=_AsyncIteratorStream(body()))
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -195,7 +195,7 @@ def test_content_length_over_size_cap_is_rejected_without_reading_body(monkeypat
         yield b"x"
 
     def handler(request):
-        return httpx.Response(
+        return httpx2.Response(
             200,
             headers={"Content-Length": str(METRICS_MAX_RESPONSE_BYTES + 1)},
             stream=_AsyncIteratorStream(body()),
@@ -216,7 +216,7 @@ def test_slow_stream_hits_fetch_deadline(monkeypatch):
             yield b"x"
 
     def handler(request):
-        return httpx.Response(200, stream=_AsyncIteratorStream(body()))
+        return httpx2.Response(200, stream=_AsyncIteratorStream(body()))
 
     _install_mock_transport(monkeypatch, handler)
     monkeypatch.setattr(metrics_poller, "METRICS_FETCH_DEADLINE", 0.01)
@@ -231,7 +231,7 @@ def test_hostname_resolving_to_allowed_address_connects_to_ip_not_name(monkeypat
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(200, text=NODE_EXPORTER_SAMPLE)
+        return httpx2.Response(200, text=NODE_EXPORTER_SAMPLE)
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -282,7 +282,7 @@ def test_same_hostname_is_re_resolved_on_each_call(monkeypatch):
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(200, text=NODE_EXPORTER_SAMPLE)
+        return httpx2.Response(200, text=NODE_EXPORTER_SAMPLE)
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -308,7 +308,7 @@ def test_redirect_is_not_followed(monkeypatch):
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(302, headers={"Location": "http://10.0.0.5/metrics"})
+        return httpx2.Response(302, headers={"Location": "http://10.0.0.5/metrics"})
 
     _install_mock_transport(monkeypatch, handler)
 
@@ -349,7 +349,7 @@ def test_slow_dns_lookup_counts_against_the_fetch_deadline(monkeypatch):
             yield b"x"
 
     def handler(request):
-        return httpx.Response(200, stream=_AsyncIteratorStream(body()))
+        return httpx2.Response(200, stream=_AsyncIteratorStream(body()))
 
     _install_mock_transport(monkeypatch, handler)
     monkeypatch.setattr(metrics_poller, "METRICS_FETCH_DEADLINE", 0.4)

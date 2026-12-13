@@ -250,7 +250,7 @@ def test_stalled_dns_lookup_does_not_hold_up_a_healthy_device(monkeypatch):
     this cycle and the next."""
     import functools
 
-    import httpx
+    import httpx2
 
     from simple_network_dashboard import metrics_poller
 
@@ -263,8 +263,8 @@ def test_stalled_dns_lookup_does_not_hold_up_a_healthy_device(monkeypatch):
     monkeypatch.setattr(metrics_poller, "METRICS_FETCH_DEADLINE", 0.1)
     _select(monkeypatch, {"dev_stuck", "dev_ok"})
 
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="node_load1 0.5\n"))
-    monkeypatch.setattr(httpx, "AsyncClient", functools.partial(httpx.AsyncClient, transport=transport))
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(200, text="node_load1 0.5\n"))
+    monkeypatch.setattr(httpx2, "AsyncClient", functools.partial(httpx2.AsyncClient, transport=transport))
 
     async def fake_getaddrinfo(self, host, port, *args, **kwargs):
         await asyncio.Event().wait()  # never completes

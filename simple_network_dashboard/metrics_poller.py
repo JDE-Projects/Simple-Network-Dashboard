@@ -9,7 +9,7 @@ import math
 import re
 import socket
 import time
-import httpx
+import httpx2
 from typing import Optional
 
 from simple_network_dashboard.config import METRICS_FETCH_DEADLINE, METRICS_MAX_RESPONSE_BYTES
@@ -426,7 +426,7 @@ async def fetch_metrics(host: str, port: int = 9100, prev: Optional[dict] = None
     host_part = f"[{ip}]" if ipaddress.ip_address(ip).version == 6 else ip
     url = f"http://{host_part}:{port}/metrics"
     async def _fetch() -> dict:
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+        async with httpx2.AsyncClient(timeout=5.0, follow_redirects=False) as client:
             async with client.stream("GET", url) as resp:
                 resp.raise_for_status()
                 content_length = resp.headers.get("Content-Length")
@@ -449,13 +449,13 @@ async def fetch_metrics(host: str, port: int = 9100, prev: Optional[dict] = None
         # The fetch gets only the time the lookup left, so a slow lookup plus
         # a reply that trickles in never outlast the deadline together.
         return await asyncio.wait_for(_fetch(), remaining())
-    except httpx.ConnectError:
+    except httpx2.ConnectError:
         return {"error": "unreachable"}
-    except httpx.TimeoutException:
+    except httpx2.TimeoutException:
         return {"error": "timeout"}
     except asyncio.TimeoutError:
         return {"error": "timeout"}
     except Exception as e:
-        if isinstance(e, httpx.HTTPStatusError):
+        if isinstance(e, httpx2.HTTPStatusError):
             return {"error": f"http status {e.response.status_code}"}
         return {"error": f"failed ({type(e).__name__})"}
