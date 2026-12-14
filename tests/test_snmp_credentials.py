@@ -13,8 +13,11 @@ from simple_network_dashboard import debug_log, main, persistence, runtime_state
 from simple_network_dashboard.config import APP_NAME
 from simple_network_dashboard import snmp_poller as poller
 from tests.test_device_commands import _csrf_headers
-from tests.test_snmp_settings import CUSTOM_SETTINGS, DEVICE, post_device, snmp_app
+from tests import test_snmp_settings
+from tests.test_snmp_settings import CUSTOM_SETTINGS, DEVICE, post_device
 
+# Shared fixture: pytest finds it through this module attribute.
+snmp_app = test_snmp_settings.snmp_app
 
 BODY = {
     "username": "monitor-test-user", "auth_protocol": "SHA-256", "priv_protocol": "AES-128",

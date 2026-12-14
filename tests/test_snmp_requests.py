@@ -120,7 +120,7 @@ def test_failed_poll_preserves_last_good_baseline(agent, monkeypatch):
     state = poller.SnmpDeviceState()
     timestamps = iter((10, 30))
     monkeypatch.setattr(poller, "time", type("Clock", (), {"monotonic": lambda: next(timestamps)}))
-    agent.values.update(dict(zip(poller._CPU, (100, 100, 100, 100, 100))))
+    agent.values.update(dict(zip(poller._CPU, (100, 100, 100, 100, 100), strict=True)))
     assert asyncio.run(_fetch(state)) == {"hostname": "agent"}
     first = state.last_good_sample
     agent.values.clear()
@@ -128,7 +128,7 @@ def test_failed_poll_preserves_last_good_baseline(agent, monkeypatch):
     assert state.last_good_sample is first
     assert state.last_error == "no snmp data"
     agent.values[SYS_NAME] = "agent"
-    agent.values.update(dict(zip(poller._CPU, (110, 110, 110, 160, 110))))
+    agent.values.update(dict(zip(poller._CPU, (110, 110, 110, 160, 110), strict=True)))
     assert asyncio.run(_fetch(state))["cpu_percent"] == 40.0
     assert state.last_error is None
 
@@ -136,17 +136,17 @@ def test_failed_poll_preserves_last_good_baseline(agent, monkeypatch):
 @pytest.mark.parametrize("changed", ["credentials", "port"])
 def test_poll_resets_after_settings_change(agent, changed):
     state = poller.SnmpDeviceState()
-    agent.values.update(dict(zip(poller._CPU, (100, 100, 100, 100, 100))))
+    agent.values.update(dict(zip(poller._CPU, (100, 100, 100, 100, 100), strict=True)))
     asyncio.run(_fetch(state))
     first_engine = state.engine
     new_settings = (
         {"credentials": replace(_keys(), auth_key=b"x" * 20)}
         if changed == "credentials" else {"port": 1161}
     )
-    agent.values.update(dict(zip(poller._CPU, (110, 110, 110, 160, 110))))
+    agent.values.update(dict(zip(poller._CPU, (110, 110, 110, 160, 110), strict=True)))
     assert "cpu_percent" not in asyncio.run(_fetch(state, **new_settings))
     assert state.engine is not first_engine
-    agent.values.update(dict(zip(poller._CPU, (120, 120, 120, 220, 120))))
+    agent.values.update(dict(zip(poller._CPU, (120, 120, 120, 220, 120), strict=True)))
     assert asyncio.run(_fetch(state, **new_settings))["cpu_percent"] == 40.0
 
 

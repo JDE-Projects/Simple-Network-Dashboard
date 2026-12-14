@@ -314,7 +314,7 @@ def _rates(sample, previous):
 
     result = {}
     if None not in sample.cpu and None not in previous.cpu:
-        deltas = [now - old for now, old in zip(sample.cpu, previous.cpu)]
+        deltas = [now - old for now, old in zip(sample.cpu, previous.cpu, strict=True)]
         total = sum(deltas)
         if min(deltas) >= 0 and total > 0:
             result["cpu_percent"] = round((1 - deltas[3] / total) * 100, 1)

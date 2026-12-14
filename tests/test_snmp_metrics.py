@@ -11,7 +11,7 @@ def linux_reply():
         poller._SYS_NAME: b"ubuntu",
         poller._SYS_DESCR: "Linux ubuntu 6.17.0-generic #1 SMP x86_64",
         poller._UPTIME: (86400 + 7200 + 180) * 100,
-        **dict(zip(poller._CPU, (100, 20, 100, 400, 5))),
+        **dict(zip(poller._CPU, (100, 20, 100, 400, 5), strict=True)),
         **{poller._MEMORY[name]: value for name, value in {
             "ram_total": 8 * 1024**2, "ram_free": 1024**2,
             "ram_buffer": 512 * 1024, "ram_cache": 512 * 1024,
@@ -37,7 +37,7 @@ def linux_reply():
 
 def advance(scalars, columns):
     scalars[poller._UPTIME] += 1000
-    for oid, delta in zip(poller._CPU, (10, 1, 7, 80, 2)):
+    for oid, delta in zip(poller._CPU, (10, 1, 7, 80, 2), strict=True):
         scalars[oid] += delta
     columns["if_rx"]["2"] += 25600
     columns["if_tx"]["2"] += 5120
