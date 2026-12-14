@@ -96,17 +96,20 @@ class MetricsScheduler:
                 if state is None:
                     self._pairs[pair] = _PairState(settings, next(self._revisions))
                 elif state.settings != settings or pair == (credentials_changed_for, "snmp"):
-                    state.settings = settings
-                    state.revision = next(self._revisions)
-                    state.result = None
-                    state.due = self._clock()
-                    self._errors.pop(pair, None)
-                    if source == "snmp":
-                        self._retire(pair)
+                    self._refresh_pair(pair, state, settings)
         self.selection_changed()
         if self._retiring:
             tasks = [self._running[pair] for pair in self._retiring]
             await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+
+    def _refresh_pair(self, pair, state, settings):
+        state.settings = settings
+        state.revision = next(self._revisions)
+        state.result = None
+        state.due = self._clock()
+        self._errors.pop(pair, None)
+        if pair[1] == "snmp":
+            self._retire(pair)
 
     def selection_changed(self):
         selected = self._sockets.selected_pairs(self._devices())
@@ -151,19 +154,29 @@ class MetricsScheduler:
         if self._task_failure is not None:
             failure, self._task_failure = self._task_failure, None
             return None, failure
+        devices = self._devices()
+        eligible = []
+        for pair in self._selected:
+            device = devices.get(pair[0])
+            state = self._pairs.get(pair)
+            if device is None or state is None:
+                continue
+            settings = self._settings(device, pair[1])
+            if settings != state.settings:
+                self._refresh_pair(pair, state, settings)
+            if pair not in self._running:
+                eligible.append((state.due, pair))
+
         slots = config.METRICS_MAX_CONCURRENT_FETCHES - len(self._running)
         if slots <= 0:
             return None, None
         now = self._clock()
-        eligible = sorted((self._pairs[pair].due, pair) for pair in self._selected - self._running.keys())
-        for due, pair in eligible:
+        for due, pair in sorted(eligible):
             if not slots:
                 break
             if due > now:
                 return due, None
             state = self._pairs[pair]
-            if not self._current(pair, state.revision):
-                continue
             task = asyncio.create_task(self._poll(pair, state.revision))
             self._running[pair] = task
             task.add_done_callback(lambda done, pair=pair: self._finished(pair, done))

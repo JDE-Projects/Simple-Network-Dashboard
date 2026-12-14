@@ -462,6 +462,98 @@ def test_snmp_storage_problem_reports_distinct_error():
     asyncio.run(_missing_login(False, "snmp storage problem"))
 
 
+def test_snmp_polling_resumes_after_login_file_recovers():
+    async def exercise():
+        h = Harness()
+        h.store.available = False
+        h.store.keys = None
+        async with h.running():
+            viewer = h.select(SNMP)
+            await h.tick()
+            assert not h.calls
+            assert [(socket, frame["data"]) for socket, frame, _ in h.frames] == [
+                (viewer, {"error": "snmp storage problem"}),
+            ]
+
+            h.store.available = True
+            h.store.keys = object()
+            await h.tick(config.SNMP_INTERVAL)
+            assert h.calls == [("snmp", "dev", 161, h.now)]
+            assert [(socket, frame["data"]) for socket, frame, _ in h.frames[1:]] == [
+                (viewer, {"ram": 3}),
+            ]
+    asyncio.run(exercise())
+
+
+def test_snmp_polling_reports_storage_problem_when_login_file_fails():
+    async def exercise():
+        async with Harness().running() as h:
+            viewer = h.select(SNMP)
+            await h.tick()
+            assert h.calls == [("snmp", "dev", 161, h.now)]
+            assert [frame["data"] for _, frame, _ in h.frames] == [{"ram": 3}]
+
+            h.store.available = False
+            h.store.keys = None
+            await h.tick(config.SNMP_INTERVAL)
+            assert len(h.calls) == 1
+            assert [(socket, frame["data"]) for socket, frame, _ in h.frames[1:]] == [
+                (viewer, {"error": "snmp storage problem"}),
+            ]
+    asyncio.run(exercise())
+
+
+def test_snmp_polling_follows_keys_appearing_without_settings_change():
+    async def exercise():
+        h = Harness()
+        h.store.keys = None
+        async with h.running():
+            h.select(SNMP)
+            await h.tick()
+            assert not h.calls
+            assert [frame["data"] for _, frame, _ in h.frames] == [
+                {"error": "snmp login not saved"},
+            ]
+
+            h.store.keys = object()
+            await h.tick(config.SNMP_INTERVAL)
+            assert h.calls == [("snmp", "dev", 161, h.now)]
+    asyncio.run(exercise())
+
+
+def test_snmp_login_file_failure_drops_in_flight_result_and_closes_engine():
+    async def exercise():
+        events = []
+
+        def make_snmp_state():
+            return SimpleNamespace(discard_engine=lambda: events.append("closed"))
+
+        async def fetch(*_):
+            events.append("started")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("returned")
+                return {"ram": 99}
+
+        async with Harness(snmp=fetch, state=make_snmp_state).running() as h:
+            viewer = h.select(SNMP)
+            await h.tick()
+            assert events == ["started"]
+
+            h.store.available = False
+            h.store.keys = None
+            await h.tick(config.SNMP_INTERVAL)
+            assert events == ["started", "returned", "closed"]
+            assert not h.frames
+
+            await h.tick()
+            assert [(socket, frame["data"]) for socket, frame, _ in h.frames] == [
+                (viewer, {"error": "snmp storage problem"}),
+            ]
+    asyncio.run(exercise())
+
+
 def test_credential_change_discards_snmp_state(monkeypatch):
     from simple_network_dashboard import main
 
