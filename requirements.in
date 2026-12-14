@@ -9,3 +9,10 @@ uvicorn[standard]==0.55.0
 paramiko==5.1.0
 httpx2==2.18.1
 argon2-cffi==25.1.0
+# pysnmp stays on 7.1.32: 7.1.33 and later need Python 3.11.5, and Debian 12
+# (the Pi) ships 3.11.2. Lift the pin when the Pi moves to Debian 13.
+pysnmp==7.1.32
+pyasn1==0.6.5
+# pysnmp needs cryptography for SNMPv3 AES privacy and fails every v3 request
+# without it, so it is listed directly rather than left to paramiko.
+cryptography==50.0.1
