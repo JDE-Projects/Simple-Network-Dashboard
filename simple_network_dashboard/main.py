@@ -18,7 +18,7 @@ import uuid
 
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 from argon2.exceptions import Argon2Error
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from simple_network_dashboard import APP_VERSION, debug_log, persistence, runtime_state
+from simple_network_dashboard import APP_VERSION, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
 from simple_network_dashboard.auth import load_auth_state, verify_password
 from simple_network_dashboard.config import (
     APP_NAME,
@@ -55,6 +55,7 @@ from simple_network_dashboard.config import (
     PUBLIC_ORIGIN_ENV,
     SESSION_COOKIE_NAME,
     SESSIONS_FILE,
+    SNMP_DEFAULT_PORT,
     WS_POLICY_VIOLATION_CODE,
     WS_RELEASE_GRACE_SECONDS,
     WS_REVALIDATE_SECONDS,
@@ -95,6 +96,7 @@ _pending_releases: dict[str, asyncio.Task] = {}
 _session_store = SessionStore(SESSIONS_FILE)
 _login_throttle = LoginThrottle()
 _login_lock = asyncio.Lock()
+_snmp_store = snmp_credentials.CredentialStore()
 
 
 def _cancel_pending_release(owner: str):
@@ -293,7 +295,9 @@ async def _idle_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _snmp_store
     runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
+    _snmp_store = snmp_credentials.CredentialStore.load()
     runtime_state._storage_warning = runtime_state._recovery_mode
     if os.path.exists(DEVICES_FILE) and not os.access(DEVICES_FILE, os.W_OK):
         runtime_state._storage_warning = True
@@ -767,6 +771,13 @@ class CommandItem(BaseModel):
     confirm: Annotated[str, Field(max_length=MAX_CONFIRM_LEN)] = ""
 
 
+class SnmpSettingsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Annotated[bool, Field(strict=True)] = False
+    port: Annotated[int, Field(strict=True, ge=1, le=65535)] = SNMP_DEFAULT_PORT
+
+
 class DeviceIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -776,6 +787,8 @@ class DeviceIn(BaseModel):
     username:     Annotated[str, Field(max_length=MAX_USERNAME_LEN)]
     metrics_port: Annotated[int, Field(ge=MIN_METRICS_PORT, le=MAX_METRICS_PORT)] = 9100
     commands:     Optional[Annotated[list[CommandItem], Field(max_length=MAX_COMMANDS_PER_DEVICE)]] = None
+    node_exporter: Annotated[bool, Field(strict=True)] = True
+    snmp: SnmpSettingsIn = Field(default_factory=SnmpSettingsIn)
 
 
 @app.get("/api/devices")
@@ -858,6 +871,9 @@ async def upsert_device(body: DeviceIn, request: Request):
                 identity_edit = (d["host"] != existing["host"]
                                  or d["username"] != existing["username"])
                 d["commands"] = _resolve_saved_commands(d["commands"], existing)
+                for field in ("node_exporter", "snmp"):
+                    if field not in body.model_fields_set:
+                        d[field] = existing.get(field, d[field])
                 devices[i] = persistence._norm(d)
                 break
         else:
@@ -896,6 +912,11 @@ async def upsert_device(body: DeviceIn, request: Request):
             # the live list changed even though the save reports failure.
             await ws_mgr.broadcast({"type": "devices", "devices": runtime_state._devices_cache})
         return {"ok": False, "error": _SAVE_ERROR}
+    return await _broadcast_saved_devices()
+
+
+async def _broadcast_saved_devices() -> dict:
+    devices = runtime_state._devices_cache
     await ws_mgr.broadcast({"type": "devices", "devices": devices})
     return {"ok": True, "devices": devices}
 
@@ -919,8 +940,18 @@ async def delete_device(device_id: str):
         return {"ok": False, "error": _SAVE_ERROR}
     ws_mgr.unselect_device_everywhere(device_id)
     ssh_mgr.disconnect(device_id, reason="device deleted")
-    await ws_mgr.broadcast({"type": "devices", "devices": devices})
-    return {"ok": True, "devices": devices}
+    credentials_cleared = True
+    if not _snmp_store.available or _snmp_store.has_entry(device_id):
+        async with _snmp_store.lock:
+            credentials_cleared = _snmp_store.clear(device_id)
+            if not _snmp_store.available:
+                msg = "SNMP CREDENTIALS DELETE FAILED: credential storage is unavailable."
+                debug_log._debug_write(msg)
+                print(msg, flush=True)
+    response = await _broadcast_saved_devices()
+    if not credentials_cleared:
+        response["warning"] = _SNMP_DELETE_WARNING
+    return response
 
 
 class CommandsIn(BaseModel):
@@ -950,8 +981,109 @@ async def update_commands(device_id: str, body: CommandsIn):
             # the live list changed even though the save reports failure.
             await ws_mgr.broadcast({"type": "devices", "devices": runtime_state._devices_cache})
         return {"ok": False, "error": _SAVE_ERROR}
-    await ws_mgr.broadcast({"type": "devices", "devices": devices})
-    return {"ok": True, "devices": devices}
+    return await _broadcast_saved_devices()
+
+
+class SnmpCredentialsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: Annotated[str, Field(min_length=1, max_length=64)]
+    auth_protocol: Literal["SHA", "SHA-224", "SHA-256", "SHA-384", "SHA-512"]
+    priv_protocol: Literal["AES-128"]
+    auth_password: Annotated[str, Field(min_length=8, max_length=256, repr=False)]
+    priv_password: Annotated[str, Field(min_length=8, max_length=256, repr=False)]
+
+
+_SNMP_SETTINGS_CHANGED_ERROR = "The device settings changed while saving. Try again."
+_SNMP_DISABLED_ERROR = "Enable SNMP for this device before saving credentials."
+_SNMP_DELETE_WARNING = "The device was deleted, but its SNMP credentials could not be removed."
+_SNMP_KEY_ERROR = "The server could not verify the SNMP credentials."
+_SNMP_KEY_ERRORS = {
+    "invalid host": "The saved SNMP host is invalid.",
+    "dns timeout": "Looking up the SNMP host timed out.",
+    "dns": "The SNMP host could not be resolved.",
+    "blocked": "The saved SNMP host is not an allowed target.",
+    "timeout": "The SNMP device did not respond in time.",
+    "auth failed": "The SNMP device rejected the credentials.",
+    "bad response": "The SNMP device returned an invalid response.",
+    "engine id changed": "The SNMP engine ID changed during verification. Try again.",
+    "no snmp data": "The SNMP device returned no data.",
+    "failed": _SNMP_KEY_ERROR,
+}
+
+
+def _find_device(device_id: str) -> dict | None:
+    return next((device for device in runtime_state._devices_cache if device["id"] == device_id), None)
+
+
+def _snmp_status(device: dict) -> dict:
+    if not _snmp_store.available:
+        return {"ok": True, "status": "storage_problem"}
+    keys = _snmp_store.matching_keys(device)
+    if keys is None:
+        return {"ok": True, "status": "not_saved"}
+    return {
+        "ok": True, "status": "saved",
+        "username": keys.username,
+        "auth_protocol": keys.auth_protocol,
+        "priv_protocol": keys.priv_protocol,
+    }
+
+
+@app.get("/api/devices/{device_id}/snmp-credentials")
+async def get_snmp_credentials(device_id: str):
+    device = _find_device(device_id)
+    if device is None:
+        return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
+    return _snmp_status(device)
+
+
+@app.put("/api/devices/{device_id}/snmp-credentials")
+async def set_snmp_credentials(device_id: str, body: SnmpCredentialsIn):
+    async with _snmp_store.lock:
+        if runtime_state._recovery_mode:
+            return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
+        device = _find_device(device_id)
+        if device is None:
+            return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
+        if not _snmp_store.available:
+            return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
+        if not device.get("snmp", {}).get("enabled", False):
+            return {"ok": False, "error": _SNMP_DISABLED_ERROR}
+        host, port = device["host"], device["snmp"]["port"]
+        try:
+            keys = await snmp_poller.create_v3_keys(
+                host, port, body.username, body.auth_protocol, body.auth_password,
+                body.priv_protocol, body.priv_password,
+            )
+        except Exception:
+            return {"ok": False, "error": _SNMP_KEY_ERROR}
+        current = _find_device(device_id)
+        if (
+            current is None or not current.get("snmp", {}).get("enabled", False)
+            or current["host"] != host or current["snmp"]["port"] != port
+            or runtime_state._recovery_mode or not _snmp_store.available
+        ):
+            return {"ok": False, "error": _SNMP_SETTINGS_CHANGED_ERROR}
+        if isinstance(keys, str):
+            return {"ok": False, "error": _SNMP_KEY_ERRORS.get(keys, _SNMP_KEY_ERROR)}
+        if not _snmp_store.set(device_id, keys, host, port):
+            return {"ok": False, "error": snmp_credentials.WRITE_ERROR}
+        return _snmp_status(current)
+
+
+@app.delete("/api/devices/{device_id}/snmp-credentials")
+async def clear_snmp_credentials(device_id: str):
+    async with _snmp_store.lock:
+        if runtime_state._recovery_mode:
+            return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
+        if _find_device(device_id) is None:
+            return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
+        if not _snmp_store.available:
+            return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
+        if not _snmp_store.clear(device_id):
+            return {"ok": False, "error": snmp_credentials.WRITE_ERROR}
+        return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

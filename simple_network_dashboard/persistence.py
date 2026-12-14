@@ -9,6 +9,7 @@ from simple_network_dashboard.config import (
     DEVICES_FILE,
     MAX_METRICS_PORT,
     MIN_METRICS_PORT,
+    SNMP_DEFAULT_PORT,
 )
 
 
@@ -71,6 +72,16 @@ def _validate_devices(data) -> list:
                 or not MIN_METRICS_PORT <= port <= MAX_METRICS_PORT
             ):
                 raise _invalid("device field 'metrics_port' is not a valid port")
+        if not isinstance(d.get("node_exporter", True), bool):
+            raise _invalid("device field 'node_exporter' is not true or false")
+        snmp = d.get("snmp", {})
+        if not isinstance(snmp, dict):
+            raise _invalid("device field 'snmp' is not an object")
+        if not isinstance(snmp.get("enabled", False), bool):
+            raise _invalid("SNMP field 'enabled' is not true or false")
+        port = snmp.get("port", SNMP_DEFAULT_PORT)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise _invalid("SNMP field 'port' is not a valid port")
     return devices
 
 
@@ -162,7 +173,7 @@ def _open_private_file(path: str, *, buffering: int = -1):
 
 
 def _open_private_temp_file() -> tuple[str, object]:
-    """Create a private, same-directory file for an atomic device save."""
+    """Create a private, same-directory file for an atomic configuration save."""
     fd = None
     path = None
     try:
@@ -245,11 +256,11 @@ def _save(devices: list) -> bool:
     def primary_replaced() -> None:
         nonlocal replaced
         replaced = True
-        runtime_state._devices_cache = list(devices)
+        runtime_state._devices_cache = rebuilt
 
     try:
-        contents = json.dumps({"_app": APP_NAME, "devices": devices}, indent=2)
-        _parse_devices(contents)
+        rebuilt = [_device_record(d) for d in _validate_devices(devices)]
+        contents = json.dumps({"_app": APP_NAME, "devices": rebuilt}, indent=2)
         _write_private_payload(DEVICES_FILE, contents, primary_replaced)
         _write_private_payload(f"{DEVICES_FILE}.bak", contents)
         return True
@@ -280,6 +291,26 @@ def _norm(d: dict) -> dict:
             "sudo":    bool(c.get("sudo", False)),
             "confirm": (c.get("confirm") or "").strip(),
         })
-    d["commands"]     = clean
-    d["metrics_port"] = int(d.get("metrics_port") or 9100)
-    return d
+    return _device_record({**d, "commands": clean})
+
+
+def _device_record(d: dict) -> dict:
+    snmp = d.get("snmp", {})
+    return {
+        **{field: d[field] for field in ("id", "name", "host", "username") if field in d},
+        "metrics_port": int(d.get("metrics_port") or 9100),
+        "commands": [
+            {
+                "name": c.get("name", ""),
+                "command": c.get("command", ""),
+                "sudo": c.get("sudo", False),
+                "confirm": c.get("confirm", ""),
+            }
+            for c in d.get("commands") or []
+        ],
+        "node_exporter": d.get("node_exporter", True),
+        "snmp": {
+            "enabled": snmp.get("enabled", False),
+            "port": snmp.get("port", SNMP_DEFAULT_PORT),
+        },
+    }
