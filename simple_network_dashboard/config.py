@@ -13,6 +13,7 @@ def _ws_revalidate_seconds() -> float:
 
 
 METRICS_INTERVAL = 2  # seconds between polls for the selected device
+METRICS_RESELECT_MIN_SECONDS = 2  # minimum time between attempts on reselection
 METRICS_FETCH_DEADLINE = 8  # seconds from connection through the last metrics response byte
 METRICS_MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # cap metrics responses to bound memory use
 METRICS_MAX_CONCURRENT_FETCHES = 8  # cap simultaneous exporter requests per polling cycle

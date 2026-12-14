@@ -327,9 +327,9 @@ def test_live_websocket_handles_continuous_messages_across_valid_revalidations(t
     original_set_selected_device = main.ws_mgr.set_selected_device
     original_session_token_is_valid = main._session_token_is_valid
 
-    def record_selected_device(ws, device_id: str | None) -> None:
+    def record_selected_device(ws, device_id: str | None, source=None) -> None:
         selected.append(device_id)
-        original_set_selected_device(ws, device_id)
+        original_set_selected_device(ws, device_id, source)
 
     async def record_revalidation(token: str) -> bool:
         revalidations.append(token)
@@ -548,9 +548,55 @@ def test_malformed_websocket_messages_are_ignored_without_closing(tmp_path: Path
         websocket.send_json({"type": "select_device", "id": ["dev_a", "dev_b"]})
         websocket.send_json({"type": "select_device", "id": {"id": "dev_a"}})
         websocket.send_json({"type": "select_device", "id": "dev_missing"})
+        for bad_source in (None, 4, ["snmp"], {"source": "snmp"}, "other"):
+            websocket.send_json({"type": "select_device", "id": "", "source": bad_source})
         websocket.send_text("[]")
         websocket.send_text('"select_device"')
         # Messages are handled in order, so this marks the ones above done
         websocket.send_json({"type": "stay_connected"})
         assert handled.wait(2)
-        assert main.ws_mgr.selected_device_ids() == {"dev_a"}
+        assert main.ws_mgr.selected_pairs({"dev_a": {"id": "dev_a"}}) == {("dev_a", "node_exporter")}
+
+
+def test_connect_does_not_replay_all_cached_results(tmp_path, monkeypatch):
+    from test_metrics_scheduler import SNMP, Harness, device
+
+    manager = _WSManager()
+    client = _authenticated_client(tmp_path, monkeypatch)
+    h = Harness([device()])
+    h.manager = manager
+    scheduler = main.MetricsScheduler(
+        manager, lambda: h.devices, lambda: h.store, h.node,
+        fetch_snmp=h.snmp, make_snmp_state=h.make_state,
+    )
+
+    async def prime_cache():
+        await scheduler.settings_changed()
+        viewer = object()
+        manager.set_selected_device(viewer, *SNMP)
+        scheduler._schedule()
+        await asyncio.gather(*scheduler._running.values())
+        manager.drop(viewer)
+        assert scheduler._pairs[SNMP].result == {"ram": 3}
+
+    asyncio.run(prime_cache())
+    monkeypatch.setattr(main.runtime_state, "_devices_cache", list(h.devices.values()))
+    monkeypatch.setattr(main, "ws_mgr", manager)
+    monkeypatch.setattr(main, "_metrics_scheduler", scheduler)
+
+    def send_barrier(owner):
+        socket, _ = manager.owner_sockets(owner)[0]
+        asyncio.create_task(manager.send_to(socket, {"type": "barrier"}))
+
+    monkeypatch.setattr(main.ssh_mgr, "stay_connected", send_barrier)
+    with client.websocket_connect("/ws", headers={"Origin": "https://dashboard.lan"}) as websocket:
+        assert websocket.receive_json()["type"] == "init"
+        websocket.send_json({"type": "stay_connected"})
+        assert websocket.receive_json() == {"type": "barrier"}
+        websocket.send_json({"type": "select_device", "id": "dev", "source": "snmp"})
+        message = websocket.receive_json()
+        assert message == {
+            "type": "metrics", "device_id": "dev", "source": "snmp",
+            "sampled_at": scheduler._pairs[SNMP].sampled_at, "data": {"ram": 3},
+        }
+    asyncio.run(scheduler.close())

@@ -13,7 +13,6 @@ import os
 import secrets
 import stat
 import sys
-import time
 import uuid
 
 from contextlib import asynccontextmanager
@@ -49,8 +48,6 @@ from simple_network_dashboard.config import (
     MAX_NAME_LEN,
     MAX_REQUEST_BODY_BYTES,
     MAX_USERNAME_LEN,
-    METRICS_MAX_CONCURRENT_FETCHES,
-    METRICS_INTERVAL,
     MIN_METRICS_PORT,
     PUBLIC_ORIGIN_ENV,
     SESSION_COOKIE_NAME,
@@ -65,10 +62,11 @@ from simple_network_dashboard.config import (
     _UNSAFE_METHODS,
 )
 from simple_network_dashboard.metrics_poller import fetch_metrics
+from simple_network_dashboard.metrics_scheduler import MetricsScheduler
 from simple_network_dashboard.session_manager import LoginThrottle, REMEMBERED_SECONDS, SessionStorageError, SessionStore
 from simple_network_dashboard.ssh_manager import SSHManager
 from simple_network_dashboard.update_check import _update_error_reason, _version_tuple, _fetch_latest_version
-from simple_network_dashboard.ws_manager import _WSManager
+from simple_network_dashboard.ws_manager import METRICS_SOURCES, _WSManager
 
 
 # ---------------------------------------------------------------------------
@@ -79,15 +77,7 @@ from simple_network_dashboard.ws_manager import _WSManager
 ws_mgr = _WSManager()
 debug_log.install_ssh_library_logging()
 
-# Latest metrics per device (includes _raw fields for delta calculation)
-_metrics_cache: dict[str, dict] = {}
-
-# Per-device metrics error tracking, keyed by device id, used to collapse a
-# persistently-failing device down to one summary line every five minutes
-# instead of one identical line per ~2-second poll. Each entry holds the
-# current error string, the number of failed polls seen in the current
-# window, and the monotonic time that window started.
-_metrics_error_state: dict[str, dict] = {}
+_metrics_scheduler: MetricsScheduler | None = None
 
 _recovery_retry_lock = asyncio.Lock()
 
@@ -111,10 +101,6 @@ async def _release_after_grace(owner: str):
     # Re-check in case a reconnect arrived but cancellation hasn't landed yet
     if ws_mgr.owner_count(owner) == 0:
         ssh_mgr.release_owner(owner, reason="browser closed")
-
-# How long a persistently-failing device's identical error is suppressed
-# before one summary line is logged for that window.
-_METRICS_ERROR_SUMMARY_SECONDS = 5 * 60
 
 
 async def _broadcast(msg: dict):
@@ -162,44 +148,6 @@ _REQUEST_BODY_TOO_LARGE_ERROR = "Request body is too large."
 # Metrics polling loop (background asyncio task)
 # ---------------------------------------------------------------------------
 
-def _log_metrics_result(did: str, host: str, port: int, metrics: dict):
-    """Log a metrics error/recovery line for one device, collapsing a
-    persistently-failing device down to one summary line per five-minute
-    window instead of one identical line per poll."""
-    error = metrics.get("error")
-    state = _metrics_error_state.get(did)
-
-    if not error:
-        if state is not None:
-            debug_log._debug_write(
-                f"METRICS [{did}] {host}:{port} → recovered after "
-                f"{state['total_count']} failed polls"
-            )
-            del _metrics_error_state[did]
-        return
-
-    now = time.monotonic()
-    if state is None or state["error"] != error:
-        _metrics_error_state[did] = {
-            "error": error,
-            "window_count": 1,
-            "total_count": 1,
-            "window_start": now,
-        }
-        debug_log._debug_write(f"METRICS [{did}] {host}:{port} → {error}")
-        return
-
-    state["window_count"] += 1
-    state["total_count"] += 1
-    if now - state["window_start"] >= _METRICS_ERROR_SUMMARY_SECONDS:
-        debug_log._debug_write(
-            f"METRICS [{did}] {host}:{port} → still failing: {error} "
-            f"(repeated {state['window_count']} times in the last 5 minutes)"
-        )
-        state["window_count"] = 0
-        state["window_start"] = now
-
-
 def _is_valid_selection(device_id) -> bool:
     """A select_device id is accepted only if it clears the selection (null
     or empty) or names a device in the current list."""
@@ -210,77 +158,13 @@ def _is_valid_selection(device_id) -> bool:
     return any(d.get("id") == device_id for d in runtime_state._devices_cache)
 
 
-async def _poll_once():
-    """Run one metrics polling cycle: fetch every currently-selected device
-    concurrently, cache and log each result, and broadcast it. Does not
-    sleep or loop — _metrics_loop below handles the timing."""
-    selected_ids = ws_mgr.selected_device_ids() if ws_mgr._connections else set()
-
-    # A device that is no longer being polled (deselected or disconnected)
-    # drops its error tracking, so a later failure logs fresh as a first
-    # error instead of a stale summary. This also covers device deletion,
-    # which unselects the device everywhere before its next poll cycle.
-    for did in list(_metrics_error_state):
-        if did not in selected_ids:
-            del _metrics_error_state[did]
-
-    if selected_ids:
-        devices = [
-            d for d in runtime_state._devices_cache if d.get("id") in selected_ids
-        ]
-        semaphore = asyncio.Semaphore(METRICS_MAX_CONCURRENT_FETCHES)
-
-        async def fetch_one(device):
-            async with semaphore:
-                try:
-                    result = await fetch_metrics(
-                        device.get("host"),
-                        device.get("metrics_port", 9100),
-                        _metrics_cache.get(device.get("id")),
-                    )
-                except Exception as exc:
-                    result = {"error": f"failed ({type(exc).__name__})"}
-            return device, result
-
-        tasks = [asyncio.create_task(fetch_one(device)) for device in devices]
-        for task in asyncio.as_completed(tasks):
-            device, metrics = await task
-            did  = device.get("id")
-            host = device.get("host")
-            port = device.get("metrics_port", 9100)
-            _metrics_cache[did] = metrics
-            _log_metrics_result(did, host, port, metrics)
-            public = {k: v for k, v in metrics.items() if not k.startswith("_")}
-            await ws_mgr.broadcast({"type": "metrics", "device_id": did, "data": public})
-
-
-def _log_poll_cycle_failure(error: Optional[str], previous: Optional[str]) -> Optional[str]:
-    """Log an unexpected polling-cycle failure to the service log and the
-    debug log once per failure streak, again if the error changes, and once
-    on recovery. Returns the error to remember for the next cycle."""
-    if error is None:
-        if previous is not None:
-            msg = "METRICS polling recovered after an unexpected failure"
-            print(msg, flush=True)
-            debug_log._debug_write(msg)
-        return None
-    if error != previous:
-        msg = f"ERROR: metrics polling cycle failed, retrying next cycle: {error}"
-        print(msg, flush=True)
-        debug_log._debug_write(msg)
-    return error
-
-
 async def _metrics_loop():
-    last_error = None
-    while True:
-        try:
-            await _poll_once()
-            error = None
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        last_error = _log_poll_cycle_failure(error, last_error)
-        await asyncio.sleep(METRICS_INTERVAL)
+    await _metrics_scheduler.run()
+
+
+async def _refresh_metrics_settings(credentials_changed_for: str | None = None):
+    if _metrics_scheduler is not None:
+        await _metrics_scheduler.settings_changed(credentials_changed_for)
 
 
 async def _idle_loop():
@@ -295,7 +179,7 @@ async def _idle_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _snmp_store
+    global _snmp_store, _metrics_scheduler
     runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
     _snmp_store = snmp_credentials.CredentialStore.load()
     runtime_state._storage_warning = runtime_state._recovery_mode
@@ -311,14 +195,24 @@ async def lifespan(app: FastAPI):
         print(msg, flush=True)
     ssh_mgr.set_loop(asyncio.get_running_loop())
     debug_log.configure(broadcaster=ws_mgr.broadcast, loop=asyncio.get_running_loop())
+    _metrics_scheduler = MetricsScheduler(
+        ws_mgr, lambda: {device["id"]: device for device in runtime_state._devices_cache},
+        lambda: _snmp_store, fetch_metrics, fetch_snmp=snmp_poller.fetch_snmp_metrics,
+    )
+    await _refresh_metrics_settings()
     metrics_task = asyncio.create_task(_metrics_loop())
     idle_task    = asyncio.create_task(_idle_loop())
-    yield
-    metrics_task.cancel()
-    idle_task.cancel()
-    ssh_mgr.shutdown_delivery()
-    ssh_mgr.disconnect_all(reason="server shutdown")
-    debug_log.close_on_shutdown()
+    try:
+        yield
+    finally:
+        metrics_task.cancel()
+        idle_task.cancel()
+        await asyncio.gather(metrics_task, idle_task, return_exceptions=True)
+        await _metrics_scheduler.close()
+        _metrics_scheduler = None
+        ssh_mgr.shutdown_delivery()
+        ssh_mgr.disconnect_all(reason="server shutdown")
+        debug_log.close_on_shutdown()
 
 
 # FastAPI's automatic OpenTelemetry export stays off even if the environment
@@ -698,10 +592,6 @@ async def ws_endpoint(ws: WebSocket):
         for terminal in terminals:
             if terminal["fullscreen"]:
                 ssh_mgr.request_terminal_redraw(terminal["device_id"], terminal["run_id"], owner)
-        # Push cached metrics so the stats panel fills immediately
-        for did, m in _metrics_cache.items():
-            public = {k: v for k, v in m.items() if not k.startswith("_")}
-            await ws_mgr.send_to(ws, {"type": "metrics", "device_id": did, "data": public})
         loop = asyncio.get_running_loop()
         next_check = loop.time() + WS_REVALIDATE_SECONDS
         while True:
@@ -726,8 +616,12 @@ async def ws_endpoint(ws: WebSocket):
             if not isinstance(msg, dict):
                 continue
             if msg.get("type") == "select_device":
-                if _is_valid_selection(msg.get("id")):
-                    ws_mgr.set_selected_device(ws, msg.get("id"))
+                source = msg.get("source")
+                valid_source = "source" not in msg or (isinstance(source, str) and source in METRICS_SOURCES)
+                if valid_source and _is_valid_selection(msg.get("id")):
+                    ws_mgr.set_selected_device(ws, msg.get("id"), source)
+                    if _metrics_scheduler is not None:
+                        await _metrics_scheduler.send_cached(ws)
             elif msg.get("type") == "stay_connected":
                 ssh_mgr.stay_connected(owner)
             elif msg.get("type") == "term_claim":
@@ -906,6 +800,8 @@ async def upsert_device(body: DeviceIn, request: Request):
     finally:
         if identity_edit:
             ssh_mgr.end_identity_edit(d["id"])
+    if runtime_state._devices_cache is not cache_before:
+        await _refresh_metrics_settings()
     if not saved:
         if runtime_state._devices_cache is not cache_before:
             # The primary file was replaced before the backup write failed, so
@@ -929,21 +825,22 @@ async def delete_device(device_id: str):
     if len(devices) == len(runtime_state._devices_cache):
         return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
     cache_before = runtime_state._devices_cache
-    if not persistence._save(devices):
+    saved = persistence._save(devices)
+    if saved or runtime_state._devices_cache is not cache_before:
+        ws_mgr.unselect_device_everywhere(device_id)
+        ssh_mgr.disconnect(device_id, reason="device deleted")
+        await _refresh_metrics_settings()
+    if not saved:
         if runtime_state._devices_cache is not cache_before:
             # The primary file was replaced before the backup write failed, so
-            # the device is already gone from the live list. Close its session
-            # and update browsers so nothing stays attached to an unlisted device.
-            ws_mgr.unselect_device_everywhere(device_id)
-            ssh_mgr.disconnect(device_id, reason="device deleted")
+            # the deleted device is already gone from the live list.
             await ws_mgr.broadcast({"type": "devices", "devices": runtime_state._devices_cache})
         return {"ok": False, "error": _SAVE_ERROR}
-    ws_mgr.unselect_device_everywhere(device_id)
-    ssh_mgr.disconnect(device_id, reason="device deleted")
     credentials_cleared = True
     if not _snmp_store.available or _snmp_store.has_entry(device_id):
         async with _snmp_store.lock:
             credentials_cleared = _snmp_store.clear(device_id)
+            await _refresh_metrics_settings()
             if not _snmp_store.available:
                 msg = "SNMP CREDENTIALS DELETE FAILED: credential storage is unavailable."
                 debug_log._debug_write(msg)
@@ -975,7 +872,10 @@ async def update_commands(device_id: str, body: CommandsIn):
     if _config_too_large(devices):
         return {"ok": False, "error": _CONFIG_SIZE_ERROR}
     cache_before = runtime_state._devices_cache
-    if not persistence._save(devices):
+    saved = persistence._save(devices)
+    if runtime_state._devices_cache is not cache_before:
+        await _refresh_metrics_settings()
+    if not saved:
         if runtime_state._devices_cache is not cache_before:
             # The primary file was replaced before the backup write failed, so
             # the live list changed even though the save reports failure.
@@ -1067,9 +967,10 @@ async def set_snmp_credentials(device_id: str, body: SnmpCredentialsIn):
             return {"ok": False, "error": _SNMP_SETTINGS_CHANGED_ERROR}
         if isinstance(keys, str):
             return {"ok": False, "error": _SNMP_KEY_ERRORS.get(keys, _SNMP_KEY_ERROR)}
-        if not _snmp_store.set(device_id, keys, host, port):
-            return {"ok": False, "error": snmp_credentials.WRITE_ERROR}
-        return _snmp_status(current)
+        saved = _snmp_store.set(device_id, keys, host, port)
+        response = _snmp_status(current) if saved else {"ok": False, "error": snmp_credentials.WRITE_ERROR}
+        await _refresh_metrics_settings(device_id if saved else None)
+        return response
 
 
 @app.delete("/api/devices/{device_id}/snmp-credentials")
@@ -1081,7 +982,11 @@ async def clear_snmp_credentials(device_id: str):
             return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
         if not _snmp_store.available:
             return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
-        if not _snmp_store.clear(device_id):
+        had_entry = _snmp_store.has_entry(device_id)
+        cleared = _snmp_store.clear(device_id)
+        entry_removed = had_entry and not _snmp_store.has_entry(device_id)
+        await _refresh_metrics_settings(device_id if entry_removed else None)
+        if not cleared:
             return {"ok": False, "error": snmp_credentials.WRITE_ERROR}
         return {"ok": True}
 
