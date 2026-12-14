@@ -54,6 +54,7 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 APP_DIR="$TEST_ROOT/app"
 DATA_DIR="$TEST_ROOT/data"
 LOG_DIR="$TEST_ROOT/log"
+SNMP_CREDENTIALS_FILE="$DATA_DIR/snmp-credentials.json"
 chown() {{ :; }}
 python3() {{ :; }}
 {body}
@@ -170,6 +171,36 @@ printf 'mutations=%s\\n' "$(test -e "$TEST_ROOT/mutations" && cat "$TEST_ROOT/mu
     assert result.returncode == 0, result.stderr
     assert "private runtime file" in result.stdout
     assert "mutations=none" in result.stdout
+
+
+def test_installer_rejects_unsafe_snmp_login_file_before_runtime_mutation() -> None:
+    result = _run_installer_contract(
+        """
+mkdir -p "$DATA_DIR"
+printf '{}' > "$DATA_DIR/snmp-credentials.json"
+chown() { printf chown >> "$TEST_ROOT/mutations"; }
+chmod() { printf chmod >> "$TEST_ROOT/mutations"; }
+mv() { printf mv >> "$TEST_ROOT/mutations"; }
+is_safe_runtime_file() {
+  if [ "$1" = "$DATA_DIR/snmp-credentials.json" ]; then return 1; fi
+  return 0
+}
+ACCOUNT_STATE=managed-update
+if repair_runtime_storage; then exit 10; fi
+printf 'mutations=%s\\n' "$(test -e "$TEST_ROOT/mutations" && cat "$TEST_ROOT/mutations" || echo none)"
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "snmp-credentials.json is unsafe" in result.stdout
+    assert "mutations=none" in result.stdout
+
+
+def test_installer_repairs_snmp_login_file_ownership_and_mode() -> None:
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    metadata = installer.split("repair_runtime_storage_metadata() {", 1)[1].split("\nPY\n", 1)[0]
+    repaired = metadata.split("for filename in (", 1)[1].split(")", 1)[0]
+    assert '"snmp-credentials.json"' in repaired
 
 
 def test_installer_writes_restrictive_systemd_mask() -> None:
@@ -1238,7 +1269,10 @@ printf 'directory=%s devices=%s hosts=%s\\n' \\
     os.name == "nt",
     reason="the Windows sandbox cannot create POSIX symlinks for this shell contract",
 )
-@pytest.mark.parametrize("unsafe_path", ["$APP_DIR/devices.json", "$DATA_DIR/devices.json"])
+@pytest.mark.parametrize(
+    "unsafe_path",
+    ["$APP_DIR/devices.json", "$DATA_DIR/devices.json", "$DATA_DIR/snmp-credentials.json"],
+)
 def test_installer_rejects_real_symlinked_runtime_paths(unsafe_path: str) -> None:
     result = _run_installer_contract(
         f"""

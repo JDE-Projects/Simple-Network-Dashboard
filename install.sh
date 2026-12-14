@@ -35,6 +35,7 @@ CADDY_ROOT_CERT="${CADDY_DATA_HOME}/caddy/pki/authorities/local/root.crt"
 DASHBOARD_ROOT_CERT="${DATA_DIR}/caddy-root-ca.crt"
 AUTH_FILE="${DATA_DIR}/auth.json"
 SESSIONS_FILE="${DATA_DIR}/sessions.json"
+SNMP_CREDENTIALS_FILE="${DATA_DIR}/snmp-credentials.json"
 RESET_COMMAND="/usr/local/sbin/snd-reset-password"
 RESET_COMMAND_MARKER="# Simple Network Dashboard managed password reset command v1"
 CADDY_ROLLBACK_CADDYFILE=""
@@ -1261,7 +1262,7 @@ def repair_file(path):
 
 for directory in (data_dir, log_dir):
     repair_directory(directory)
-for filename in ("devices.json", "known_hosts", "auth.json", "sessions.json"):
+for filename in ("devices.json", "known_hosts", "auth.json", "sessions.json", "snmp-credentials.json"):
     repair_file(os.path.join(data_dir, filename))
 PY
 }
@@ -1295,6 +1296,10 @@ repair_runtime_storage() {
     fi
     if ! is_safe_runtime_file "$SESSIONS_FILE"; then
         echo "Error: private runtime file $SESSIONS_FILE is unsafe. Refusing install."
+        return 1
+    fi
+    if ! is_safe_runtime_file "$SNMP_CREDENTIALS_FILE"; then
+        echo "Error: private runtime file $SNMP_CREDENTIALS_FILE is unsafe. Refusing install."
         return 1
     fi
 
