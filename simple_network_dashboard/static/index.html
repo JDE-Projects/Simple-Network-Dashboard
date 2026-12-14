@@ -2161,6 +2161,7 @@ function wireCard(card, d) {
         setDevices(r.devices);
         renderDevices(); renderStats(); renderLibrary();
         if (openTabs[id]) closeTab(id);
+        if (r.warning) showErrorBanner(r.warning);
       } else {
         showErrorBanner(r.error || 'Delete failed: the device was NOT removed.');
       }

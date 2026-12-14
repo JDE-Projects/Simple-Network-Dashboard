@@ -407,3 +407,18 @@ def test_b14_snmp_errors_use_readable_source_specific_messages(screen):
     ):
         _send_metric(send, error=category)
         expect(page.locator("#statsPanel .err-msg")).to_have_text(message)
+
+
+def test_delete_shows_snmp_cleanup_warning(screen):
+    page, _, _ = screen
+    warning = "The device was deleted, but its SNMP credentials could not be removed."
+
+    def fulfill(route):
+        assert route.request.method == "DELETE"
+        route.fulfill(json={"ok": True, "devices": [SECOND], "warning": warning})
+
+    page.route(f"**/api/devices/{DEVICE['id']}", fulfill)
+    _card(page).locator("[data-del]").click()
+    page.click("#confirmYes")
+    expect(_card(page)).to_have_count(0)
+    expect(page.get_by_text(warning, exact=True)).to_be_visible()
