@@ -409,6 +409,17 @@ def test_b14_snmp_errors_use_readable_source_specific_messages(screen):
         expect(page.locator("#statsPanel .err-msg")).to_have_text(message)
 
 
+def test_snmp_encryption_note_follows_snmp_checkbox(screen):
+    page, _, _ = screen
+    _add(page)
+    note = page.locator("#fSnmpEncryptionNote")
+    page.check("#fSnmp")
+    expect(note).to_be_visible()
+    expect(note).to_have_text("Encryption: AES-128 (set the device's privacy protocol to AES)")
+    page.uncheck("#fSnmp")
+    expect(note).to_be_hidden()
+
+
 def test_delete_shows_snmp_cleanup_warning(screen):
     page, _, _ = screen
     warning = "The device was deleted, but its SNMP credentials could not be removed."
