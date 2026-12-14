@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pyasn1.type.univ import Null
 from pysnmp.hlapi.varbinds import CommandGeneratorVarBinds
 from pysnmp.proto import errind
 from pysnmp.proto.api import v2c
@@ -23,6 +24,9 @@ ENGINE_ID = bytes.fromhex("800000000102030405")
 AUTH_PASSWORD = "private-test-auth-password"
 PRIV_PASSWORD = "private-test-priv-password"
 SYS_NAME = "1.3.6.1.2.1.1.5.0"
+TEMP_LABEL_ROOT = "1.3.6.1.4.1.2021.13.16.2.1.2"
+TEMP_VALUE_ROOT = "1.3.6.1.4.1.2021.13.16.2.1.3"
+AFTER_TEMP_COLUMNS = "1.3.6.1.4.1.2021.16.1.0"
 EXPECTED_SCALARS = {
     SYS_NAME, "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.25.1.1.0",
     "1.3.6.1.4.1.2021.11.50.0", "1.3.6.1.4.1.2021.11.51.0",
@@ -110,6 +114,12 @@ def _keys():
     )
 
 
+async def _walk(root):
+    return await poller._walk_column(
+        poller.SnmpDeviceState(), poller._auth_data(_keys()), poller._transport(HOST, PORT), root
+    )
+
+
 def _create():
     return poller.create_v3_keys(
         HOST, PORT, "test-user", "SHA", AUTH_PASSWORD, "AES-128", PRIV_PASSWORD
@@ -150,6 +160,60 @@ def test_poll_resets_after_settings_change(agent, changed):
     assert asyncio.run(_fetch(state, **new_settings))["cpu_percent"] == 40.0
 
 
+@pytest.mark.parametrize(("oid", "value"), [
+    (AFTER_TEMP_COLUMNS, 1),
+    (TEMP_LABEL_ROOT, EndOfMibView()),
+    (TEMP_LABEL_ROOT + ".1", Null()),
+], ids=["outside-column", "end-of-view", "null"])
+def test_missing_column_makes_only_one_single_item_request(agent, oid, value):
+    async def missing_column(root, count):
+        return _reply((ObjectName(oid), value))
+
+    agent.bulk_hook = missing_column
+    assert asyncio.run(_walk(TEMP_LABEL_ROOT)) == {}
+    assert agent.bulk_calls == [(TEMP_LABEL_ROOT, 1)]
+
+
+def test_poll_succeeds_when_bulk_at_missing_temperature_root_would_time_out(agent):
+    async def temperature_reply(oid, count):
+        if oid == TEMP_LABEL_ROOT and count > 1:
+            return _reply(indication=errind.requestTimedOut)
+        if oid in (TEMP_LABEL_ROOT, TEMP_VALUE_ROOT):
+            return _reply((ObjectName(AFTER_TEMP_COLUMNS), 1))
+        return _reply((ObjectName(oid), EndOfMibView()))
+
+    agent.bulk_hook = temperature_reply
+    assert asyncio.run(_fetch(poller.SnmpDeviceState())) == {"hostname": "agent"}
+    assert [call for call in agent.bulk_calls if call[0] in (TEMP_LABEL_ROOT, TEMP_VALUE_ROOT)] == [
+        (TEMP_LABEL_ROOT, 1), (TEMP_VALUE_ROOT, 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "available_rows", [20, poller.SNMP_MAX_WALK_ROWS + 1], ids=["present", "row-cap"]
+)
+def test_present_column_walk_keeps_rows_and_batches_after_probe(agent, available_rows):
+    bindings = [
+        (ObjectName(f"{TEMP_LABEL_ROOT}.{index}"), index)
+        for index in range(1, available_rows + 1)
+    ]
+    bindings.append((ObjectName(AFTER_TEMP_COLUMNS), 0))
+
+    async def column_reply(oid, count):
+        start = 0 if oid == TEMP_LABEL_ROOT else int(oid.rsplit(".", 1)[1])
+        return _reply(*bindings[start:start + count])
+
+    agent.bulk_hook = column_reply
+    cap = poller.SNMP_MAX_WALK_ROWS
+    assert asyncio.run(_walk(TEMP_LABEL_ROOT)) == {
+        str(index): index for index in range(1, min(available_rows, cap) + 1)
+    }
+    assert agent.bulk_calls == [(TEMP_LABEL_ROOT, 1)] + [
+        (f"{TEMP_LABEL_ROOT}.{index}", min(16, cap - index))
+        for index in range(1, min(available_rows + 1, cap), 16)
+    ]
+
+
 def test_walk_stops_at_column_boundary_and_row_cap(agent, monkeypatch):
     monkeypatch.setattr(poller, "SNMP_MAX_WALK_ROWS", 17)
     load = "1.3.6.1.4.1.2021.10.1.3"
@@ -167,7 +231,7 @@ def test_walk_stops_at_column_boundary_and_row_cap(agent, monkeypatch):
     values = asyncio.run(_fetch(poller.SnmpDeviceState()))
     assert values == {"hostname": "agent", "load1": 1.0, "load5": 1.0, "load15": 1.0}
     assert [(oid, count) for oid, count in agent.bulk_calls if oid.startswith(load)] == [
-        (load, 16), (load + ".16", 1),
+        (load, 1), (load + ".1", 16),
     ]
     assert len(agent.bulk_calls) == len(EXPECTED_ROOTS) + 1
 

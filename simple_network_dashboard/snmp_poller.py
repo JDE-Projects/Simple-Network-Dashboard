@@ -471,7 +471,8 @@ async def _walk_column(state, auth, transport, root):
     cursor = prefix
     rows = {}
     while len(rows) < SNMP_MAX_WALK_ROWS:
-        count = min(16, SNMP_MAX_WALK_ROWS - len(rows))
+        # Probe with one item so a missing column cannot trigger a full batch past its prefix.
+        count = 1 if not rows else min(16, SNMP_MAX_WALK_ROWS - len(rows))
         bindings = await _request(
             state, snmp.bulk_cmd, auth, transport, 0, count, _object(cursor)
         )
