@@ -17,6 +17,10 @@ from simple_network_dashboard.ws_manager import (
 _METRICS_ERROR_SUMMARY_SECONDS = 5 * 60
 
 
+def _poll_interval(source: str) -> float:
+    return config.METRICS_INTERVAL if source == "node_exporter" else config.SNMP_INTERVAL
+
+
 @dataclass(frozen=True)
 class _Settings:
     host: str
@@ -138,6 +142,7 @@ class MetricsScheduler:
             await self._sockets.send_to(socket, {
                 "type": "metrics", "device_id": pair[0], "source": pair[1],
                 "sampled_at": state.sampled_at,
+                "stale": time.time() - state.sampled_at > 2 * _poll_interval(pair[1]),
                 "data": {key: value for key, value in state.result.items() if not key.startswith("_")},
             }, still_current=still_current)
 
@@ -172,8 +177,7 @@ class MetricsScheduler:
         state = self._pairs[pair]
         settings = state.settings
         state.last_start = self._clock()
-        state.due = state.last_start + (config.METRICS_INTERVAL if pair[1] == "node_exporter"
-                                       else config.SNMP_INTERVAL)
+        state.due = state.last_start + _poll_interval(pair[1])
         try:
             result = await self._fetch(pair, settings, state.result)
         except Exception as exc:  # noqa: BLE001 - fetch exceptions may contain credentials

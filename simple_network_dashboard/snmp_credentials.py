@@ -117,7 +117,19 @@ class CredentialStore:
         return device_id in self._entries
 
     def set(self, device_id: str, keys: SnmpV3Keys, host: str, port: int) -> bool:
-        return self._write({**self._entries, device_id: _Entry(keys, host, port)})
+        """Save one device's keys, or leave the previous file in place.
+
+        A write can replace the file before its durability check fails. The
+        previous entries are then written back; if that also fails, storage is
+        marked unavailable, since the file no longer matches what was saved.
+        """
+        previous = self._entries
+        if self._write({**previous, device_id: _Entry(keys, host, port)}):
+            return True
+        if self._entries is not previous and not self._write(previous):
+            self.available = False
+            _log("SNMP CREDENTIALS RESTORE FAILED: credential storage is unavailable until restart.")
+        return False
 
     def clear(self, device_id: str) -> bool:
         if not self.available:

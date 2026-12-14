@@ -6,15 +6,41 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from simple_network_dashboard import auth, main, persistence, runtime_state, snmp_credentials
+from simple_network_dashboard import (
+    auth,
+    main,
+    persistence,
+    runtime_state,
+    snmp_credentials,
+    snmp_poller,
+)
 from simple_network_dashboard.session_manager import LoginThrottle, SessionStore
 from tests.test_device_commands import _csrf_headers
-
 
 DEVICE = {"name": "Switch", "host": "192.168.1.20", "username": "ssh-user"}
 DEFAULT_SETTINGS = {"node_exporter": True, "snmp": {"enabled": False, "port": 161}}
 CUSTOM_SETTINGS = {"node_exporter": False, "snmp": {"enabled": True, "port": 1161}}
 COMMAND = {"name": "Status", "command": "uptime", "sudo": False, "confirm": ""}
+LOGIN = {
+    "username": "monitor-test-user", "auth_protocol": "SHA-256", "priv_protocol": "AES-128",
+    "auth_password": "private-test-auth-password", "priv_password": "private-test-priv-password",
+}
+KEYS = snmp_poller.SnmpV3Keys(
+    LOGIN["username"], "SHA-256", "AES-128", bytes.fromhex("800000000102030405"),
+    b"private-auth-key-material-32byte", b"private-priv-key",
+)
+
+
+@pytest.fixture
+def key_mock(monkeypatch):
+    calls = []
+
+    async def create(*args):
+        calls.append(args)
+        return KEYS
+
+    monkeypatch.setattr(snmp_poller, "create_v3_keys", create)
+    return calls
 
 
 @pytest.fixture
@@ -73,10 +99,10 @@ def test_legacy_device_load_gets_defaults_and_drops_unknown_fields(snmp_app, tmp
 
 
 @pytest.mark.parametrize("settings", [{}, CUSTOM_SETTINGS])
-def test_create_stores_source_settings(snmp_app, tmp_path, settings):
+def test_create_stores_source_settings(snmp_app, tmp_path, settings, key_mock):
     start, broadcast = snmp_app
     with start() as client:
-        body = post_device(client, **settings).json()
+        body = post_device(client, **(dict(settings, snmp_login=LOGIN) if settings else {})).json()
         assert body["ok"]
         device, = body["devices"]
         expected = settings or DEFAULT_SETTINGS
@@ -86,10 +112,10 @@ def test_create_stores_source_settings(snmp_app, tmp_path, settings):
         assert broadcast[-1] == {"type": "devices", "devices": [device]}
 
 
-def test_edit_preserves_omitted_source_settings(snmp_app):
+def test_edit_preserves_omitted_source_settings(snmp_app, key_mock):
     start, _ = snmp_app
     with start() as client:
-        device, = post_device(client, **CUSTOM_SETTINGS).json()["devices"]
+        device, = post_device(client, **CUSTOM_SETTINGS, snmp_login=LOGIN).json()["devices"]
         edited, = post_device(client, id=device["id"], name="Renamed").json()["devices"]
         assert edited == {**device, "name": "Renamed"}
 
@@ -119,10 +145,10 @@ def test_loader_refuses_invalid_source_settings(fields):
 
 
 @pytest.mark.parametrize("action", ["create", "edit", "commands", "delete"])
-def test_every_normal_save_rebuilds_devices_before_writing_and_broadcasting(snmp_app, tmp_path, action):
+def test_every_normal_save_rebuilds_devices_before_writing_and_broadcasting(snmp_app, tmp_path, action, key_mock):
     start, broadcast = snmp_app
     with start() as client:
-        existing, = post_device(client, commands=[COMMAND], **CUSTOM_SETTINGS).json()["devices"]
+        existing, = post_device(client, commands=[COMMAND], **CUSTOM_SETTINGS, snmp_login=LOGIN).json()["devices"]
         existing_id = existing["id"]
         other_id = next(
             d["id"] for d in post_device(client, name="Other").json()["devices"] if d["id"] != existing_id

@@ -15,7 +15,7 @@ import stat
 import sys
 import uuid
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from ipaddress import ip_address
 from typing import Annotated, Literal, Optional
 
@@ -24,7 +24,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from simple_network_dashboard import APP_VERSION, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
 from simple_network_dashboard.auth import load_auth_state, verify_password
@@ -672,8 +672,18 @@ class SnmpSettingsIn(BaseModel):
     port: Annotated[int, Field(strict=True, ge=1, le=65535)] = SNMP_DEFAULT_PORT
 
 
+class SnmpLoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    username: Annotated[str, Field(min_length=1, max_length=64)]
+    auth_protocol: Literal["SHA", "SHA-224", "SHA-256", "SHA-384", "SHA-512"]
+    priv_protocol: Literal["AES-128"]
+    auth_password: Annotated[SecretStr, Field(min_length=8, max_length=256, repr=False)]
+    priv_password: Annotated[SecretStr, Field(min_length=8, max_length=256, repr=False)]
+
+
 class DeviceIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     id:           Optional[str] = None
     name:         Annotated[str, Field(max_length=MAX_NAME_LEN)]
@@ -683,6 +693,7 @@ class DeviceIn(BaseModel):
     commands:     Optional[Annotated[list[CommandItem], Field(max_length=MAX_COMMANDS_PER_DEVICE)]] = None
     node_exporter: Annotated[bool, Field(strict=True)] = True
     snmp: SnmpSettingsIn = Field(default_factory=SnmpSettingsIn)
+    snmp_login: SnmpLoginIn | None = Field(default=None, repr=False)
 
 
 @app.get("/api/devices")
@@ -756,59 +767,142 @@ def _config_too_large(devices: list) -> bool:
 async def upsert_device(body: DeviceIn, request: Request):
     if runtime_state._recovery_mode:
         return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
-    d       = body.model_dump()
-    devices = copy.deepcopy(runtime_state._devices_cache)
-    identity_edit = False
-    if d.get("id"):
-        for i, existing in enumerate(devices):
-            if existing["id"] == d["id"]:
-                identity_edit = (d["host"] != existing["host"]
-                                 or d["username"] != existing["username"])
-                d["commands"] = _resolve_saved_commands(d["commands"], existing)
-                for field in ("node_exporter", "snmp"):
-                    if field not in body.model_fields_set:
-                        d[field] = existing.get(field, d[field])
-                devices[i] = persistence._norm(d)
-                break
+    d = body.model_dump(exclude={"snmp_login"})
+    device_id = body.id
+    existing = _find_device(device_id) if device_id else None
+    if device_id and existing is None:
+        return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
+    old_snmp = existing.get("snmp", {}) if existing else {}
+    snmp = old_snmp if existing and "snmp" not in body.model_fields_set else d["snmp"]
+    enabled = snmp.get("enabled", False)
+    was_enabled = old_snmp.get("enabled", False)
+    port = snmp.get("port", SNMP_DEFAULT_PORT)
+    login = body.snmp_login
+    if enabled and login is None and (
+        existing is None or not was_enabled or body.host != existing["host"]
+        or port != old_snmp.get("port", SNMP_DEFAULT_PORT)
+    ):
+        return {"ok": False, "error": "Enter the SNMP login."}
+    if not enabled and login is not None:
+        return {"ok": False, "error": _SNMP_DISABLED_ERROR}
+
+    disabling = was_enabled and not enabled
+    keys = None
+    credentials_cleared = True
+    rollback_error = None
+    store = _snmp_store
+    async with store.lock if login is not None or disabling else nullcontext():
+        if login is not None:
+            if runtime_state._recovery_mode:
+                return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
+            if not store.available:
+                return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
+            try:
+                keys = await snmp_poller.create_v3_keys(
+                    body.host, port, login.username, login.auth_protocol, login.auth_password.get_secret_value(),
+                    login.priv_protocol, login.priv_password.get_secret_value(),
+                )
+            except Exception:  # noqa: BLE001 - verification exceptions may contain credentials
+                return {"ok": False, "error": _SNMP_KEY_ERROR}
+            if isinstance(keys, str):
+                return {"ok": False, "error": _SNMP_KEY_ERRORS.get(keys, _SNMP_KEY_ERROR)}
+            if not store.available:
+                return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
+
+        if runtime_state._recovery_mode:
+            return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
+        # A concurrent save to another device is included in cache_before below.
+        if device_id and _find_device(device_id) != existing:
+            return {"ok": False, "error": _SNMP_SETTINGS_CHANGED_ERROR}
+
+        cache_before = runtime_state._devices_cache
+        devices = copy.deepcopy(cache_before)
+        identity_edit = False
+        if existing is not None:
+            index = next(i for i, device in enumerate(devices) if device["id"] == device_id)
+            identity_edit = body.host != existing["host"] or body.username != existing["username"]
+            d["commands"] = _resolve_saved_commands(d["commands"], existing)
+            for field in ("node_exporter", "snmp"):
+                if field not in body.model_fields_set:
+                    d[field] = existing.get(field, d[field])
+            devices[index] = persistence._norm(d)
         else:
-            return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
-    else:
-        if len(devices) >= MAX_DEVICES:
-            return {"ok": False, "error": _DEVICE_LIMIT_ERROR}
-        d["id"]       = "dev_" + uuid.uuid4().hex[:12]
-        d["commands"] = _resolve_saved_commands(d["commands"], None)
-        devices.append(persistence._norm(d))
-    if _config_too_large(devices):
-        return {"ok": False, "error": _CONFIG_SIZE_ERROR}
-    if identity_edit:
-        claim = ssh_mgr.begin_identity_edit(d["id"], _request_session_owner(request))
-        if not claim["ok"]:
-            if claim.get("same_owner"):
-                error = "Disconnect this device before changing its host or username."
-            elif claim.get("saving"):
-                error = "This device's settings are being saved. Try again."
-            else:
-                error = ("This device is in use by another session. Its host and "
-                         "username can't be changed until that session disconnects.")
-            return {"ok": False, "error": error}
-    cache_before = runtime_state._devices_cache
-    # This guard relies on the read, compare, and save above and below running
-    # synchronously on the event loop without yielding. If persistence moves to
-    # an executor, a set guard alone will not serialize whole-inventory saves.
-    try:
-        saved = persistence._save(devices)
-    finally:
+            if len(devices) >= MAX_DEVICES:
+                return {"ok": False, "error": _DEVICE_LIMIT_ERROR}
+            device_id = d["id"] = "dev_" + uuid.uuid4().hex[:12]
+            d["commands"] = _resolve_saved_commands(d["commands"], None)
+            devices.append(persistence._norm(d))
+        if _config_too_large(devices):
+            return {"ok": False, "error": _CONFIG_SIZE_ERROR}
         if identity_edit:
-            ssh_mgr.end_identity_edit(d["id"])
-    if runtime_state._devices_cache is not cache_before:
+            claim = ssh_mgr.begin_identity_edit(device_id, _request_session_owner(request))
+            if not claim["ok"]:
+                if claim.get("same_owner"):
+                    error = "Disconnect this device before changing its host or username."
+                elif claim.get("saving"):
+                    error = "This device's settings are being saved. Try again."
+                else:
+                    error = ("This device is in use by another session. Its host and "
+                             "username can't be changed until that session disconnects.")
+                return {"ok": False, "error": error}
+        # This guard relies on the read, compare, and save running synchronously
+        # on the event loop without yielding. If persistence moves to an executor,
+        # a set guard alone will not serialize whole-inventory saves.
+        try:
+            saved = persistence._save(devices)
+            if saved and keys is not None:
+                credential_error = _save_snmp_login(store, device_id, keys, body.host, port)
+                if credential_error is not None:
+                    rollback_error = _rollback_snmp_device_save(cache_before, credential_error)
+            elif login is not None and not saved and runtime_state._devices_cache is not cache_before:
+                rollback_error = _rollback_snmp_device_save(cache_before, _SAVE_ERROR)
+            elif saved and disabling:
+                credentials_cleared = store.clear(device_id)
+                if not credentials_cleared:
+                    _log_snmp_save("SNMP CREDENTIALS DELETE FAILED: could not remove the saved login.")
+        finally:
+            if identity_edit:
+                ssh_mgr.end_identity_edit(device_id)
+
+    if rollback_error is not None:
         await _refresh_metrics_settings()
+        await _broadcast_saved_devices()
+        return {"ok": False, "error": rollback_error}
+    if runtime_state._devices_cache is not cache_before:
+        await _refresh_metrics_settings(device_id if keys is not None else None)
     if not saved:
         if runtime_state._devices_cache is not cache_before:
             # The primary file was replaced before the backup write failed, so
             # the live list changed even though the save reports failure.
-            await ws_mgr.broadcast({"type": "devices", "devices": runtime_state._devices_cache})
+            await _broadcast_saved_devices()
         return {"ok": False, "error": _SAVE_ERROR}
-    return await _broadcast_saved_devices()
+    response = await _broadcast_saved_devices()
+    response["id"] = device_id
+    if not credentials_cleared:
+        response["warning"] = "The device was saved, but its SNMP credentials could not be removed."
+    return response
+
+
+def _log_snmp_save(message: str) -> None:
+    debug_log._debug_write(message)
+    print(message, flush=True)
+
+
+def _save_snmp_login(store: snmp_credentials.CredentialStore, device_id: str,
+                     keys: snmp_poller.SnmpV3Keys, host: str, port: int) -> str | None:
+    if store.set(device_id, keys, host, port):
+        return None
+    if not store.available:
+        return "The server could not restore the previous SNMP login. Check the server logs."
+    return f"{snmp_credentials.WRITE_ERROR} Nothing was saved."
+
+
+def _rollback_snmp_device_save(devices: list, error: str) -> str:
+    if persistence._save(devices):
+        _log_snmp_save("SNMP DEVICE SAVE ROLLED BACK: restored the previous device list.")
+        return error
+    _log_snmp_save("SNMP DEVICE RESTORE FAILED: could not restore the previous device list.")
+    return _SNMP_DEVICE_RESTORE_ERROR
 
 
 async def _broadcast_saved_devices() -> dict:
@@ -884,16 +978,7 @@ async def update_commands(device_id: str, body: CommandsIn):
     return await _broadcast_saved_devices()
 
 
-class SnmpCredentialsIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    username: Annotated[str, Field(min_length=1, max_length=64)]
-    auth_protocol: Literal["SHA", "SHA-224", "SHA-256", "SHA-384", "SHA-512"]
-    priv_protocol: Literal["AES-128"]
-    auth_password: Annotated[str, Field(min_length=8, max_length=256, repr=False)]
-    priv_password: Annotated[str, Field(min_length=8, max_length=256, repr=False)]
-
-
+_SNMP_DEVICE_RESTORE_ERROR = "The device was saved without its SNMP login."
 _SNMP_SETTINGS_CHANGED_ERROR = "The device settings changed while saving. Try again."
 _SNMP_DISABLED_ERROR = "Enable SNMP for this device before saving credentials."
 _SNMP_DELETE_WARNING = "The device was deleted, but its SNMP credentials could not be removed."
@@ -936,59 +1021,6 @@ async def get_snmp_credentials(device_id: str):
     if device is None:
         return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
     return _snmp_status(device)
-
-
-@app.put("/api/devices/{device_id}/snmp-credentials")
-async def set_snmp_credentials(device_id: str, body: SnmpCredentialsIn):
-    async with _snmp_store.lock:
-        if runtime_state._recovery_mode:
-            return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
-        device = _find_device(device_id)
-        if device is None:
-            return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
-        if not _snmp_store.available:
-            return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
-        if not device.get("snmp", {}).get("enabled", False):
-            return {"ok": False, "error": _SNMP_DISABLED_ERROR}
-        host, port = device["host"], device["snmp"]["port"]
-        try:
-            keys = await snmp_poller.create_v3_keys(
-                host, port, body.username, body.auth_protocol, body.auth_password,
-                body.priv_protocol, body.priv_password,
-            )
-        except Exception:
-            return {"ok": False, "error": _SNMP_KEY_ERROR}
-        current = _find_device(device_id)
-        if (
-            current is None or not current.get("snmp", {}).get("enabled", False)
-            or current["host"] != host or current["snmp"]["port"] != port
-            or runtime_state._recovery_mode or not _snmp_store.available
-        ):
-            return {"ok": False, "error": _SNMP_SETTINGS_CHANGED_ERROR}
-        if isinstance(keys, str):
-            return {"ok": False, "error": _SNMP_KEY_ERRORS.get(keys, _SNMP_KEY_ERROR)}
-        saved = _snmp_store.set(device_id, keys, host, port)
-        response = _snmp_status(current) if saved else {"ok": False, "error": snmp_credentials.WRITE_ERROR}
-        await _refresh_metrics_settings(device_id if saved else None)
-        return response
-
-
-@app.delete("/api/devices/{device_id}/snmp-credentials")
-async def clear_snmp_credentials(device_id: str):
-    async with _snmp_store.lock:
-        if runtime_state._recovery_mode:
-            return {"ok": False, "error": _RECOVERY_READ_ONLY_ERROR}
-        if _find_device(device_id) is None:
-            return {"ok": False, "error": _UNKNOWN_DEVICE_ERROR}
-        if not _snmp_store.available:
-            return {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
-        had_entry = _snmp_store.has_entry(device_id)
-        cleared = _snmp_store.clear(device_id)
-        entry_removed = had_entry and not _snmp_store.has_entry(device_id)
-        await _refresh_metrics_settings(device_id if entry_removed else None)
-        if not cleared:
-            return {"ok": False, "error": snmp_credentials.WRITE_ERROR}
-        return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

@@ -597,6 +597,6 @@ def test_connect_does_not_replay_all_cached_results(tmp_path, monkeypatch):
         message = websocket.receive_json()
         assert message == {
             "type": "metrics", "device_id": "dev", "source": "snmp",
-            "sampled_at": scheduler._pairs[SNMP].sampled_at, "data": {"ram": 3},
+            "sampled_at": scheduler._pairs[SNMP].sampled_at, "stale": False, "data": {"ram": 3},
         }
     asyncio.run(scheduler.close())

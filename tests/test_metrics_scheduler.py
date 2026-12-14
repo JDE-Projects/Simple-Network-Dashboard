@@ -5,6 +5,9 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import pytest
+from starlette.requests import Request
+
 from simple_network_dashboard import config, debug_log, snmp_credentials, snmp_poller
 from simple_network_dashboard.metrics_scheduler import MetricsScheduler
 from simple_network_dashboard.ws_manager import _WSManager
@@ -387,9 +390,35 @@ def test_metrics_message_shape(monkeypatch):
             await h.tick()
             assert h.frames[0][1] == {
                 "type": "metrics", "device_id": "dev", "source": "node_exporter",
-                "sampled_at": 1234.5, "data": {"cpu_percent": 5.0},
+                "sampled_at": 1234.5, "stale": False, "data": {"cpu_percent": 5.0},
             }
             assert isinstance(h.frames[0][1]["sampled_at"], float)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("pair", "interval"), [(NE, "METRICS_INTERVAL"), (SNMP, "SNMP_INTERVAL")])
+def test_metrics_staleness_uses_source_interval(monkeypatch, pair, interval):
+    from simple_network_dashboard import metrics_scheduler
+
+    monkeypatch.setattr(config, "METRICS_INTERVAL", 2)
+    monkeypatch.setattr(config, "SNMP_INTERVAL", 7)
+    now = 1234.5
+    monkeypatch.setattr(metrics_scheduler.time, "time", lambda: now)
+
+    async def exercise():
+        nonlocal now
+        async with Harness().running() as h:
+            viewer = h.select(pair)
+            await h.tick()
+            assert h.frames[-1][1]["stale"] is False
+            now += 2 * getattr(config, interval)
+            await h.scheduler.send_cached(viewer)
+            assert h.frames[-1][1]["stale"] is False
+            now += 0.25
+            await h.scheduler.send_cached(viewer)
+            assert h.frames[-1][1]["stale"] is True
+            assert h.frames[-1][1]["sampled_at"] == 1234.5
+
     asyncio.run(exercise())
 
 
@@ -442,6 +471,7 @@ def test_credential_change_discards_snmp_state(monkeypatch):
         events = []
         states = []
         keys = snmp_poller.SnmpV3Keys("viewer", "SHA-256", "AES-128", b"id", b"auth", b"priv")
+        new_keys = snmp_poller.SnmpV3Keys("viewer", "SHA-256", "AES-128", b"id", b"new-auth", b"priv")
 
         def make_state():
             state = SimpleNamespace(discard_engine=lambda: events.append("closed"))
@@ -458,7 +488,7 @@ def test_credential_change_discards_snmp_state(monkeypatch):
                     await allow_cleanup.wait()
                     events.append("finished")
                     raise
-            assert login is keys
+            assert login is new_keys
             return {}
 
         def replace_credentials(path, contents, replaced):
@@ -477,35 +507,40 @@ def test_credential_change_discards_snmp_state(monkeypatch):
             monkeypatch.setattr(main.runtime_state, "_devices_cache", list(h.devices.values()))
             monkeypatch.setattr(main.runtime_state, "_recovery_mode", False)
 
-            clearing = asyncio.create_task(main.clear_snmp_credentials("dev"))
+            def save(devices):
+                main.runtime_state._devices_cache = devices
+                h.devices = {device["id"]: device for device in devices}
+                return True
+
+            async def localize(*_):
+                return new_keys
+
+            monkeypatch.setattr(main.persistence, "_save", save)
+            monkeypatch.setattr(main.ws_mgr, "broadcast", lambda _: asyncio.sleep(0))
+            monkeypatch.setattr(snmp_poller, "create_v3_keys", localize)
+            main.runtime_state._devices_cache[0]["username"] = "ssh-user"
+            fields = {"id": "dev", "name": "Device", "host": "dev", "username": "ssh-user"}
+            body = main.DeviceIn(**fields, snmp_login={
+                "username": "viewer", "auth_protocol": "SHA-256", "auth_password": "example-auth",
+                "priv_protocol": "AES-128", "priv_password": "example-priv",
+            })
+            request = Request({"type": "http"})
+            saving = asyncio.create_task(main.upsert_device(body, request))
             try:
                 await asyncio.wait_for(cleanup_started.wait(), 1)
                 await h.tick(config.SNMP_INTERVAL)
                 assert events == ["started"]
             finally:
                 allow_cleanup.set()
-            assert await clearing == {"ok": True}
+            assert (await saving)["ok"]
             assert events == ["started", "finished", "closed"]
-
-            async def localize(*_):
-                return keys
-
-            def replace_then_fail(path, contents, replaced):
-                replaced()
-                raise OSError("simulated durability failure")
-
-            monkeypatch.setattr(snmp_poller, "create_v3_keys", localize)
-            monkeypatch.setattr(main.persistence, "_write_private_payload", replace_then_fail)
-            body = main.SnmpCredentialsIn(
-                username="viewer", auth_protocol="SHA-256", auth_password="example-auth",
-                priv_protocol="AES-128", priv_password="example-priv",
-            )
-            assert await main.set_snmp_credentials("dev", body) == {
-                "ok": False, "error": snmp_credentials.WRITE_ERROR,
-            }
             await h.tick()
             assert events == ["started", "finished", "closed", "started"]
             assert len(states) == 2
+            disabling = main.DeviceIn(**fields, snmp={"enabled": False})
+            assert (await main.upsert_device(disabling, request))["ok"]
+            assert events[-1] == "closed"
+            assert not store.has_entry("dev")
     asyncio.run(exercise())
 
 

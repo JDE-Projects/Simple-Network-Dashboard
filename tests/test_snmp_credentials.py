@@ -9,25 +9,24 @@ from dataclasses import replace
 
 import pytest
 
-from simple_network_dashboard import debug_log, main, persistence, runtime_state
-from simple_network_dashboard.config import APP_NAME
+from simple_network_dashboard import (
+    debug_log,
+    main,
+    persistence,
+    runtime_state,
+    snmp_credentials,
+)
 from simple_network_dashboard import snmp_poller as poller
-from tests.test_device_commands import _csrf_headers
+from simple_network_dashboard.config import APP_NAME
 from tests import test_snmp_settings
-from tests.test_snmp_settings import CUSTOM_SETTINGS, DEVICE, post_device
+from tests.test_device_commands import _csrf_headers
+from tests.test_snmp_settings import CUSTOM_SETTINGS, DEVICE, KEYS, post_device
+from tests.test_snmp_settings import LOGIN as BODY
 
 # Shared fixture: pytest finds it through this module attribute.
 snmp_app = test_snmp_settings.snmp_app
+key_mock = test_snmp_settings.key_mock
 
-BODY = {
-    "username": "monitor-test-user", "auth_protocol": "SHA-256", "priv_protocol": "AES-128",
-    "auth_password": "private-test-auth-password", "priv_password": "private-test-priv-password",
-}
-ENGINE_ID = bytes.fromhex("800000000102030405")
-KEYS = poller.SnmpV3Keys(
-    BODY["username"], "SHA-256", "AES-128", ENGINE_ID,
-    b"private-auth-key-material-32byte", b"private-priv-key",
-)
 ERROR_DETAIL = "private exception detail"
 SAVED = {
     "ok": True, "status": "saved", "username": BODY["username"],
@@ -36,7 +35,7 @@ SAVED = {
 NOT_SAVED = {"ok": True, "status": "not_saved"}
 RECORD = {
     "username": BODY["username"], "auth_protocol": "SHA-256", "priv_protocol": "AES-128",
-    "engine_id": ENGINE_ID.hex(), "auth_key": KEYS.auth_key.hex(), "priv_key": KEYS.priv_key.hex(),
+    "engine_id": KEYS.engine_id.hex(), "auth_key": KEYS.auth_key.hex(), "priv_key": KEYS.priv_key.hex(),
     "host": DEVICE["host"], "port": CUSTOM_SETTINGS["snmp"]["port"],
 }
 
@@ -53,44 +52,22 @@ def debug_lines(monkeypatch):
     return lines
 
 
-@pytest.fixture
-def key_mock(monkeypatch):
-    calls = []
-
-    async def create(*args):
-        calls.append(args)
-        return KEYS
-
-    monkeypatch.setattr(poller, "create_v3_keys", create)
-    return calls
-
-
 def _device(client, **fields):
-    response = post_device(client, **{**CUSTOM_SETTINGS, **fields}).json()
+    response = _save_login(client, **{**CUSTOM_SETTINGS, **fields}).json()
     assert response["ok"]
-    return response["devices"][-1]["id"]
+    return response["id"]
 
 
 def _url(device_id):
     return f"/api/devices/{device_id}/snmp-credentials"
 
 
-def _put(client, device_id, **fields):
-    return client.put(_url(device_id), json={**BODY, **fields}, headers=_csrf_headers(client))
-
-
-def _clear(client, device_id):
-    return client.delete(_url(device_id), headers=_csrf_headers(client))
+def _save_login(client, login=None, **fields):
+    return post_device(client, snmp_login=BODY if login is None else login, **fields)
 
 
 def _delete(client, device_id):
     return client.delete(f"/api/devices/{device_id}", headers=_csrf_headers(client))
-
-
-def _edit(client, device_id, **fields):
-    response = post_device(client, id=device_id, **fields)
-    assert response.json()["ok"]
-    return response
 
 
 def _no_secrets(*outputs, allow_username=False):
@@ -107,12 +84,12 @@ def _no_secrets(*outputs, allow_username=False):
 def test_missing_store_can_set_and_reload_keys(snmp_app, storage_path, key_mock, debug_lines, capsys, caplog):
     start, _ = snmp_app
     with start() as client:
-        device_id = _device(client)
-        assert client.get(_url(device_id)).json() == NOT_SAVED
-        assert _clear(client, device_id).json() == {"ok": True}
         assert not storage_path.exists()
-        response = _put(client, device_id)
-        assert response.json() == SAVED
+        response = _save_login(client, **CUSTOM_SETTINGS)
+        device_id = response.json()["id"]
+        assert response.json()["ok"]
+        assert response.json()["devices"] == client.get("/api/devices").json()
+        assert response.json()["devices"][0]["id"] == device_id
         assert key_mock == [(
             RECORD["host"], RECORD["port"], BODY["username"], BODY["auth_protocol"],
             BODY["auth_password"], BODY["priv_protocol"], BODY["priv_password"],
@@ -123,7 +100,8 @@ def test_missing_store_can_set_and_reload_keys(snmp_app, storage_path, key_mock,
         assert not storage_path.with_suffix(".json.bak").exists()
         status = client.get(_url(device_id))
         assert status.json() == SAVED
-        _no_secrets(response.text, status.text, allow_username=True)
+        _no_secrets(response.text)
+        _no_secrets(status.text, allow_username=True)
 
     with start() as client:
         assert client.get(_url(device_id)).json() == SAVED
@@ -134,7 +112,7 @@ def test_missing_store_can_set_and_reload_keys(snmp_app, storage_path, key_mock,
 def test_credentials_file_is_private(snmp_app, storage_path, key_mock):
     start, _ = snmp_app
     with start() as client:
-        assert _put(client, _device(client)).json() == SAVED
+        _device(client)
         assert stat.S_IMODE(storage_path.stat().st_mode) == 0o600
 
 
@@ -170,11 +148,12 @@ def test_bad_file_latches_storage_problem(snmp_app, storage_path, bad_file, monk
         monkeypatch.setattr(builtins, "open", deny)
 
     with start() as client:
-        device_id = _device(client)
+        device_id = post_device(client).json()["id"]
         assert client.get(_url(device_id)).json() == {"ok": True, "status": "storage_problem"}
-        error = {"ok": False, "error": "SNMP credential storage is unavailable. Check the server logs."}
-        assert _put(client, device_id).json() == error
-        assert _clear(client, device_id).json() == error
+        before = client.get("/api/devices").json()
+        error = {"ok": False, "error": snmp_credentials.STORAGE_ERROR}
+        assert _save_login(client, id=device_id, **CUSTOM_SETTINGS).json() == error
+        assert client.get("/api/devices").json() == before
         assert not key_mock
         assert storage_path.read_bytes() == original
     stdout = capsys.readouterr().out
@@ -195,34 +174,48 @@ def test_bad_file_latches_storage_problem(snmp_app, storage_path, bad_file, monk
     ("no snmp data", "The SNMP device returned no data."),
     ("failed", "The server could not verify the SNMP credentials."),
     (ERROR_DETAIL, "The server could not verify the SNMP credentials."),
+    (OSError(ERROR_DETAIL), "The server could not verify the SNMP credentials."),
 ])
 def test_key_creation_error_is_fixed_and_saves_nothing(
     snmp_app, storage_path, monkeypatch, debug_lines, capsys, caplog, result, message,
 ):
     async def fail(*args):
+        if isinstance(result, Exception):
+            raise result
         return result
 
     monkeypatch.setattr(poller, "create_v3_keys", fail)
     start, _ = snmp_app
     with start() as client:
-        device_id = _device(client)
-        response = _put(client, device_id)
+        response = _save_login(client, **CUSTOM_SETTINGS)
         assert response.json() == {"ok": False, "error": message}
+        assert client.get("/api/devices").json() == []
+        assert not (storage_path.parent / "devices.json").exists()
         assert not storage_path.exists()
     _no_secrets(response.text, *debug_lines, capsys.readouterr().out, caplog.text)
 
 
-def test_unknown_device_and_disabled_snmp_refuse_set(snmp_app, storage_path, key_mock):
+def test_missing_login_saves_nothing(snmp_app, storage_path, key_mock):
+    start, broadcast = snmp_app
+    with start() as client:
+        assert post_device(client, **CUSTOM_SETTINGS).json() == {
+            "ok": False, "error": "Enter the SNMP login.",
+        }
+        assert client.get("/api/devices").json() == []
+        assert not (storage_path.parent / "devices.json").exists()
+        assert not storage_path.exists() and not key_mock and not broadcast
+
+
+def test_unknown_device_and_disabled_snmp_refuse_login(snmp_app, storage_path, key_mock):
     start, _ = snmp_app
     with start() as client:
         unknown = {"ok": False, "error": "That device does not exist."}
         assert client.get(_url("unknown")).json() == unknown
-        assert _put(client, "unknown").json() == unknown
-        assert _clear(client, "unknown").json() == unknown
-        device_id = _device(client, snmp={"enabled": False})
-        assert _put(client, device_id).json() == {
+        assert _save_login(client, id="unknown", **CUSTOM_SETTINGS).json() == unknown
+        assert _save_login(client).json() == {
             "ok": False, "error": "Enable SNMP for this device before saving credentials.",
         }
+        assert client.get("/api/devices").json() == []
         assert not key_mock and not storage_path.exists()
 
 
@@ -231,134 +224,199 @@ def test_unknown_device_and_disabled_snmp_refuse_set(snmp_app, storage_path, key
 def test_password_length_limits(snmp_app, storage_path, key_mock, field, length):
     start, _ = snmp_app
     with start() as client:
-        response = _put(client, _device(client), **{field: "x" * length})
+        response = _save_login(client, {**BODY, field: "x" * length}, **CUSTOM_SETTINGS)
         if 8 <= length <= 256:
-            assert response.json() == SAVED
+            assert response.json()["ok"]
             assert len(key_mock) == 1
         else:
             assert response.status_code == 422
             assert not key_mock and not storage_path.exists()
 
 
-def test_malformed_put_is_private(snmp_app, storage_path, key_mock, debug_lines, capsys, caplog):
+def test_malformed_login_is_private(snmp_app, storage_path, key_mock, debug_lines, capsys, caplog):
     start, _ = snmp_app
     with start() as client:
-        response = _put(client, _device(client), extra=ERROR_DETAIL)
+        response = _save_login(client, {**BODY, "extra": ERROR_DETAIL}, **CUSTOM_SETTINGS)
         assert response.status_code == 422
         assert response.json() == {"ok": False, "error": "The request was not valid."}
         assert not key_mock and not storage_path.exists()
     _no_secrets(response.text, *debug_lines, capsys.readouterr().out, caplog.text)
 
 
-def test_host_change_hides_keys_until_original_host_returns(snmp_app, storage_path, key_mock):
+@pytest.mark.parametrize("storage_unavailable", [False, True])
+def test_rename_preserves_login_without_verification(snmp_app, storage_path, key_mock, storage_unavailable):
     start, _ = snmp_app
     with start() as client:
         device_id = _device(client)
-        assert _put(client, device_id).json() == SAVED
         original = storage_path.read_bytes()
-        _edit(client, device_id, host="192.168.1.21")
-        assert client.get(_url(device_id)).json() == NOT_SAVED
-        _edit(client, device_id, host=DEVICE["host"])
+        main._snmp_store.available = not storage_unavailable
+        assert post_device(client, id=device_id, name="Renamed").json()["ok"]
+        assert len(key_mock) == 1
+        assert storage_path.read_bytes() == original
+        status = {"ok": True, "status": "storage_problem"} if storage_unavailable else SAVED
+        assert client.get(_url(device_id)).json() == status
+
+
+@pytest.mark.parametrize("change", [
+    {"host": "192.168.1.21"},
+    {"snmp": {"enabled": True, "port": 2161}},
+])
+def test_address_change_requires_login(snmp_app, storage_path, key_mock, change):
+    start, _ = snmp_app
+    with start() as client:
+        device_id = _device(client)
+        original = storage_path.read_bytes()
+        before = client.get("/api/devices").json()
+        assert post_device(client, id=device_id, **change).json() == {
+            "ok": False, "error": "Enter the SNMP login.",
+        }
+        assert client.get("/api/devices").json() == before
+        assert len(key_mock) == 1 and storage_path.read_bytes() == original
+        response = _save_login(client, id=device_id, **change).json()
+        assert response["ok"] and response["id"] == device_id
+        assert key_mock[-1][:2] == (
+            change.get("host", RECORD["host"]),
+            change.get("snmp", {}).get("port", RECORD["port"]),
+        )
         assert client.get(_url(device_id)).json() == SAVED
-        assert storage_path.read_bytes() == original
+        assert storage_path.read_bytes() != original
 
 
-def test_snmp_port_change_hides_keys(snmp_app, storage_path, key_mock):
+def test_reenable_requires_login(snmp_app, storage_path, key_mock):
+    start, _ = snmp_app
+    with start() as client:
+        device_id = post_device(client).json()["id"]
+        assert post_device(client, id=device_id, **CUSTOM_SETTINGS).json() == {
+            "ok": False, "error": "Enter the SNMP login.",
+        }
+        assert not key_mock and not storage_path.exists()
+        assert _save_login(client, id=device_id, **CUSTOM_SETTINGS).json()["ok"]
+        assert client.get(_url(device_id)).json() == SAVED
+
+
+@pytest.mark.parametrize("fail_clear", [False, True])
+def test_disabling_snmp_clears_login(snmp_app, storage_path, key_mock, monkeypatch, debug_lines, fail_clear):
     start, _ = snmp_app
     with start() as client:
         device_id = _device(client)
-        assert _put(client, device_id).json() == SAVED
         original = storage_path.read_bytes()
-        _edit(client, device_id, snmp={"enabled": True, "port": 2161})
-        assert client.get(_url(device_id)).json() == NOT_SAVED
-        assert storage_path.read_bytes() == original
+        if fail_clear:
+            monkeypatch.setattr(main._snmp_store, "clear", lambda _: False)
+        response = post_device(client, id=device_id, snmp={"enabled": False, "port": 1161}).json()
+        assert response["ok"] and response["id"] == device_id
+        assert not response["devices"][0]["snmp"]["enabled"]
+        if fail_clear:
+            assert response["warning"] == "The device was saved, but its SNMP credentials could not be removed."
+            assert any("SNMP CREDENTIALS DELETE FAILED" in line for line in debug_lines)
+            assert storage_path.read_bytes() == original
+        else:
+            assert "warning" not in response
+            assert client.get(_url(device_id)).json() == NOT_SAVED
+            assert json.loads(storage_path.read_bytes())["devices"] == {}
+        assert len(key_mock) == 1
 
 
-@pytest.mark.parametrize("change", ["host", "port", "disabled", "deleted", "recovery", "storage"])
-def test_mid_set_changes_prevent_save(snmp_app, storage_path, monkeypatch, debug_lines, capsys, caplog, change):
+def test_login_change_at_same_address(snmp_app, storage_path, key_mock, monkeypatch):
     start, _ = snmp_app
     with start() as client:
         device_id = _device(client)
+
+        async def replacement(*args):
+            key_mock.append(args)
+            return replace(KEYS, username="replacement-user", auth_key=b"x" * 32)
+
+        monkeypatch.setattr(poller, "create_v3_keys", replacement)
+        assert _save_login(client, {**BODY, "username": "replacement-user"}, id=device_id).json()["ok"]
+        assert len(key_mock) == 2 and key_mock[-1][:3] == (RECORD["host"], RECORD["port"], "replacement-user")
+        assert client.get(_url(device_id)).json() == {**SAVED, "username": "replacement-user"}
+        assert json.loads(storage_path.read_bytes())["devices"][device_id]["auth_key"] == (b"x" * 32).hex()
+
+
+@pytest.mark.parametrize("change", ["name", "commands", "deleted", "recovery", "storage", "other"])
+def test_changes_during_verification(snmp_app, storage_path, key_mock, monkeypatch, change):
+    start, _ = snmp_app
+    with start() as client:
+        device_id = _device(client)
+        original = storage_path.read_bytes()
 
         async def change_settings(*args):
-            if change == "host":
-                await asyncio.to_thread(_edit, client, device_id, host="192.168.1.21")
-            elif change == "port":
-                await asyncio.to_thread(_edit, client, device_id, snmp={"enabled": True, "port": 2161})
-            elif change == "disabled":
-                await asyncio.to_thread(_edit, client, device_id, snmp={"enabled": False, "port": 1161})
-            elif change == "deleted":
-                response = await asyncio.to_thread(_delete, client, device_id)
+            assert main._snmp_store.lock.locked()
+            if change == "name":
+                response = await asyncio.to_thread(post_device, client, id=device_id, name="Concurrent edit")
                 assert response.json()["ok"]
+            elif change == "commands":
+                response = await asyncio.to_thread(
+                    client.put, f"/api/devices/{device_id}/commands",
+                    json={"commands": [test_snmp_settings.COMMAND]}, headers=_csrf_headers(client),
+                )
+                assert response.json()["ok"]
+            elif change == "deleted":
+                # The delete publishes the new inventory before waiting to clear the login.
+                delete_task = asyncio.create_task(asyncio.to_thread(_delete, client, device_id))
+                pending_deletes.append(delete_task)
+                async with asyncio.timeout(5):
+                    while main._find_device(device_id) is not None:
+                        await asyncio.sleep(0.01)
             elif change == "recovery":
                 runtime_state._recovery_mode = True
-            else:
+            elif change == "storage":
                 main._snmp_store.available = False
+            else:
+                response = await asyncio.to_thread(post_device, client, name="Other device")
+                assert response.json()["ok"]
             return KEYS
 
+        pending_deletes = []
+
+        async def exercise():
+            response = await asyncio.to_thread(_save_login, client, id=device_id, name="Verified edit")
+            for task in pending_deletes:
+                assert (await task).json()["ok"]
+            return response
+
         monkeypatch.setattr(poller, "create_v3_keys", change_settings)
-        response = _put(client, device_id)
-        assert response.json() == {"ok": False, "error": "The device settings changed while saving. Try again."}
-        assert not storage_path.exists()
-    _no_secrets(response.text, *debug_lines, capsys.readouterr().out, caplog.text)
+        response = client.portal.call(exercise)
+        devices = client.get("/api/devices").json()
+        if change == "other":
+            assert response.json()["ok"]
+            assert [device["name"] for device in devices] == ["Verified edit", "Other device"]
+        else:
+            errors = {"recovery": main._RECOVERY_READ_ONLY_ERROR, "storage": snmp_credentials.STORAGE_ERROR}
+            assert response.json() == {
+                "ok": False,
+                "error": errors.get(change, "The device settings changed while saving. Try again."),
+            }
+            if change == "deleted":
+                assert devices == []
+                assert json.loads(storage_path.read_bytes())["devices"] == {}
+            else:
+                assert storage_path.read_bytes() == original
+                assert devices[0]["name"] == ("Concurrent edit" if change == "name" else DEVICE["name"])
+                assert devices[0]["commands"] == ([test_snmp_settings.COMMAND] if change == "commands" else [])
 
 
-def test_clear_waits_for_slow_set(snmp_app, storage_path, monkeypatch):
+def test_recovery_mode_refuses_save_with_login(snmp_app, storage_path, key_mock):
     start, _ = snmp_app
     with start() as client:
         device_id = _device(client)
-
-        async def race_requests():
-            verifying = asyncio.Event()
-            allow_set = asyncio.Event()
-            clear_waiting = asyncio.Event()
-            original_lock = main._snmp_store.lock
-
-            class ObservedLock:
-                async def __aenter__(self):
-                    if original_lock.locked():
-                        clear_waiting.set()
-                    return await original_lock.__aenter__()
-
-                async def __aexit__(self, *args):
-                    return await original_lock.__aexit__(*args)
-
-            async def slow(*args):
-                verifying.set()
-                await allow_set.wait()
-                return KEYS
-
-            monkeypatch.setattr(main._snmp_store, "lock", ObservedLock())
-            monkeypatch.setattr(poller, "create_v3_keys", slow)
-            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
-                setting = group.create_task(asyncio.to_thread(_put, client, device_id))
-                try:
-                    await verifying.wait()
-                    clearing = group.create_task(asyncio.to_thread(_clear, client, device_id))
-                    await clear_waiting.wait()
-                    assert not clearing.done()
-                    assert not storage_path.exists()
-                finally:
-                    allow_set.set()
-            assert setting.result().json() == SAVED
-            assert clearing.result().json() == {"ok": True}
-
-        client.portal.call(race_requests)
-        assert client.get(_url(device_id)).json() == NOT_SAVED
-        assert json.loads(storage_path.read_text(encoding="utf-8"))["devices"] == {}
-
-
-def test_recovery_mode_refuses_set_and_clear(snmp_app, storage_path, key_mock):
-    start, _ = snmp_app
-    with start() as client:
-        device_id = _device(client)
-        assert _put(client, device_id).json() == SAVED
         original = storage_path.read_bytes()
+        before = client.get("/api/devices").json()
         runtime_state._recovery_mode = True
-        error = {"ok": False, "error": main._RECOVERY_READ_ONLY_ERROR}
-        assert _put(client, device_id).json() == error
-        assert _clear(client, device_id).json() == error
+        assert _save_login(client, id=device_id, name="Blocked edit").json() == {
+            "ok": False, "error": main._RECOVERY_READ_ONLY_ERROR,
+        }
+        assert client.get("/api/devices").json() == before
         assert storage_path.read_bytes() == original and len(key_mock) == 1
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_credential_write_routes_removed(snmp_app, key_mock, method):
+    start, _ = snmp_app
+    with start() as client:
+        device_id = _device(client)
+        response = client.request(method, _url(device_id), json=BODY, headers=_csrf_headers(client))
+        assert response.status_code in {404, 405}
+        assert client.get(_url(device_id)).json() == SAVED
 
 
 @pytest.mark.parametrize("fail_devices", [False, True])
@@ -368,7 +426,6 @@ def test_delete_clears_credentials_only_after_confirmed_device_save(
     start, _ = snmp_app
     with start() as client:
         device_id = _device(client)
-        assert _put(client, device_id).json() == SAVED
         original = storage_path.read_bytes()
         real_write = persistence._write_private_payload
         paths = []
@@ -401,7 +458,6 @@ def test_credential_replace_failure_preserves_previous_file(
     start, _ = snmp_app
     with start() as client:
         device_id = _device(client)
-        assert _put(client, device_id).json() == SAVED
         original = storage_path.read_bytes()
         real_replace = persistence.os.replace
 
@@ -416,8 +472,10 @@ def test_credential_replace_failure_preserves_previous_file(
                 return replace(KEYS, username="replacement-user")
 
             monkeypatch.setattr(poller, "create_v3_keys", new_keys)
-            response = _put(client, device_id, username="replacement-user")
-            assert response.json() == {"ok": False, "error": "The server could not write SNMP credentials."}
+            response = _save_login(client, {**BODY, "username": "replacement-user"}, id=device_id)
+            assert response.json() == {
+                "ok": False, "error": "The server could not write SNMP credentials. Nothing was saved.",
+            }
             assert client.get(_url(device_id)).json() == SAVED
         else:
             response = _delete(client, device_id)
@@ -431,3 +489,108 @@ def test_credential_replace_failure_preserves_previous_file(
     assert "SNMP CREDENTIALS WRITE FAILED" in stdout
     assert any("SNMP CREDENTIALS WRITE FAILED" in line for line in debug_lines)
     _no_secrets(response.text, *debug_lines, stdout, caplog.text)
+
+
+@pytest.mark.parametrize(("editing", "fail_restore"), [(False, False), (True, False), (True, True)])
+def test_login_write_failure_rolls_back_device(
+    snmp_app, storage_path, key_mock, monkeypatch, debug_lines, capsys, caplog, editing, fail_restore,
+):
+    start, broadcasts = snmp_app
+    with start() as client:
+        device_id = _device(client) if editing else None
+        before = client.get("/api/devices").json()
+        original = storage_path.read_bytes() if editing else None
+        real_write = persistence._write_private_payload
+        attempted = []
+
+        def fail_credentials(path, contents, on_replaced=None):
+            if path == str(storage_path):
+                client_devices = runtime_state._devices_cache
+                attempted.append(client_devices)
+                assert client_devices[0]["name"] == "Attempted name"
+                raise OSError(ERROR_DETAIL)
+            if attempted and fail_restore:
+                raise OSError(ERROR_DETAIL)
+            real_write(path, contents, on_replaced)
+
+        monkeypatch.setattr(persistence, "_write_private_payload", fail_credentials)
+        response = _save_login(client, id=device_id, name="Attempted name", **CUSTOM_SETTINGS)
+        error = ("The device was saved without its SNMP login." if fail_restore
+                 else "The server could not write SNMP credentials. Nothing was saved.")
+        assert response.json() == {"ok": False, "error": error}
+        assert len(attempted) == 1
+        expected = attempted[0] if fail_restore else before
+        assert client.get("/api/devices").json() == expected
+        assert broadcasts[-1] == {"type": "devices", "devices": expected}
+        for filename in ("devices.json", "devices.json.bak"):
+            assert json.loads((storage_path.parent / filename).read_bytes())["devices"] == expected
+        assert (storage_path.read_bytes() if storage_path.exists() else None) == original
+    captured = capsys.readouterr()
+    log_text = "\n".join(debug_lines)
+    expected_log = "SNMP DEVICE RESTORE FAILED" if fail_restore else "SNMP DEVICE SAVE ROLLED BACK"
+    assert expected_log in log_text and expected_log in captured.out
+    _no_secrets(response.text, log_text, captured.out, captured.err, caplog.text)
+
+
+@pytest.mark.parametrize("failed_file", ["devices.json.bak", "snmp-credentials.json"])
+def test_save_rolls_back_when_failure_follows_replacement(
+    snmp_app, storage_path, key_mock, monkeypatch, failed_file,
+):
+    start, _ = snmp_app
+    with start() as client:
+        device_id = _device(client)
+        original = storage_path.read_bytes()
+        before = client.get("/api/devices").json()
+        real_write = persistence._write_private_payload
+        failed = False
+
+        def fail_once(path, contents, on_replaced=None):
+            nonlocal failed
+            real_write(path, contents, on_replaced)
+            if not failed and path.endswith(failed_file):
+                failed = True
+                raise OSError(ERROR_DETAIL)
+
+        async def replacement(*args):
+            return replace(KEYS, username="replacement-user")
+
+        monkeypatch.setattr(persistence, "_write_private_payload", fail_once)
+        monkeypatch.setattr(poller, "create_v3_keys", replacement)
+        assert not _save_login(client, id=device_id, name="Attempted name").json()["ok"]
+        assert failed
+        assert client.get("/api/devices").json() == before
+        assert client.get(_url(device_id)).json() == SAVED
+        assert storage_path.read_bytes() == original
+        for filename in ("devices.json", "devices.json.bak"):
+            assert json.loads((storage_path.parent / filename).read_bytes())["devices"] == before
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_store_set_restores_previous_file_after_late_failure(
+    storage_path, monkeypatch, debug_lines, restore_fails,
+):
+    monkeypatch.setattr(snmp_credentials, "SNMP_CREDENTIALS_FILE", str(storage_path))
+    store = snmp_credentials.CredentialStore.load()
+    assert store.set("dev_a", KEYS, RECORD["host"], RECORD["port"])
+    original = storage_path.read_bytes()
+    real_write = persistence._write_private_payload
+    calls = []
+
+    def fail_after_replace(path, contents, on_replaced=None):
+        calls.append(path)
+        if len(calls) == 1 or restore_fails:
+            real_write(path, contents, on_replaced)
+            raise OSError(ERROR_DETAIL)
+        real_write(path, contents, on_replaced)
+
+    monkeypatch.setattr(persistence, "_write_private_payload", fail_after_replace)
+    assert not store.set("dev_b", replace(KEYS, username="other"), "10.0.0.9", 161)
+    assert len(calls) == 2
+    if restore_fails:
+        assert not store.available
+        assert any("SNMP CREDENTIALS RESTORE FAILED" in line for line in debug_lines)
+    else:
+        assert store.available
+        assert storage_path.read_bytes() == original
+        assert not store.has_entry("dev_b") and store.has_entry("dev_a")
+    _no_secrets(*debug_lines)
