@@ -265,7 +265,7 @@ def test_b09_storage_missing_and_failed_status_lookup_have_distinct_messages(scr
     page, _, _ = screen
     matcher = "**/snmp-credentials"
     for status, message in (
-        ("storage_problem", "SNMP credential storage is unavailable. Check the server logs."),
+        ("storage_problem", "The dashboard can't read or save its SNMP login file. Check the server's disk space and health, then try again."),
         ("not_saved", "No SNMP login saved."),
         (None, "Could not check the saved SNMP login."),
     ):
@@ -392,7 +392,7 @@ def test_b14_snmp_errors_use_readable_source_specific_messages(screen):
     _snmp_tab(page).click()
     for category, message in (
         ("snmp login not saved", "No SNMP login saved."),
-        ("snmp storage problem", "SNMP credential storage is unavailable. Check the server logs."),
+        ("snmp storage problem", "The dashboard can't read or save its SNMP login file. Check the server's disk space and health, then try again."),
         ("engine id changed", "The SNMP engine ID changed. Please re-enter the SNMP passwords."),
         ("auth failed", "The SNMP device rejected the credentials."),
         ("timeout", "The SNMP device did not respond in time."),

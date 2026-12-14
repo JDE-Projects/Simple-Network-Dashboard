@@ -594,3 +594,40 @@ def test_store_set_restores_previous_file_after_late_failure(
         assert storage_path.read_bytes() == original
         assert not store.has_entry("dev_b") and store.has_entry("dev_a")
     _no_secrets(*debug_lines)
+
+
+def test_storage_problem_heals_once_the_file_reads_again(storage_path, monkeypatch, debug_lines):
+    monkeypatch.setattr(snmp_credentials, "SNMP_CREDENTIALS_FILE", str(storage_path))
+    good = snmp_credentials.CredentialStore.load()
+    assert good.set("dev_a", KEYS, RECORD["host"], RECORD["port"])
+    valid = storage_path.read_bytes()
+    storage_path.write_text("not json", encoding="utf-8")
+
+    store = snmp_credentials.CredentialStore.load()
+    assert not store.available
+    assert not store.set("dev_b", KEYS, RECORD["host"], RECORD["port"])
+    assert storage_path.read_text(encoding="utf-8") == "not json"
+
+    monkeypatch.setattr(snmp_credentials, "_RETRY_SECONDS", 0)
+    assert not store.available
+    assert storage_path.read_text(encoding="utf-8") == "not json"
+    assert not any("RECOVERED" in line for line in debug_lines)
+
+    storage_path.write_bytes(valid)
+    assert store.available
+    assert store.has_entry("dev_a")
+    assert store.matching_keys({"id": "dev_a", "host": RECORD["host"], "snmp": {"port": RECORD["port"]}}) == KEYS
+    assert len([line for line in debug_lines if "SNMP CREDENTIALS RECOVERED" in line]) == 1
+    _no_secrets(*debug_lines)
+
+
+def test_storage_problem_waits_between_retries(storage_path, monkeypatch):
+    monkeypatch.setattr(snmp_credentials, "SNMP_CREDENTIALS_FILE", str(storage_path))
+    storage_path.write_text("not json", encoding="utf-8")
+    store = snmp_credentials.CredentialStore.load()
+    reads = []
+    real_read = snmp_credentials._read_entries
+    monkeypatch.setattr(snmp_credentials, "_read_entries", lambda: (reads.append(1), real_read())[1])
+    for _ in range(5):
+        assert not store.available
+    assert reads == []

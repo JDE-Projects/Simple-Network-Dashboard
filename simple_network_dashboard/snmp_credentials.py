@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 
 from simple_network_dashboard import debug_log, persistence
@@ -10,7 +11,9 @@ from simple_network_dashboard.config import APP_NAME, SNMP_CREDENTIALS_FILE, SNM
 from simple_network_dashboard.snmp_poller import SnmpV3Keys
 
 
-STORAGE_ERROR = "SNMP credential storage is unavailable. Check the server logs."
+STORAGE_ERROR = ("The dashboard can't read or save its SNMP login file. "
+                 "Check the server's disk space and health, then try again.")
+_RETRY_SECONDS = 5
 WRITE_ERROR = "The server could not write SNMP credentials."
 _AUTH_KEY_LENGTHS = {"SHA": 20, "SHA-224": 28, "SHA-256": 32, "SHA-384": 48, "SHA-512": 64}
 _ENTRY_FIELDS = {
@@ -77,31 +80,45 @@ class _Entry:
 
 
 class CredentialStore:
+    """Saved SNMP keys, with a storage-problem state that heals itself.
+
+    While the file cannot be read or trusted, nothing is written to it. Each
+    check of `available` (at most every few seconds) reads the file again, so
+    the store recovers on its own once the disk does.
+    """
+
     def __init__(self):
         self.lock = asyncio.Lock()
-        self.available = True
+        self._problem = False
+        self._last_retry = 0.0
         self._entries: dict[str, _Entry] = {}
+
+    @property
+    def available(self) -> bool:
+        if self._problem and time.monotonic() - self._last_retry >= _RETRY_SECONDS:
+            self._last_retry = time.monotonic()
+            try:
+                self._entries = _read_entries()
+            except (OSError, ValueError, RecursionError):
+                pass
+            else:
+                self._problem = False
+                _log("SNMP CREDENTIALS RECOVERED: the SNMP login file can be read again.")
+        return not self._problem
+
+    @available.setter
+    def available(self, value: bool) -> None:
+        self._problem = not value
+        self._last_retry = time.monotonic()
 
     @classmethod
     def load(cls):
         store = cls()
         try:
-            with open(SNMP_CREDENTIALS_FILE, encoding="utf-8") as file:
-                data = json.load(file)
-            if (
-                not isinstance(data, dict) or data.keys() != {"_app", "devices"}
-                or data["_app"] != APP_NAME or not isinstance(data["devices"], dict)
-                or "" in data["devices"]
-            ):
-                raise ValueError("Invalid SNMP credential store")
-            store._entries = {
-                device_id: _Entry.from_record(record) for device_id, record in data["devices"].items()
-            }
-        except FileNotFoundError:
-            pass
+            store._entries = _read_entries()
         except (OSError, ValueError, RecursionError):
             store.available = False
-            _log("SNMP CREDENTIALS LOAD FAILED: credential storage is unavailable until restart.")
+            _log("SNMP CREDENTIALS LOAD FAILED: the SNMP login file could not be read. Retrying on use.")
         return store
 
     def matching_keys(self, device: dict) -> SnmpV3Keys | None:
@@ -121,14 +138,14 @@ class CredentialStore:
 
         A write can replace the file before its durability check fails. The
         previous entries are then written back; if that also fails, storage is
-        marked unavailable, since the file no longer matches what was saved.
+        marked as a problem until the file can be read back.
         """
         previous = self._entries
         if self._write({**previous, device_id: _Entry(keys, host, port)}):
             return True
         if self._entries is not previous and not self._write(previous):
             self.available = False
-            _log("SNMP CREDENTIALS RESTORE FAILED: credential storage is unavailable until restart.")
+            _log("SNMP CREDENTIALS RESTORE FAILED: the SNMP login file may not match. Retrying on use.")
         return False
 
     def clear(self, device_id: str) -> bool:
@@ -141,7 +158,9 @@ class CredentialStore:
         return self._write(entries)
 
     def _write(self, entries: dict[str, _Entry]) -> bool:
-        if not self.available:
+        # The flag, not the property: a reload here would swap the entries
+        # out from under a write that was built from the old ones.
+        if self._problem:
             return False
 
         def replaced() -> None:
@@ -157,3 +176,19 @@ class CredentialStore:
             _log("SNMP CREDENTIALS WRITE FAILED: could not durably save SNMP credentials.")
             return False
         return True
+
+
+def _read_entries() -> dict[str, _Entry]:
+    """Read the credential file; a missing file means nothing is saved."""
+    try:
+        with open(SNMP_CREDENTIALS_FILE, encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return {}
+    if (
+        not isinstance(data, dict) or data.keys() != {"_app", "devices"}
+        or data["_app"] != APP_NAME or not isinstance(data["devices"], dict)
+        or "" in data["devices"]
+    ):
+        raise ValueError("Invalid SNMP credential store")
+    return {device_id: _Entry.from_record(record) for device_id, record in data["devices"].items()}
