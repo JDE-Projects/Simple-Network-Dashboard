@@ -9,6 +9,9 @@ uvicorn      BSD-3-Clause  github.com/encode/uvicorn
 paramiko     LGPL-2.1+     github.com/paramiko/paramiko
 httpx2       BSD-3-Clause  github.com/pydantic/httpx2
 argon2-cffi  MIT           github.com/hynek/argon2-cffi
+pysnmp       BSD-2-Clause  github.com/lextudio/pysnmp
+pyasn1       BSD-2-Clause  github.com/pyasn1/pyasn1
+cryptography Apache-2.0 OR BSD-3-Clause  github.com/pyca/cryptography
 
 # Required notices
 fastapi   Copyright (c) 2018 Sebastián Ramírez
@@ -16,6 +19,9 @@ uvicorn   Copyright (c) 2017-present, Encode OSS Ltd.
 paramiko  Copyright (c) 2003-2009 Robey Pointer; Copyright (c) 2013-2024 Jeff Forcier
 httpx2    Copyright (c) 2026 to present Pydantic Services Inc. and individual contributors; Copyright (c) 2019, Encode OSS Ltd.
 argon2-cffi  Copyright (c) 2015 Hynek Schlawack and the argon2-cffi contributors
+pysnmp    Copyright (c) 2005-2020, Ilya Etingof; Copyright (c) 2022-2026, LeXtudio Inc.
+pyasn1    Copyright (c) 2005-2020, Ilya Etingof
+cryptography  Copyright (c) Individual contributors
 
 # Bundled fonts (simple_network_dashboard/static/fonts/, shipped in the repo and tarball)
 Sora
