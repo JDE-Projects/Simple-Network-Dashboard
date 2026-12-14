@@ -1,4 +1,4 @@
-"""Read metrics over SNMP v2c or v3 with device-specific localized keys."""
+"""Read metrics over SNMPv3 with device-specific localized keys."""
 
 import asyncio
 import ipaddress
@@ -107,11 +107,6 @@ class SnmpV3Keys:
     engine_id: bytes
     auth_key: bytes = field(repr=False)
     priv_key: bytes = field(repr=False)
-
-
-@dataclass(frozen=True)
-class SnmpV2cCommunity:
-    community: str = field(repr=False)
 
 
 class SnmpDeviceState:
@@ -405,8 +400,6 @@ def _transport(address, port):
 
 
 def _auth_data(credentials):
-    if isinstance(credentials, SnmpV2cCommunity):
-        return snmp.CommunityData(credentials.community, mpModel=1)
     if isinstance(credentials, SnmpV3Keys):
         return snmp.UsmUserData(
             credentials.username,

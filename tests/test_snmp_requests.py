@@ -4,6 +4,7 @@ import ast
 import asyncio
 import logging
 import socket
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,6 @@ from simple_network_dashboard import snmp_poller as poller
 HOST = "192.168.1.10"
 PORT = 161
 ENGINE_ID = bytes.fromhex("800000000102030405")
-COMMUNITY = poller.SnmpV2cCommunity("private-test-community")
 AUTH_PASSWORD = "private-test-auth-password"
 PRIV_PASSWORD = "private-test-priv-password"
 SYS_NAME = "1.3.6.1.2.1.1.5.0"
@@ -99,8 +99,8 @@ def agent(monkeypatch):
     return fake
 
 
-def _fetch(state, credentials=COMMUNITY, host=HOST, port=PORT):
-    return poller.fetch_snmp_metrics(state, host, port, credentials)
+def _fetch(state, credentials=None, host=HOST, port=PORT):
+    return poller.fetch_snmp_metrics(state, host, port, credentials or _keys())
 
 
 def _keys():
@@ -140,7 +140,7 @@ def test_poll_resets_after_settings_change(agent, changed):
     asyncio.run(_fetch(state))
     first_engine = state.engine
     new_settings = (
-        {"credentials": poller.SnmpV2cCommunity("new-private-community")}
+        {"credentials": replace(_keys(), auth_key=b"x" * 20)}
         if changed == "credentials" else {"port": 1161}
     )
     agent.values.update(dict(zip(poller._CPU, (110, 110, 110, 160, 110))))
@@ -181,7 +181,8 @@ def test_requests_use_only_approved_scalars_and_columns(agent):
     assert {oid for oid, _ in agent.bulk_calls} == EXPECTED_ROOTS
     assert len(agent.bulk_calls) == len(EXPECTED_ROOTS)
     assert not any(oid.startswith("1.3.6.1.4.1.6574.1.5") for oid in (*oids, *EXPECTED_ROOTS))
-    assert auth.message_processing_model == 1
+    assert auth.message_processing_model == 3
+    assert auth.security_level == "authPriv"
     assert target.transport_address == (HOST, PORT)
     assert target.timeout == 2
     assert target.retries == 1
@@ -238,7 +239,7 @@ def test_dns_checks_candidates_once_and_uses_the_resolved_ipv6_address(agent, mo
     (errind.wrongDigest, "auth failed"),
     (errind.unknownUserName, "auth failed"),
     (StatusInformation(), "failed"),
-    (RuntimeError("private-test-community"), "failed"),
+    (RuntimeError(AUTH_PASSWORD), "failed"),
 ])
 def test_request_failures_have_fixed_categories_and_discard_engine(agent, failure, category):
     async def refuse(*args):
@@ -372,8 +373,9 @@ def test_errors_results_and_debug_logs_do_not_expose_credentials(agent, caplog):
     caplog.set_level(logging.DEBUG)
     keys = _keys()
     secret_strings = (
-        AUTH_PASSWORD, PRIV_PASSWORD, COMMUNITY.community, keys.username,
+        AUTH_PASSWORD, PRIV_PASSWORD, keys.username,
         keys.auth_key.decode(), keys.priv_key.decode(),
+        keys.auth_key.hex(), keys.priv_key.hex(),
     )
 
     async def fail(*_args):
@@ -381,15 +383,13 @@ def test_errors_results_and_debug_logs_do_not_expose_credentials(agent, caplog):
 
     agent.get_hook = fail
     results = [
-        asyncio.run(_fetch(poller.SnmpDeviceState())),
         asyncio.run(_fetch(poller.SnmpDeviceState(), keys)),
         asyncio.run(_create()),
     ]
-    assert results == [{"error": "failed"}, {"error": "failed"}, "failed"]
+    assert results == [{"error": "failed"}, "failed"]
     agent.get_hook = None
-    results.append(asyncio.run(_fetch(poller.SnmpDeviceState())))
     results.append(asyncio.run(_fetch(poller.SnmpDeviceState(), keys)))
-    assert results[-2:] == [{"hostname": "agent"}, {"hostname": "agent"}]
+    assert results[-1] == {"hostname": "agent"}
     _key_exchange(agent)
     assert isinstance(asyncio.run(_create()), poller.SnmpV3Keys)
     _key_exchange(agent, refuse=True)

@@ -3,7 +3,6 @@
 import pytest
 
 from simple_network_dashboard.snmp_poller import (
-    SnmpV2cCommunity,
     SnmpV3Keys,
     make_localized_keys,
 )
@@ -33,4 +32,3 @@ def test_credentials_repr_hides_secrets():
     keys = SnmpV3Keys("user", "SHA", "AES-128", ENGINE_ID, b"distinctauth", b"distinctpriv")
     assert "distinctauth" not in repr(keys)
     assert "distinctpriv" not in repr(keys)
-    assert "distinctcommunity" not in repr(SnmpV2cCommunity("distinctcommunity"))
