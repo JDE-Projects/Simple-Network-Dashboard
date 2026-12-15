@@ -46,5 +46,5 @@ def test_uvicorn_entry_point_is_loopback_only():
 
     source = open(main.__file__.replace("main.py", "__main__.py"), encoding="utf-8").read()
 
-    assert 'uvicorn.run(\n    "simple_network_dashboard.main:app",\n    host="127.0.0.1"' in source
-    assert 'uvicorn.run(\n    "simple_network_dashboard.main:app",\n    host="0.0.0.0"' not in source
+    assert 'uvicorn.Config(\n    "simple_network_dashboard.main:app",\n    host="127.0.0.1"' in source
+    assert 'host="0.0.0.0"' not in source

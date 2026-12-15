@@ -13,8 +13,10 @@ import os
 import secrets
 import stat
 import sys
+import time
 import uuid
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager, nullcontext
 from ipaddress import ip_address
 from typing import Annotated, Literal, Optional
@@ -25,6 +27,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from starlette.background import BackgroundTask
 
 from simple_network_dashboard import APP_VERSION, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
 from simple_network_dashboard.auth import load_auth_state, verify_password
@@ -177,9 +180,21 @@ async def _idle_loop():
 # App lifecycle
 # ---------------------------------------------------------------------------
 
+_boot_id = secrets.token_urlsafe(16)
+_lifespan_started_at = 0.0
+_restarting = False
+_shutdown_handler: Callable[[], None] | None = None
+
+
+def set_shutdown_handler(handler: Callable[[], None] | None) -> None:
+    global _shutdown_handler
+    _shutdown_handler = handler
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _snmp_store, _metrics_scheduler
+    global _snmp_store, _metrics_scheduler, _lifespan_started_at
+    _lifespan_started_at = time.monotonic()
     runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
     _snmp_store = snmp_credentials.CredentialStore.load()
     runtime_state._storage_warning = runtime_state._recovery_mode
@@ -211,7 +226,7 @@ async def lifespan(app: FastAPI):
         await _metrics_scheduler.close()
         _metrics_scheduler = None
         ssh_mgr.shutdown_delivery()
-        ssh_mgr.disconnect_all(reason="server shutdown")
+        ssh_mgr.disconnect_all(reason="dashboard restarting" if _restarting else "server shutdown")
         debug_log.close_on_shutdown()
 
 
@@ -370,6 +385,41 @@ async def limit_request_body_size(request: Request, call_next):
 
     request._body = bytes(body)  # noqa: SLF001 - populates Starlette's own body cache
     return await call_next(request)
+
+
+@app.middleware("http")
+async def refuse_writes_during_restart(request: Request, call_next):
+    path = request.url.path
+    # Let repeat restart requests reach the authenticated route for its 409.
+    if (_restarting and request.method in _UNSAFE_METHODS and path.startswith("/api/")
+            and (request.method, path) != ("POST", "/api/restart")):
+        return _add_security_headers(
+            JSONResponse({"ok": False, "error": "The dashboard is restarting."}, status_code=503),
+            request,
+        )
+    return await call_next(request)
+
+
+@app.post("/api/restart")
+async def restart_dashboard():
+    global _restarting
+    handler = _shutdown_handler
+    if handler is None:
+        return JSONResponse({"ok": False, "error": "Restart is not available."}, status_code=503)
+    if _restarting:
+        return JSONResponse({"ok": False, "error": "The dashboard is already restarting."}, status_code=409)
+    if time.monotonic() - _lifespan_started_at < 15:
+        return JSONResponse(
+            {"ok": False, "error": "The dashboard just started. Try again in a few seconds."},
+            status_code=409,
+        )
+
+    # The checks and update run on the event loop without yielding.
+    _restarting = True
+    message = "RESTART requested from the dashboard"
+    debug_log._debug_write(message)
+    print(message, flush=True)
+    return JSONResponse({"ok": True}, background=BackgroundTask(handler))
 
 
 @app.get("/")
@@ -578,6 +628,7 @@ async def ws_endpoint(ws: WebSocket):
         terminals = ssh_mgr.owner_terminal_snapshot(owner)
         await ws_mgr.send_init(ws, {
             "type": "init", "devices": runtime_state._devices_cache, "version": APP_VERSION,
+            "boot_id": _boot_id,
             "ssh_connected": own_connected,
             "ssh_running": own_running,
             "ssh_terminals": terminals,
