@@ -4,8 +4,8 @@
 # tested PR before merging. paramiko is on the 5.x line, matching the sibling
 # SSH/SFTP tools; the 3.x -> 5.x bump was live-tested against a real device
 # and on the Pi deployment.
-fastapi==0.165.2
-uvicorn[standard]==0.55.0
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
 paramiko==5.1.0
 httpx2==2.18.1
 argon2-cffi==25.1.0
@@ -15,4 +15,4 @@ pysnmp==7.1.32
 pyasn1==0.6.5
 # pysnmp needs cryptography for SNMPv3 AES privacy and fails every v3 request
 # without it, so it is listed directly rather than left to paramiko.
-cryptography==50.0.1
+cryptography==51.0.1
