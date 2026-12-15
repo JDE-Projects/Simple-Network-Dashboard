@@ -31,8 +31,37 @@ def test_header_replaces_previous_controls_and_orders_menus(logged_in_page):
     for prefix, suffix in (("#signOut", "Btn"), ("#theme-", "btn"), (".lib-", "foot")):
         expect(page.locator(prefix + suffix)).to_have_count(0)
     expect(page.locator(".head-right > *")).to_have_count(3)
-    expect(page.locator("#updateLabel + #verBtn + #menuBar")).to_be_visible()
+    expect(page.locator("#updateLabel + #statusInd + #menuBar")).to_be_visible()
     expect(page.locator("#menuBar .mb-item")).to_have_text(["File", "Settings", "Help"])
+
+
+def test_status_indicator_is_plain_text_sized_like_a_tiny_button(logged_in_page):
+    page = logged_in_page
+    status = page.locator("#statusInd")
+    expect(status).to_have_text("Status")
+    expect(page.locator("#statusInd button, #statusInd[role=button]")).to_have_count(0)
+    info = status.evaluate(
+        """el => {
+            const cs = getComputedStyle(el);
+            const probe = document.createElement('button');
+            probe.className = 'btn ghost tiny';
+            probe.innerHTML = el.innerHTML.replace('id="wsChip"', '');
+            el.after(probe);
+            const a = el.getBoundingClientRect(), b = probe.getBoundingClientRect();
+            probe.remove();
+            return {
+                tag: el.tagName, cursor: cs.cursor, border: cs.borderTopWidth,
+                tabIndex: el.tabIndex, w: a.width, h: a.height, bw: b.width, bh: b.height,
+            };
+        }"""
+    )
+    assert info["tag"] == "SPAN"
+    assert info["cursor"] == "default"
+    assert info["border"] == "0px"
+    assert info["tabIndex"] == -1
+    assert abs(info["w"] - info["bw"]) < 0.5 and abs(info["h"] - info["bh"]) < 0.5
+    status.click()
+    expect(page.locator("[role=menu]:visible, [role=dialog]:visible")).to_have_count(0)
 
 
 def test_mouse_opens_switches_and_closes_menus(logged_in_page):

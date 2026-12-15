@@ -429,7 +429,14 @@
   .about-links a:hover { text-decoration: underline; }
   .about-links .sep { color: var(--text-faint); }
 
-  /* ---- ws status dot (inside status button) ---- */
+  /* ---- header status indicator: sized like .btn.tiny (padding includes its 1px border) ---- */
+  .status-ind {
+    display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px;
+    font-size: 12px; font-weight: 500; color: var(--text-dim);
+    white-space: nowrap; cursor: default; user-select: none;
+  }
+
+  /* ---- ws status dot (inside the header status indicator) ---- */
   .ws-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-faint); display: inline-block; flex: none; margin-left: 5px; transition: background 0.3s; }
   .ws-dot.ok  { background: var(--accent); animation: ws-pulse 3s ease-in-out infinite; }
   .ws-dot.err { background: var(--red); animation: pulse 1.5s infinite; }
@@ -498,7 +505,7 @@
     </div>
     <div class="head-right">
       <button type="button" id="updateLabel" hidden>Update available</button>
-      <button class="btn ghost tiny" id="verBtn"><span id="verText">Status</span><span class="ws-dot err" id="wsChip"></span></button>
+      <span class="status-ind" id="statusInd">Status<span class="ws-dot err" id="wsChip"></span></span>
       <div class="menus" id="menuBar" role="menubar" aria-label="Application menu"></div>
     </div>
     <aside class="recovery-banner" id="recoveryBanner" aria-live="polite">
