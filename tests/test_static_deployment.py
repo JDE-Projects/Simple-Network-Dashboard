@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -208,6 +209,27 @@ if remove_legacy_application_files; then exit 10; fi
 _UPDATE_HARNESS = r'''
 tmp=$(mktemp -d) || exit 78
 trap 'rm -rf -- "$tmp"' EXIT
+
+# Brief Windows file locks can block moves of freshly written folders.
+# The installer runs on Linux. Use PATH so test mv functions can override this.
+case "$OSTYPE" in
+  msys*|cygwin*)
+    mkdir "$tmp/mv-retry"
+    cat > "$tmp/mv-retry/mv" <<'EOF'
+#!/bin/bash
+# Drop the shim's directory before invoking the next mv on PATH.
+PATH=${PATH#*:}
+for ((attempt = 1; attempt < 5; attempt++)); do
+  mv "$@" && exit 0
+  sleep 0.25
+done
+exec mv "$@"
+EOF
+    chmod +x "$tmp/mv-retry/mv"
+    export PATH="$tmp/mv-retry:$PATH"
+    ;;
+esac
+
 APP_DIR="$tmp/app"
 UNIT_DEST="$tmp/unit/dashboard.service"
 RESET_COMMAND="$tmp/sbin/snd-reset-password"
@@ -280,6 +302,72 @@ check_old_install_back() {
 
 def _run_update(body: str) -> subprocess.CompletedProcess[str]:
     return _run_install(_UPDATE_HARNESS + body)
+
+
+_UPDATE_MOVE_STUB = r'''
+command mkdir "$tmp/move-stub"
+cat > "$tmp/move-stub/mv" <<'EOF'
+#!/bin/bash
+if [ ! -e "$MOVE_ATTEMPT_MARKER" ]; then
+  touch "$MOVE_ATTEMPT_MARKER" || exit 78
+  echo "first move attempt failed" >&2
+  exit 42
+fi
+if [ "${MOVE_FAIL_ONCE:-0}" = 1 ]; then
+  PATH=${PATH#*:}
+  exec mv "$@"
+fi
+echo "later move attempt failed" >&2
+exit 43
+EOF
+command chmod +x "$tmp/move-stub/mv"
+export MOVE_ATTEMPT_MARKER="$tmp/move-attempted"
+if [ -d "$tmp/mv-retry" ]; then
+  export PATH="$tmp/mv-retry:$tmp/move-stub:${PATH#*:}"
+else
+  export PATH="$tmp/move-stub:$PATH"
+fi
+printf '%s\n' "$OSTYPE"
+'''
+
+
+def test_update_harness_retries_a_failed_move_on_windows_only() -> None:
+    result = _run_update(
+        _UPDATE_MOVE_STUB
+        + r'''
+export MOVE_FAIL_ONCE=1
+mkdir "$APP_DIR/new"
+printf staged > "$APP_DIR/new/marker"
+mv -T -- "$APP_DIR/new" "$APP_DIR/installed"
+check content_is "$APP_DIR/installed/marker" staged
+'''
+    )
+
+    assert "first move attempt failed" in result.stderr
+    if result.stdout.strip().startswith(("msys", "cygwin")):
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 42, result.stderr
+
+
+def test_update_harness_move_failure_still_fails_after_retries() -> None:
+    start = time.monotonic()
+    result = _run_update(
+        _UPDATE_MOVE_STUB
+        + r'''
+mkdir "$APP_DIR/new"
+mv -T -- "$APP_DIR/new" "$APP_DIR/installed"
+'''
+    )
+    elapsed = time.monotonic() - start
+
+    if result.stdout.strip().startswith(("msys", "cygwin")):
+        assert result.returncode == 43, result.stderr
+        assert result.stderr.rstrip().endswith("later move attempt failed")
+    else:
+        assert result.returncode == 42, result.stderr
+        assert result.stderr.strip() == "first move attempt failed"
+    assert elapsed < 3, f"Move failure took {elapsed:.2f} seconds"
 
 
 def test_update_rollback_point_holds_package_venv_and_small_files() -> None:
