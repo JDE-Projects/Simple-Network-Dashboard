@@ -15,4 +15,4 @@ pysnmp==7.1.32
 pyasn1==0.6.5
 # pysnmp needs cryptography for SNMPv3 AES privacy and fails every v3 request
 # without it, so it is listed directly rather than left to paramiko.
-cryptography==50.0.1
+cryptography==51.0.1
