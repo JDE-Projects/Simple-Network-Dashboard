@@ -132,7 +132,10 @@ Open **Help > Check for updates** to check for a newer release. If one is availa
    go past it is refused with a message. If the service log reports the saved
    configuration is over the limit, remove saved commands or devices until it
    is back under.
-6. Choose **File > Log Off…** and confirm to end your session on that browser.
+6. Choose **File > Restart Dashboard…** and confirm to restart the dashboard
+   service. This disconnects every SSH session on every browser. The page
+   reconnects on its own, and you stay signed in.
+7. Choose **File > Log Off…** and confirm to end your session on that browser.
    Logging off disconnects your SSH sessions and clears the console output
    on screen. Use **Export** first to keep it. The current tab returns to
    sign-in, and the browser's other dashboard tabs stop receiving updates within

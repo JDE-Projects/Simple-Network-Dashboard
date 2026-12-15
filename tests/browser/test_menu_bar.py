@@ -86,7 +86,7 @@ def test_keyboard_opens_moves_wraps_and_restores_focus(logged_in_page):
     page.keyboard.press("Home")
     expect(page.get_by_role("menuitem", name="View README")).to_be_focused()
     page.keyboard.press("ArrowRight")
-    expect(page.get_by_role("menuitem", name="Log Off…")).to_be_focused()
+    expect(page.get_by_role("menuitem", name="Restart Dashboard…")).to_be_focused()
     page.keyboard.press("Escape")
     expect(page.locator("#menu-dropdown-file")).to_be_hidden()
     expect(page.locator("#menu-help")).to_be_focused()

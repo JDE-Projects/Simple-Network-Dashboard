@@ -389,6 +389,12 @@
   /* ---- modals ---- */
   .overlay { position: fixed; inset: 0; background: rgba(4,7,12,0.82); display: none; place-items: center; z-index: 50; }
   .overlay.show { display: grid; }
+  #restartOverlay {
+    position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+    border: 0; padding: 24px; background: var(--bg); color: var(--text); text-align: center;
+  }
+  #restartOverlay[open] { display: grid; place-items: center; }
+  #restartMessage { max-width: 52ch; }
   .modal { width: 440px; max-width: 92vw; background: var(--panel); border: 1px solid var(--border-2); border-radius: var(--radius); padding: 22px; box-shadow: 0 24px 60px rgba(0,0,0,0.6); animation: rise 0.18s ease; }
   @keyframes rise { from{opacity:0;transform:translateY(10px);} to{opacity:1;transform:none;} }
   .modal h3 { font-size: 16px; margin-bottom: 3px; }
@@ -772,6 +778,10 @@
   </div>
 </div>
 
+<dialog id="restartOverlay" aria-label="Dashboard restart">
+  <p id="restartMessage" role="status">Restarting the dashboard…</p>
+</dialog>
+
 <script src="/static/vendor/xterm/xterm.js"></script>
 <script src="/static/vendor/xterm/addon-fit.js"></script>
 <script>
@@ -851,6 +861,9 @@ function setDevices(devices) {
    WebSocket
    ============================================================ */
 let ws = null;
+let bootId;
+let restartFromBootId;
+let restartTimer;
 
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -881,6 +894,11 @@ function connectWS() {
     const msg = JSON.parse(evt.data);
     switch (msg.type) {
       case 'init':
+        bootId = msg.boot_id;
+        if ($('restartOverlay').open && bootId && bootId !== restartFromBootId) {
+          location.reload();
+          return;
+        }
         setDevices(msg.devices || []);
         CONFIG_READ_ONLY = !!msg.recovery_mode;
         if (msg.version) $('aboutVersion').textContent = 'Version ' + msg.version;
@@ -999,6 +1017,10 @@ let _sessionExpiredShown = false;
 function showSessionExpired() {
   if (_sessionExpiredShown) return;
   _sessionExpiredShown = true;
+  if ($('restartOverlay').open) {
+    clearTimeout(restartTimer);
+    $('restartOverlay').close();
+  }
   $('sessionExpiredModal').classList.add('show');
 }
 $('sessionExpiredSignIn').onclick = () => location.assign('/login');
@@ -2917,6 +2939,51 @@ $('clearBtn').onclick = () => {
 /* ============================================================
    Application menus and dialogs
    ============================================================ */
+let restartRequestPending = false;
+$('restartOverlay').addEventListener('cancel', event => event.preventDefault());
+
+async function restartDashboard() {
+  restartRequestPending = true;
+  restartFromBootId = bootId;
+  const result = await POST('/api/restart');
+  restartRequestPending = false;
+  if (_sessionExpiredShown) return;
+  if (!result.ok && !(result.netError && result.status === 0)) {
+    showErrorBanner(result.error);
+    return;
+  }
+  // A new process can send its init while the POST is still pending.
+  if (bootId && bootId !== restartFromBootId) {
+    location.reload();
+    return;
+  }
+  closeMenus();
+  $('restartOverlay').showModal();
+  restartTimer = setTimeout(() => {
+    $('restartMessage').textContent = 'The dashboard did not come back. If it runs without the system service (a local test run), start it again by hand.';
+  }, 60000);
+}
+
+function confirmRestart() {
+  if (restartRequestPending) return;
+  const lines = [];
+  for (const [id, state] of Object.entries(SSH_STATE)) {
+    const device = dev(id);
+    if (!device) continue;
+    if (state === 'connected') lines.push(device.name + ': connected');
+    if (state === 'running') lines.push(device.name + ': command running');
+  }
+  for (const id of Object.keys(SSH_LOCKS)) {
+    const device = dev(id);
+    if (device && isLockedByOther(id)) lines.push(device.name + ': connected (another browser)');
+  }
+  const hasLiveSessions = lines.length > 0;
+  if (hasLiveSessions) lines.push('Restarting disconnects these devices and stops any running command.');
+  lines.push('The dashboard stops and starts again. This page reconnects on its own within a few seconds, and you stay signed in.');
+  askConfirm('Restart Dashboard', lines.join('\n'), restartDashboard, 'Restart', 'Cancel', () => $('menu-file').focus(), hasLiveSessions);
+  $('confirmNo').focus();
+}
+
 function confirmLogOff() {
   const lines = [];
   for (const [id, state] of Object.entries(SSH_STATE)) {
@@ -3082,6 +3149,8 @@ async function openReadmeDialog() {
 
 const menuDefinitions = [
   {key: 'file', label: 'File', mnemonic: 'f', build: () => [
+    {id: 'restart', label: 'Restart Dashboard…', action: confirmRestart},
+    {separator: true},
     {id: 'log-off', label: 'Log Off…', action: confirmLogOff},
   ]},
   {key: 'settings', label: 'Settings', mnemonic: 's', build: () => [
@@ -3117,7 +3186,7 @@ let activeMenu = null;
 let menuOpener = null;
 
 function menusBlocked() {
-  return !!document.querySelector('.overlay.show, .idle-overlay.show');
+  return !!document.querySelector('.overlay.show, .idle-overlay.show, #restartOverlay[open]');
 }
 
 function menuButton(index) { return $('menu-' + menuDefinitions[index].key); }
@@ -3241,7 +3310,7 @@ document.addEventListener('click', event => {
 document.addEventListener('keydown', event => {
   const handled = () => { event.preventDefault(); event.stopPropagation(); };
   if (menusBlocked()) {
-    if (event.key === 'Escape' && menuDialog && !$('idleOverlay').classList.contains('show')
+    if (event.key === 'Escape' && menuDialog && !$('restartOverlay').open && !$('idleOverlay').classList.contains('show')
         && !$('sessionExpiredModal').classList.contains('show')) {
       handled();
       closeMenuDialog();
