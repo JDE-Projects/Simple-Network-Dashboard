@@ -1347,6 +1347,14 @@ copy_application_files() {
         rm -rf -- "$staged_package"
         return 1
     fi
+    if [ -e README.txt ]; then
+        if ! cp --no-preserve=ownership README.txt "$staged_package/README.txt"; then
+            rm -rf -- "$staged_package"
+            return 1
+        fi
+    else
+        echo 'README.txt is not in this package; Help > View README will report it missing.'
+    fi
     if ! chown snd:snd "$staged_package" || ! chmod 2775 "$staged_package"; then
         rm -rf -- "$staged_package"
         return 1

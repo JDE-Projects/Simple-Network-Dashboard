@@ -156,6 +156,7 @@ def _start_app_server(
     tmp_path: Path,
     *,
     with_device: bool = False,
+    auto_update_check: bool = False,
     extra_env: dict[str, str] | None = None,
 ):
     """Shared body for the app_server fixtures: start uvicorn on fresh storage."""
@@ -163,6 +164,9 @@ def _start_app_server(
     log_dir = tmp_path / "log"
     data_dir.mkdir()
     log_dir.mkdir()
+    (data_dir / "settings.json").write_text(
+        json.dumps({"auto_update_check": auto_update_check}), encoding="utf-8",
+    )
     _seed_auth_state(data_dir)
     if with_device:
         _seed_devices(data_dir)
@@ -184,6 +188,7 @@ def _start_app_server(
             "SND_TEST_PORT": str(port),
             "SND_TEST_CERT": str(cert_path),
             "SND_TEST_KEY": str(key_path),
+            "SND_TEST_GITHUB_RELEASE": "",
             "PYTHONPATH": str(REPO_ROOT),
         }
     )
@@ -207,9 +212,14 @@ def _start_app_server(
 
 
 @pytest.fixture
-def app_server(tmp_path: Path) -> str:
+def app_server(tmp_path: Path, request) -> str:
     """Run the dashboard over HTTPS on fresh temp storage; yield its base URL."""
-    yield from _start_app_server(tmp_path)
+    release = getattr(request, "param", "")
+    yield from _start_app_server(
+        tmp_path,
+        auto_update_check=bool(release),
+        extra_env={"SND_TEST_GITHUB_RELEASE": release},
+    )
 
 
 @pytest.fixture
@@ -249,7 +259,7 @@ def logged_in_page(_chromium_available, page, app_server: str):
     # waiting for it proves both the login and the live socket succeeded. The
     # app's Content Security Policy forbids eval, so use a locator assertion
     # (DOM snapshot polling) rather than wait_for_function (page-side eval).
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     return page
 
 
@@ -260,7 +270,7 @@ def logged_in_page_with_device(_chromium_available, page, app_server_with_device
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{app_server_with_device}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     expect(page.locator(f'[data-card="{SEEDED_DEVICE_ID}"]')).to_be_visible()
     return page
 
@@ -293,7 +303,7 @@ def connected_device_page(_chromium_available, page, app_server_with_device: str
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{app_server_with_device}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     card = page.locator(f'[data-card="{SEEDED_DEVICE_ID}"]')
     expect(card).to_be_visible()
 

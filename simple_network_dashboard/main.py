@@ -13,8 +13,10 @@ import os
 import secrets
 import stat
 import sys
+import time
 import uuid
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager, nullcontext
 from ipaddress import ip_address
 from typing import Annotated, Literal, Optional
@@ -25,6 +27,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from starlette.background import BackgroundTask
 
 from simple_network_dashboard import APP_VERSION, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
 from simple_network_dashboard.auth import load_auth_state, verify_password
@@ -52,6 +55,7 @@ from simple_network_dashboard.config import (
     PUBLIC_ORIGIN_ENV,
     SESSION_COOKIE_NAME,
     SESSIONS_FILE,
+    SETTINGS_FILE,
     SNMP_DEFAULT_PORT,
     WS_POLICY_VIOLATION_CODE,
     WS_RELEASE_GRACE_SECONDS,
@@ -65,7 +69,13 @@ from simple_network_dashboard.metrics_poller import fetch_metrics
 from simple_network_dashboard.metrics_scheduler import MetricsScheduler
 from simple_network_dashboard.session_manager import LoginThrottle, REMEMBERED_SECONDS, SessionStorageError, SessionStore
 from simple_network_dashboard.ssh_manager import SSHManager
-from simple_network_dashboard.update_check import _update_error_reason, _version_tuple, _fetch_latest_version
+from simple_network_dashboard.update_check import (
+    UpdateCheckCoordinator,
+    _fetch_latest_version,
+    _update_error_reason,
+    _version_tuple,
+    load_auto_update_check,
+)
 from simple_network_dashboard.ws_manager import METRICS_SOURCES, _WSManager
 
 
@@ -177,9 +187,21 @@ async def _idle_loop():
 # App lifecycle
 # ---------------------------------------------------------------------------
 
+_boot_id = secrets.token_urlsafe(16)
+_lifespan_started_at = 0.0
+_restarting = False
+_shutdown_handler: Callable[[], None] | None = None
+
+
+def set_shutdown_handler(handler: Callable[[], None] | None) -> None:
+    global _shutdown_handler
+    _shutdown_handler = handler
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _snmp_store, _metrics_scheduler
+    global _snmp_store, _metrics_scheduler, _lifespan_started_at
+    _lifespan_started_at = time.monotonic()
     runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
     _snmp_store = snmp_credentials.CredentialStore.load()
     runtime_state._storage_warning = runtime_state._recovery_mode
@@ -200,6 +222,9 @@ async def lifespan(app: FastAPI):
         lambda: _snmp_store, fetch_metrics, fetch_snmp=snmp_poller.fetch_snmp_metrics,
     )
     await _refresh_metrics_settings()
+    updates = UpdateCheckCoordinator(load_auto_update_check(SETTINGS_FILE), ws_mgr.broadcast, _fetch_latest_version)
+    app.state.update_checks = updates
+    update_task = asyncio.create_task(updates.run_daily())
     metrics_task = asyncio.create_task(_metrics_loop())
     idle_task    = asyncio.create_task(_idle_loop())
     try:
@@ -207,11 +232,14 @@ async def lifespan(app: FastAPI):
     finally:
         metrics_task.cancel()
         idle_task.cancel()
-        await asyncio.gather(metrics_task, idle_task, return_exceptions=True)
+        update_task.cancel()
+        await updates.close()
+        await asyncio.gather(metrics_task, idle_task, update_task, return_exceptions=True)
+        del app.state.update_checks
         await _metrics_scheduler.close()
         _metrics_scheduler = None
         ssh_mgr.shutdown_delivery()
-        ssh_mgr.disconnect_all(reason="server shutdown")
+        ssh_mgr.disconnect_all(reason="dashboard restarting" if _restarting else "server shutdown")
         debug_log.close_on_shutdown()
 
 
@@ -370,6 +398,41 @@ async def limit_request_body_size(request: Request, call_next):
 
     request._body = bytes(body)  # noqa: SLF001 - populates Starlette's own body cache
     return await call_next(request)
+
+
+@app.middleware("http")
+async def refuse_writes_during_restart(request: Request, call_next):
+    path = request.url.path
+    # Let repeat restart requests reach the authenticated route for its 409.
+    if (_restarting and request.method in _UNSAFE_METHODS and path.startswith("/api/")
+            and (request.method, path) != ("POST", "/api/restart")):
+        return _add_security_headers(
+            JSONResponse({"ok": False, "error": "The dashboard is restarting."}, status_code=503),
+            request,
+        )
+    return await call_next(request)
+
+
+@app.post("/api/restart")
+async def restart_dashboard():
+    global _restarting
+    handler = _shutdown_handler
+    if handler is None:
+        return JSONResponse({"ok": False, "error": "Restart is not available."}, status_code=503)
+    if _restarting:
+        return JSONResponse({"ok": False, "error": "The dashboard is already restarting."}, status_code=409)
+    if time.monotonic() - _lifespan_started_at < 15:
+        return JSONResponse(
+            {"ok": False, "error": "The dashboard just started. Try again in a few seconds."},
+            status_code=409,
+        )
+
+    # The checks and update run on the event loop without yielding.
+    _restarting = True
+    message = "RESTART requested from the dashboard"
+    debug_log._debug_write(message)
+    print(message, flush=True)
+    return JSONResponse({"ok": True}, background=BackgroundTask(handler))
 
 
 @app.get("/")
@@ -576,14 +639,18 @@ async def ws_endpoint(ws: WebSocket):
         # has been delivered, preserving the snapshot's ordering.
         own_connected, own_running = ssh_mgr.owner_ssh_snapshot(owner)
         terminals = ssh_mgr.owner_terminal_snapshot(owner)
+        updates = getattr(app.state, "update_checks", None)
         await ws_mgr.send_init(ws, {
             "type": "init", "devices": runtime_state._devices_cache, "version": APP_VERSION,
+            "boot_id": _boot_id,
             "ssh_connected": own_connected,
             "ssh_running": own_running,
             "ssh_terminals": terminals,
             "ssh_locked": ssh_mgr.locked_device_ids(),
             "debug": debug_log._debug_enabled(),
             "debug_failed": debug_log._debug_failed_notice,
+            "auto_update_check": updates.enabled if updates is not None else True,
+            "update": {"latest": updates.latest} if updates is not None and updates.latest is not None else None,
             "storage_warning": runtime_state._storage_warning,
             "recovery_mode": runtime_state._recovery_mode,
             "recovery_retry_available": runtime_state._recovery_backup_contents is not None,
@@ -1146,11 +1213,48 @@ async def toggle_debug(body: DebugIn):
     return {"ok": True, "enabled": False}
 
 
+class AutoUpdateCheckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+@app.post("/api/settings/auto-update-check")
+async def set_auto_update_check(body: AutoUpdateCheckIn):
+    return await app.state.update_checks.save_enabled(SETTINGS_FILE, body.enabled)
+
+
+@app.get("/api/readme")
+def get_readme():
+    limit = 256 * 1024
+    error = "Couldn't read the README file."
+    status = 500
+    try:
+        with open(os.path.join(BASE_DIR, "README.txt"), "rb") as readme:
+            data = readme.read(limit + 1)
+        if len(data) <= limit:
+            return {"ok": True, "text": data.decode("utf-8")}
+        reason = "file exceeds the 256 KB size limit"
+    except FileNotFoundError:
+        status = 404
+        error = "The README file isn't installed."
+        reason = "FileNotFoundError"
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = type(exc).__name__
+
+    message = f"README READ FAILED: {reason}"
+    print(message, flush=True)
+    debug_log._debug_write(message)
+    return JSONResponse({"ok": False, "error": error}, status_code=status)
+
+
 @app.get("/api/check-update")
 async def check_update():
     try:
-        loop = asyncio.get_running_loop()
-        latest = await loop.run_in_executor(None, _fetch_latest_version, APP_VERSION)
+        updates = getattr(app.state, "update_checks", None)
+        if updates is None:
+            updates = UpdateCheckCoordinator(True, ws_mgr.broadcast, _fetch_latest_version)
+        latest = await updates.check()
         return {
             "ok": True,
             "current": APP_VERSION,

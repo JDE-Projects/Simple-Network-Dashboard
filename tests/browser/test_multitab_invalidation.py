@@ -16,7 +16,7 @@ def _sign_in(page, base_url: str) -> None:
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{base_url}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
 
 
 def _expect_session_expired(page, base_url: str) -> None:
@@ -38,9 +38,11 @@ def test_signing_out_one_tab_expires_another_live_tab(
 
     other_page = page.context.new_page()
     other_page.goto(f"{base_url}/")
-    expect(other_page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(other_page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
 
-    page.click("#signOutBtn")
+    page.locator("#menu-file").click()
+    page.get_by_role("menuitem", name="Log Off…").click()
+    page.locator("#confirmYes").click()
     page.wait_for_url(f"{base_url}/login")
 
     _expect_session_expired(other_page, base_url)
@@ -57,11 +59,11 @@ def test_password_reset_expires_every_live_tab(
 
     second_page = page.context.new_page()
     second_page.goto(f"{base_url}/")
-    expect(second_page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(second_page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
 
     third_page = page.context.new_page()
     third_page.goto(f"{base_url}/")
-    expect(third_page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(third_page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
 
     publish_auth_state(
         tmp_path / "data" / "auth.json",

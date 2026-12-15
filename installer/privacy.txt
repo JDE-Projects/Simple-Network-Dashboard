@@ -1,0 +1,8 @@
+The dashboard contacts only the devices you add. It uses SSH when you
+connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when
+that source is turned on for the device. When you choose Help > Check for
+updates, it sends a version request to GitHub. The dashboard also sends
+that version request once at startup and once a day while Settings >
+Automatic update check is on (the default), and stops checking
+automatically after it finds an update. It collects and sends no personal
+data, usage data, or analytics.

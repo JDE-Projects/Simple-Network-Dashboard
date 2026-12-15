@@ -15,7 +15,7 @@ def test_unauthenticated_root_redirects_to_login(_chromium_available, page, app_
 def test_login_loads_dashboard_over_websocket(logged_in_page, app_server):
     page = logged_in_page
     # The version label is only filled from the WebSocket 'init' payload.
-    assert page.text_content("#verLabel").startswith("v")
+    assert page.text_content("#aboutVersion").startswith("Version ")
     # A fresh install has no devices; this text is rendered by init as well.
     assert "No devices yet" in page.text_content("#deviceList")
 

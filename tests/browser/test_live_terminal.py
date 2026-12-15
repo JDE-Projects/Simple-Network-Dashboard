@@ -109,7 +109,8 @@ def test_live_box_focus_output_filtering_and_end(page, app_server_with_device):
     assert _wait_for(page, lambda: len(_messages(routes, "term_claim"))) == 1
     _send(routes, {"type": "term_control", "device_id": SEEDED_DEVICE_ID, "run_id": "mine", "yours": True, "rev": 3})
     expect(mine.locator(".terminal-strip")).to_have_text("Running. Your typing goes to this command.")
-    page.locator("#theme-btn").click()
+    page.locator("#menu-settings").click()
+    page.get_by_role("menuitemradio", name="Light").click()
     assert mine.locator(".terminal-frame").evaluate("element => getComputedStyle(element).backgroundColor") != ""
     page.locator("#libTitle").click()
     expect(mine.locator(".terminal-strip")).to_have_text("Running. Click in this window to type.")

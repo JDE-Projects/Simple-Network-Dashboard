@@ -62,7 +62,7 @@ def test_selection_resent_after_reconnect(_chromium_available, page, app_server_
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{base_url}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
 
     # Select the device: this sends the first select_device on the live socket.
     page.click(f'[data-card="{SEEDED_DEVICE_ID}"]')

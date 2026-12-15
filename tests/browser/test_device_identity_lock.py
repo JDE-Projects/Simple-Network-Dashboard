@@ -38,7 +38,7 @@ def connected_page_with_socket(_chromium_available, page, app_server_with_device
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{app_server_with_device}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     card = page.locator(f'[data-card="{SEEDED_DEVICE_ID}"]')
     expect(card).to_be_visible()
     assert ws_routes, "the dashboard's WebSocket never connected"

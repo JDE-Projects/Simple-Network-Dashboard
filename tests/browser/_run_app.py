@@ -12,6 +12,8 @@ Everything needed is passed through the environment by the harness fixture:
   so the WebSocket origin check accepts the test page.
 - ``SND_TEST_HOST`` / ``SND_TEST_PORT``: where uvicorn listens.
 - ``SND_TEST_CERT`` / ``SND_TEST_KEY``: the self-signed certificate and key.
+- ``SND_TEST_GITHUB_RELEASE``: a fake release version, ``timeout`` to simulate
+  failure, or empty to return the running version.
 """
 
 from __future__ import annotations
@@ -20,10 +22,20 @@ import os
 
 import uvicorn
 
+from simple_network_dashboard import update_check
+
 
 def main() -> None:
     host = os.environ["SND_TEST_HOST"]
     port = int(os.environ["SND_TEST_PORT"])
+    release = os.environ.get("SND_TEST_GITHUB_RELEASE", "")
+
+    def fake_latest_version(app_version: str) -> str:
+        if release == "timeout":
+            raise TimeoutError
+        return release or app_version
+
+    update_check._fetch_latest_version = fake_latest_version
     uvicorn.run(
         "simple_network_dashboard.main:app",
         host=host,

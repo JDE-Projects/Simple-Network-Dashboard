@@ -131,6 +131,25 @@
   .app-header .byline a { color: var(--accent); text-decoration: none; cursor: pointer; }
   .app-header .byline a:hover { text-decoration: underline; }
   .app-header .head-right { display: flex; align-items: center; gap: 12px; }
+  :root { --menu-shadow: 0 14px 34px rgba(0,0,0,.55); }
+  body.light { --menu-shadow: 0 14px 34px rgba(20,40,50,.18); }
+  #updateLabel { font-family: inherit; font-size: 11.5px; font-weight: 500; color: var(--accent); background: transparent; border: 0; padding: 0; cursor: pointer; white-space: nowrap; }
+  #updateLabel[hidden] { display: none; }
+  #updateLabel:hover { text-decoration: underline; }
+  .menus { display: flex; align-items: center; gap: 2px; position: relative; }
+  .mb-wrap { position: relative; }
+  .mb-item { font-family: inherit; font-size: 13px; color: var(--text-dim); background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); padding: 7px 11px; cursor: default; line-height: 1.2; }
+  .mb-item:hover, .mb-item.open { background: var(--panel-2); color: var(--text); border-color: var(--border-2); }
+  .show-mn .mb-item .mn { text-decoration: underline; text-underline-offset: 2px; }
+  .dd { position: absolute; top: calc(100% + 6px); right: 0; min-width: 250px; z-index: 40; background: var(--panel); border: 1px solid var(--border-2); border-radius: var(--radius-sm); box-shadow: var(--menu-shadow); padding: 5px; display: none; }
+  .dd.open { display: block; }
+  .dd-item { width: 100%; display: grid; grid-template-columns: 18px 1fr; align-items: center; gap: 8px; font: inherit; font-size: 13px; color: var(--text); background: transparent; border: 0; padding: 7px 10px 7px 8px; border-radius: 6px; white-space: nowrap; text-align: left; cursor: default; }
+  .dd-item:hover, .dd-item:focus { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .mb-item:focus-visible, .dd-item:focus-visible { outline: 2px solid var(--accent); }
+  .dd-item:focus-visible { outline-offset: -2px; }
+  .dd-item .chk { color: var(--accent); font-size: 12px; text-align: center; }
+  .dd-sep { height: 1px; background: var(--border); margin: 5px 6px; }
+  .dd-heading { padding: 5px 10px 3px; font-size: 10.5px; font-weight: 600; color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; }
   .recovery-banner {
     display: none; width: 100%; align-items: center; justify-content: space-between; gap: 12px;
     background: var(--amber-bg); border: 1px solid var(--amber-line);
@@ -163,17 +182,6 @@
   .btn.danger:hover { border-color: var(--red); color: var(--red); }
   .btn.tiny   { padding: 5px 10px; font-size: 12px; }
   .btn:disabled { opacity: 0.38; cursor: not-allowed; transform: none; }
-
-  .theme-btn {
-    background:transparent; border:1px solid var(--border-2); border-radius:var(--radius-sm);
-    width:36px; height:36px; display:flex; align-items:center; justify-content:center;
-    cursor:pointer; color:var(--text-dim); transition:.15s; flex:0 0 auto;
-  }
-  .theme-btn:hover { border-color:var(--accent); color:var(--accent); transform:translateY(-1px); }
-  .theme-btn svg { width:18px; height:18px; }
-  .icon-moon { display:none; }
-  body.light .icon-sun { display:none; }
-  body.light .icon-moon { display:block; }
 
   /* ---- shared panel shell ---- */
   .panel {
@@ -264,9 +272,7 @@
   .stats-header { padding: 14px 0 12px; display: flex; align-items: flex-start; justify-content: space-between; position: sticky; top: 0; background: var(--panel); z-index: 1; margin: 0 -16px; padding: 14px 16px 10px; }
   .stats-dev-name { font-size: 15px; font-weight: 600; }
   .stats-meta { font-size: 11.5px; color: var(--text-faint); margin-top: 3px; font-family: 'JetBrains Mono', monospace; }
-  .live-chip { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--accent); background: rgba(77,214,193,0.1); border: 1px solid rgba(77,214,193,0.25); border-radius: 20px; padding: 3px 9px; flex: none; }
-  .live-chip .dot { width: 6px; height: 6px; background: var(--accent); animation: pulse 2s infinite; }
-  .offline-chip { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-faint); background: rgba(90,102,120,0.15); border: 1px solid var(--border); border-radius: 20px; padding: 3px 9px; flex: none; }
+  .stats-chip { display: flex; align-items: center; font-size: 11px; font-weight: 500; color: var(--text); border: 1px solid var(--border-2); border-radius: var(--radius-sm); padding: 3px 9px; flex: none; }
 
   .stat-section { margin-bottom: 14px; }
   .stat-label { font-size: 10.5px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--text-dim); font-weight: 600; margin-bottom: 8px; }
@@ -383,6 +389,12 @@
   /* ---- modals ---- */
   .overlay { position: fixed; inset: 0; background: rgba(4,7,12,0.82); display: none; place-items: center; z-index: 50; }
   .overlay.show { display: grid; }
+  #restartOverlay {
+    position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+    border: 0; padding: 24px; background: var(--bg); color: var(--text); text-align: center;
+  }
+  #restartOverlay[open] { display: grid; place-items: center; }
+  #restartMessage { max-width: 52ch; }
   .modal { width: 440px; max-width: 92vw; background: var(--panel); border: 1px solid var(--border-2); border-radius: var(--radius); padding: 22px; box-shadow: 0 24px 60px rgba(0,0,0,0.6); animation: rise 0.18s ease; }
   @keyframes rise { from{opacity:0;transform:translateY(10px);} to{opacity:1;transform:none;} }
   .modal h3 { font-size: 16px; margin-bottom: 3px; }
@@ -410,34 +422,32 @@
   .copy-item .ci-name { font-size: 13px; }
   .copy-item .ci-meta { font-size: 11px; color: var(--text-faint); font-family: 'JetBrains Mono', monospace; }
 
-  /* ---- library footer ---- */
-  .lib-foot { display: flex; align-items: center; padding: 9px 16px; border-top: 1px solid var(--border); flex: none; position: relative; }
-  .lib-foot-left  { display: flex; align-items: center; gap: 11px; flex: none; }
-  .lib-foot-center { position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap; }
-  .lib-foot-right  { display: flex; align-items: center; gap: 10px; margin-left: auto; flex: none; }
-  .dbg-toggle { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
-  .dbg-toggle input { position: absolute; opacity: 0; pointer-events: none; }
-  .dbg-track { width: 32px; height: 17px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border-2); position: relative; transition: all 0.14s; }
-  .dbg-track::after { content: ''; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: var(--text-faint); transition: all 0.14s; }
-  .dbg-toggle input:checked + .dbg-track { background: var(--accent); border-color: var(--accent); }
-  .dbg-toggle input:checked + .dbg-track::after { left: 16px; background: #042b27; }
-  .dbg-label { font-size: 11.5px; color: var(--text-dim); }
+  #confirmYes.danger { border-color: var(--red); color: var(--red); }
+  #updateModalMsg { white-space: pre-line; overflow-wrap: anywhere; }
+  #updateModal a { color: var(--accent); }
+  .about-head { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; }
+  .about-glyph { width: 64px; height: 64px; border-radius: 16px; flex: 0 0 auto; display: block; box-shadow: 0 0 24px var(--glow); }
+  .about-head h3 { margin: 0 0 4px; }
+  .about-version { font-size: 13px; color: var(--text-dim); }
+  .about-by { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: var(--text-faint); margin-top: 3px; }
+  .about-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13.5px; margin-bottom: 18px; }
+  .about-links a { color: var(--accent); text-decoration: none; font-weight: 500; }
+  .about-links a:hover { text-decoration: underline; }
+  .about-links .sep { color: var(--text-faint); }
+  #readmeModal .modal { width: 760px; height: min(640px, calc(100dvh - 24px)); display: flex; flex-direction: column; gap: 10px; }
+  #readmeModal a { color: var(--accent); }
+  #readmeModalText { flex: 1; overflow: auto; padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+  #readmeModalText.readme-text { font: 13px/1.55 'JetBrains Mono', monospace; white-space: pre-wrap; }
+  #readmeModal .modal-actions { align-items: center; justify-content: space-between; }
 
-  #updateNotice { font-size: 11.5px; color: var(--text-dim); transition: opacity 0.5s ease; }
-  #updateNotice a { color: var(--accent); text-decoration: none; font-weight: 500; }
-  #updateNotice a:hover { text-decoration: underline; }
-  #verLabel { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--text-faint); }
-  #updateBtn {
-    font-family: inherit; font-size: 11.5px; font-weight: 500; color: var(--text-dim);
-    background: transparent; border: 1px solid var(--border-2);
-    border-radius: var(--radius-sm); padding: 4px 10px;
-    cursor: pointer; transition: all 0.15s; white-space: nowrap;
+  /* ---- header status indicator: sized like .btn.tiny (padding includes its 1px border) ---- */
+  .status-ind {
+    display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px;
+    font-size: 12px; font-weight: 500; color: var(--text-dim);
+    white-space: nowrap; cursor: default; user-select: none;
   }
-  #updateBtn:hover { border-color: var(--accent); color: var(--text); transform: translateY(-1px); }
-  #updateBtn:active { transform: translateY(0); }
-  #updateBtn:disabled { opacity: 0.38; cursor: not-allowed; transform: none; }
 
-  /* ---- ws status dot (inside status button) ---- */
+  /* ---- ws status dot (inside the header status indicator) ---- */
   .ws-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-faint); display: inline-block; flex: none; margin-left: 5px; transition: background 0.3s; }
   .ws-dot.ok  { background: var(--accent); animation: ws-pulse 3s ease-in-out infinite; }
   .ws-dot.err { background: var(--red); animation: pulse 1.5s infinite; }
@@ -505,17 +515,9 @@
       </div>
     </div>
     <div class="head-right">
-      <button class="btn ghost tiny" id="verBtn"><span id="verText">Status</span><span class="ws-dot err" id="wsChip"></span></button>
-      <button class="btn ghost tiny" id="signOutBtn" type="button">Sign out</button>
-      <button class="theme-btn" id="theme-btn" onclick="toggleTheme()" title="Toggle theme">
-        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <circle cx="12" cy="12" r="4"/>
-          <path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/>
-        </svg>
-        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
-        </svg>
-      </button>
+      <button type="button" id="updateLabel" hidden>Update available</button>
+      <span class="status-ind" id="statusInd">Status<span class="ws-dot err" id="wsChip"></span></span>
+      <div class="menus" id="menuBar" role="menubar" aria-label="Application menu"></div>
     </div>
     <aside class="recovery-banner" id="recoveryBanner" aria-live="polite">
       <div class="recovery-banner-text"><strong>Configuration needs attention.</strong> <span id="recoveryMessage">Changes are temporarily disabled.</span></div>
@@ -585,22 +587,6 @@
     </div>
     <div class="lib-body" id="libBody">
       <div class="lib-empty">Select a device to manage its commands.</div>
-    </div>
-    <div class="lib-foot">
-      <div class="lib-foot-left">
-        <label class="dbg-toggle" title="Write a timestamped debug log next to the app on the server. Passwords are never written.">
-          <input type="checkbox" id="debugChk" />
-          <span class="dbg-track"></span>
-          <span class="dbg-label">Server debug log</span>
-        </label>
-      </div>
-      <div class="lib-foot-center">
-        <span id="updateNotice"></span>
-      </div>
-      <div class="lib-foot-right">
-        <span id="verLabel"></span>
-        <button id="updateBtn">Check for updates</button>
-      </div>
     </div>
   </div>
 </div>
@@ -711,13 +697,47 @@
   </div>
 </div>
 
-<!-- update check failure modal -->
-<div class="overlay" id="updateErrModal">
-  <div class="modal" style="width:400px;">
-    <h3>Couldn't check for updates</h3>
-    <p class="hint" id="updateErrMsg" style="white-space:pre-line; overflow-wrap:anywhere;"></p>
+<div class="overlay" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+  <div class="modal">
+    <h3 id="updateModalTitle">Check for updates</h3>
+    <p class="hint" id="updateModalMsg" aria-live="polite"></p>
+    <p class="hint" id="updateInstructions" hidden><a href="https://github.com/JDE-Projects/Simple-Network-Dashboard/blob/main/README.md#updating" target="_blank" rel="noopener">How to update</a></p>
     <div class="modal-actions">
-      <button class="btn primary" id="updateErrClose">Close</button>
+      <button class="btn primary" id="updateModalClose" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="aboutModal" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+  <div class="modal">
+    <div class="about-head">
+      <img class="about-glyph" src="/static/favicon.svg?v=1" alt="" />
+      <div>
+        <h3 id="aboutTitle">Simple Network Dashboard</h3>
+        <div class="about-version" id="aboutVersion"></div>
+        <div class="about-by">by JDE-Projects</div>
+      </div>
+    </div>
+    <div class="about-links">
+      <a href="https://jde-projects.com" target="_blank" rel="noopener">Website</a>
+      <span class="sep">·</span>
+      <a href="https://github.com/JDE-Projects/Simple-Network-Dashboard" target="_blank" rel="noopener">GitHub</a>
+      <span class="sep">·</span>
+      <a href="https://ko-fi.com/jdeprojects" target="_blank" rel="noopener">Buy me a coffee</a>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="aboutModalClose" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="readmeModal" role="dialog" aria-modal="true" aria-labelledby="readmeModalTitle">
+  <div class="modal">
+    <h3 id="readmeModalTitle">View README</h3>
+    <div id="readmeModalText" tabindex="0"></div>
+    <div class="modal-actions">
+      <a href="https://github.com/JDE-Projects/Simple-Network-Dashboard#readme" target="_blank" rel="noopener noreferrer">Full README on GitHub</a>
+      <button class="btn" id="readmeModalClose" type="button">Close</button>
     </div>
   </div>
 </div>
@@ -758,6 +778,10 @@
   </div>
 </div>
 
+<dialog id="restartOverlay" aria-label="Dashboard restart">
+  <p id="restartMessage" role="status">Restarting the dashboard…</p>
+</dialog>
+
 <script src="/static/vendor/xterm/xterm.js"></script>
 <script src="/static/vendor/xterm/addon-fit.js"></script>
 <script>
@@ -776,10 +800,9 @@ function applyTheme(theme){
   document.body.classList.remove("no-transitions");
   LIVE_TERMINALS.forEach(updateTerminalTheme);
 }
-function toggleTheme(){
-  const next = currentTheme === "light" ? "dark" : "light";
-  applyTheme(next);
-  try { localStorage.setItem("snd-theme", next); } catch(e){}
+function selectTheme(theme){
+  applyTheme(theme);
+  try { localStorage.setItem("snd-theme", theme); } catch(e){}
 }
 applyTheme(localStorage.getItem("snd-theme") || "dark");
 
@@ -838,6 +861,9 @@ function setDevices(devices) {
    WebSocket
    ============================================================ */
 let ws = null;
+let bootId;
+let restartFromBootId;
+let restartTimer;
 
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -858,6 +884,7 @@ function connectWS() {
       return;
     }
     $('wsChip').className = 'ws-dot err';
+    renderStats();
     setTimeout(connectWS, 3000);
   };
 
@@ -867,10 +894,17 @@ function connectWS() {
     const msg = JSON.parse(evt.data);
     switch (msg.type) {
       case 'init':
+        bootId = msg.boot_id;
+        if ($('restartOverlay').open && bootId && bootId !== restartFromBootId) {
+          location.reload();
+          return;
+        }
         setDevices(msg.devices || []);
         CONFIG_READ_ONLY = !!msg.recovery_mode;
-        if (msg.version) $('verLabel').textContent = 'v' + msg.version;
-        $('debugChk').checked = !!msg.debug;
+        if (msg.version) $('aboutVersion').textContent = 'Version ' + msg.version;
+        setDebugLogState(!!msg.debug && !msg.debug_failed);
+        if (typeof msg.auto_update_check === 'boolean') setAutoUpdateCheckState(msg.auto_update_check);
+        rememberAvailableUpdate(msg.update?.latest);
         $('recoveryBanner').classList.toggle('show', !!msg.recovery_mode);
         $('recoveryMessage').textContent = msg.recovery_retry_available
           ? 'Your saved devices and commands are available from the backup, but changes are temporarily disabled because automatic recovery did not finish.'
@@ -888,7 +922,6 @@ function connectWS() {
           showErrorBanner('Server cannot write devices.json: device and command changes will NOT survive a restart. Fix file permissions on the server.');
         }
         if (msg.debug_failed) {
-          $('debugChk').checked = false;
           showErrorBanner('Debug logging stopped because the log file could not be written. Check the server log directory.');
         }
         // Restore SSH state from server (e.g. after page refresh).
@@ -912,6 +945,12 @@ function connectWS() {
         renderLibrary();
         reconcileTabs();
         rebuildLiveTerminals(msg.ssh_terminals || []);
+        break;
+      case 'auto_update_check':
+        if (typeof msg.enabled === 'boolean') setAutoUpdateCheckState(msg.enabled);
+        break;
+      case 'update_available':
+        rememberAvailableUpdate(msg.latest);
         break;
       case 'metrics':
         keepMetrics(msg);
@@ -962,7 +1001,7 @@ function connectWS() {
         handleRecoveryRestored();
         break;
       case 'debug_failed':
-        $('debugChk').checked = false;
+        setDebugLogState(false);
         showErrorBanner('Debug logging stopped because the log file could not be written. Check the server log directory.');
         break;
     }
@@ -986,6 +1025,10 @@ let _sessionExpiredShown = false;
 function showSessionExpired() {
   if (_sessionExpiredShown) return;
   _sessionExpiredShown = true;
+  if ($('restartOverlay').open) {
+    clearTimeout(restartTimer);
+    $('restartOverlay').close();
+  }
   $('sessionExpiredModal').classList.add('show');
 }
 $('sessionExpiredSignIn').onclick = () => location.assign('/login');
@@ -1052,7 +1095,7 @@ const POST   = (path, b)  => api('POST',   path, b);
 const PUT    = (path, b)  => api('PUT',    path, b);
 const DELETE = path       => api('DELETE', path);
 
-$('signOutBtn').addEventListener('click', async () => {
+async function logOff() {
   try {
     const response = await fetch('/api/auth/logout', {method: 'POST', headers: {'X-CSRF-Token': csrfToken()}});
     if (!response.ok) throw new Error('Sign-out could not be completed.');
@@ -1060,7 +1103,7 @@ $('signOutBtn').addEventListener('click', async () => {
   } catch (error) {
     showErrorBanner('Sign-out failed. Your dashboard session is still active; please try again.');
   }
-});
+}
 
 function sshPost(path, body) {
   return api('POST', path, body);
@@ -1174,9 +1217,10 @@ function renderStats() {
   // Header (always shown)
   const hostname = m && !m.error && m.hostname ? ` · ${m.hostname}` : '';
   const uptime   = m && !m.error && m.uptime   ? ` · up ${m.uptime}` : '';
-  const chip = (m && !m.error)
-    ? `<span class="live-chip"><span class="dot"></span>Live</span>`
-    : `<span class="offline-chip">○ Offline</span>`;
+  // Teal only while the dashboard connection is up and the device answers:
+  // a cached reading cannot be refreshed while the socket is down.
+  const answering = !!m && !m.error && ws?.readyState === WebSocket.OPEN;
+  const chip = `<span class="stats-chip" data-state="${answering ? 'ok' : 'err'}">Status<span class="ws-dot ${answering ? 'ok' : 'err'}"></span></span>`;
 
   let html = `
     <div class="stats-header">
@@ -2746,10 +2790,12 @@ $('devSave').onclick = async () => {
 /* ============================================================
    Confirm / info modal
    ============================================================ */
-function askConfirm(title, msg, cb, yesLabel, noLabel, cancelCb) {
+function askConfirm(title, msg, cb, yesLabel, noLabel, cancelCb, danger = false) {
   $('confirmTitle').textContent  = title;
   $('confirmMsg').textContent    = msg;
   $('confirmYes').textContent    = yesLabel || 'Confirm';
+  $('confirmYes').classList.toggle('danger', danger);
+  $('confirmYes').classList.toggle('primary', !danger);
   $('confirmNo').textContent     = noLabel  || 'Cancel';
   $('confirmNo').style.display   = '';
   confirmCb = cb;
@@ -2760,6 +2806,8 @@ function showInfo(title, msg) {
   $('confirmTitle').textContent  = title;
   $('confirmMsg').textContent    = msg;
   $('confirmYes').textContent    = 'OK';
+  $('confirmYes').classList.remove('danger');
+  $('confirmYes').classList.add('primary');
   $('confirmNo').style.display   = 'none';
   confirmCb = null;
   confirmCancelCb = null;
@@ -2897,63 +2945,496 @@ $('clearBtn').onclick = () => {
 };
 
 /* ============================================================
-   Debug log toggle
+   Application menus and dialogs
    ============================================================ */
-$('debugChk').addEventListener('change', async () => {
-  const desired = $('debugChk').checked;
-  const r = await POST('/api/debug', {enabled: desired});
-  if (!r || !r.ok) {
-    $('debugChk').checked = !desired;
-    showErrorBanner('Could not change debug logging. The setting was not applied.');
+let restartRequestPending = false;
+$('restartOverlay').addEventListener('cancel', event => event.preventDefault());
+
+async function restartDashboard() {
+  restartRequestPending = true;
+  restartFromBootId = bootId;
+  const result = await POST('/api/restart');
+  restartRequestPending = false;
+  if (_sessionExpiredShown) return;
+  if (!result.ok && !(result.netError && result.status === 0)) {
+    showErrorBanner(result.error);
+    return;
   }
+  // A new process can send its init while the POST is still pending.
+  if (bootId && bootId !== restartFromBootId) {
+    location.reload();
+    return;
+  }
+  closeMenus();
+  $('restartOverlay').showModal();
+  restartTimer = setTimeout(() => {
+    $('restartMessage').textContent = 'The dashboard did not come back. If it runs without the system service (a local test run), start it again by hand.';
+  }, 60000);
+}
+
+function confirmRestart() {
+  if (restartRequestPending) return;
+  const lines = [];
+  for (const [id, state] of Object.entries(SSH_STATE)) {
+    const device = dev(id);
+    if (!device) continue;
+    if (state === 'connected') lines.push(device.name + ': connected');
+    if (state === 'running') lines.push(device.name + ': command running');
+  }
+  for (const id of Object.keys(SSH_LOCKS)) {
+    const device = dev(id);
+    if (device && isLockedByOther(id)) lines.push(device.name + ': connected (another browser)');
+  }
+  const hasLiveSessions = lines.length > 0;
+  if (hasLiveSessions) lines.push('Restarting disconnects these devices and stops any running command.');
+  lines.push('The dashboard stops and starts again. This page reconnects on its own within a few seconds, and you stay signed in.');
+  askConfirm('Restart Dashboard', lines.join('\n'), restartDashboard, 'Restart', 'Cancel', () => $('menu-file').focus(), hasLiveSessions);
+  $('confirmNo').focus();
+}
+
+function confirmLogOff() {
+  const lines = [];
+  for (const [id, state] of Object.entries(SSH_STATE)) {
+    const device = dev(id);
+    if (!device) continue;
+    if (state === 'connected') lines.push(device.name + ': connected');
+    if (state === 'running') lines.push(device.name + ': command running');
+  }
+  const hasLiveSessions = lines.length > 0;
+  if (hasLiveSessions) lines.push('Logging off disconnects these devices and stops any running command.');
+  if (Object.keys(openTabs).length) lines.push('Console output on screen will be cleared. Use Export first to keep it.');
+  lines.push('You will need the dashboard password to sign back in.');
+  askConfirm('Log Off', lines.join('\n'), logOff, 'Log Off', 'Cancel', () => $('menu-file').focus(), hasLiveSessions);
+  $('confirmNo').focus();
+}
+
+let debugLogOn = false;
+let debugStateRevision = 0;
+let debugChangePending = false;
+
+function setMenuCheck(item, checked) {
+  item.setAttribute('aria-checked', String(checked));
+  item.querySelector('.chk').textContent = checked ? '✓' : '';
+}
+
+function setDebugLogState(enabled) {
+  debugLogOn = enabled;
+  debugStateRevision++;
+  const item = $('menu-debug');
+  if (item) setMenuCheck(item, enabled);
+}
+
+async function toggleDebugLog() {
+  if (debugChangePending) return;
+  const desired = !debugLogOn;
+  const revision = debugStateRevision;
+  debugChangePending = true;
+  try {
+    const result = await POST('/api/debug', {enabled: desired});
+    if (!result.ok) throw new Error('Debug setting was not applied.');
+    if (revision === debugStateRevision) setDebugLogState(desired);
+  } catch (error) {
+    showErrorBanner('Could not change debug logging. The setting was not applied.');
+  } finally {
+    debugChangePending = false;
+  }
+}
+
+let autoUpdateCheckOn = null;
+let autoUpdateStateRevision = 0;
+let autoUpdateChangePending = false;
+
+function setAutoUpdateCheckState(enabled) {
+  autoUpdateCheckOn = enabled;
+  autoUpdateStateRevision++;
+  const item = $('menu-auto-update-check');
+  if (item) setMenuCheck(item, enabled);
+}
+
+async function toggleAutoUpdateCheck() {
+  if (autoUpdateCheckOn === null || autoUpdateChangePending) return;
+  const desired = !autoUpdateCheckOn;
+  const revision = autoUpdateStateRevision;
+  autoUpdateChangePending = true;
+  try {
+    const result = await POST('/api/settings/auto-update-check', {enabled: desired});
+    if (typeof result.enabled !== 'boolean' || typeof result.ok !== 'boolean' ||
+        (!result.ok && (typeof result.error !== 'string' || !result.error.trim()))) {
+      showErrorBanner("Couldn't save the setting.");
+      return;
+    }
+    if (revision === autoUpdateStateRevision) setAutoUpdateCheckState(result.enabled);
+    if (!result.ok) showErrorBanner(result.error);
+  } catch (error) {
+    showErrorBanner("Couldn't save the setting.");
+  } finally {
+    autoUpdateChangePending = false;
+  }
+}
+
+let availableUpdateVersion = null;
+let updateInFlight = null;
+let showingManualUpdate = false;
+let menuDialog = null;
+let dialogReturnFocus = null;
+
+function rememberAvailableUpdate(latest) {
+  if (typeof latest !== 'string' || !latest || latest === availableUpdateVersion) return;
+  availableUpdateVersion = latest;
+  $('updateLabel').hidden = false;
+  if (activeMenu !== null && menuDefinitions[activeMenu].key === 'help') {
+    const dropdown = menuDropdown(activeMenu);
+    const focusedItem = dropdown.contains(document.activeElement) ? document.activeElement.id : null;
+    populateMenu(menuDefinitions[activeMenu], dropdown);
+    if (focusedItem) $(focusedItem).focus();
+  }
+}
+
+function openMenuDialog(id) {
+  if (menusBlocked()) return;
+  dialogReturnFocus = document.activeElement;
+  menuDialog = $(id);
+  menuDialog.classList.add('show');
+  $(id + 'Close').focus();
+}
+
+function closeMenuDialog() {
+  menuDialog.classList.remove('show');
+  menuDialog = null;
+  if (!menusBlocked()) {
+    const target = dialogReturnFocus.hidden ? $('menu-help') : dialogReturnFocus;
+    target.focus();
+  }
+  dialogReturnFocus = null;
+}
+
+function renderUpdateDialog(result) {
+  let message;
+  if (!result) {
+    message = 'Checking for updates…';
+  } else if (!result.ok) {
+    const reason = result.reason || "The app couldn't run the update check.";
+    message = "Couldn't reach GitHub to check for updates.\n" + reason;
+  } else if (result.update_available) {
+    message = 'Version v' + result.latest + ' is available.';
+  } else {
+    message = "You're on the latest version (v" + result.current + ").";
+  }
+  $('updateModalMsg').textContent = message;
+  $('updateInstructions').hidden = !(result?.ok && result.update_available);
+}
+
+function openAvailableUpdateDialog() {
+  openMenuDialog('updateModal');
+  showingManualUpdate = false;
+  renderUpdateDialog({ok: true, update_available: true, latest: availableUpdateVersion});
+}
+
+async function fetchUpdateResult() {
+  try {
+    const result = await GET('/api/check-update');
+    if (result.ok && typeof (result.update_available ? result.latest : result.current) !== 'string') {
+      return {ok: false};
+    }
+    return result;
+  } catch (error) {
+    return {ok: false};
+  }
+}
+
+function checkForUpdates() {
+  if (!updateInFlight) {
+    updateInFlight = fetchUpdateResult().then(result => {
+      updateInFlight = null;
+      if (result.ok && result.update_available === true) rememberAvailableUpdate(result.latest);
+      if (showingManualUpdate) renderUpdateDialog(result);
+    });
+  }
+  openMenuDialog('updateModal');
+  showingManualUpdate = true;
+  renderUpdateDialog(null);
+  return updateInFlight;
+}
+
+$('updateLabel').onclick = openAvailableUpdateDialog;
+$('updateModalClose').onclick = closeMenuDialog;
+$('aboutModalClose').onclick = closeMenuDialog;
+$('readmeModalClose').onclick = closeMenuDialog;
+
+let readmeRequest = 0;
+
+function renderReadmeText(body, text) {
+  const content = document.createDocumentFragment();
+  let offset = 0;
+  for (const match of text.matchAll(/(?<=^|[\s"'(<\[])https:\/\/[^\s<>"']+/g)) {
+    const url = match[0].replace(/[.,):;]+$/, '');
+    if (!URL.canParse(url)) continue;
+    content.append(document.createTextNode(text.slice(offset, match.index)));
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    content.append(link);
+    offset = match.index + url.length;
+  }
+  content.append(document.createTextNode(text.slice(offset)));
+  body.replaceChildren(content);
+  body.classList.add('readme-text');
+}
+
+async function openReadmeDialog() {
+  openMenuDialog('readmeModal');
+  const dialog = $('readmeModal');
+  if (menuDialog !== dialog) return;
+  const request = ++readmeRequest;
+  const isCurrent = () => request === readmeRequest && menuDialog === dialog;
+  const body = $('readmeModalText');
+  body.classList.remove('readme-text');
+  body.textContent = 'Loading…';
+  body.scrollTop = 0;
+  const result = await api('GET', '/api/readme', undefined, undefined, isCurrent);
+  if (!isCurrent()) return;
+  if (result.ok && typeof result.text === 'string') {
+    renderReadmeText(body, result.text);
+  } else {
+    body.textContent = result.error || "Couldn't read the README file.";
+  }
+}
+
+const menuDefinitions = [
+  {key: 'file', label: 'File', mnemonic: 'f', build: () => [
+    {id: 'restart', label: 'Restart Dashboard…', action: confirmRestart},
+    {separator: true},
+    {id: 'log-off', label: 'Log Off…', action: confirmLogOff},
+  ]},
+  {key: 'settings', label: 'Settings', mnemonic: 's', build: () => [
+    {heading: 'Theme'},
+    ...['Dark', 'Light'].map(label => {
+      const theme = label.toLowerCase();
+      return {id: theme, label, checked: currentTheme === theme, radio: true, action: () => selectTheme(theme)};
+    }),
+    {separator: true},
+    {
+      id: 'debug', label: 'Debug log', checked: debugLogOn, action: toggleDebugLog,
+      title: 'Write a timestamped debug log next to the app on the server. Passwords are never written.',
+    },
+    {
+      id: 'auto-update-check', label: 'Automatic update check', checked: autoUpdateCheckOn === true,
+      action: toggleAutoUpdateCheck,
+      title: 'Check GitHub for a new version when the dashboard starts and once a day.',
+    },
+  ]},
+  {key: 'help', label: 'Help', mnemonic: 'h', build() {
+    const items = [];
+    if (availableUpdateVersion) {
+      items.push({id: 'update-available', label: 'Update available (v' + availableUpdateVersion + ')', action: openAvailableUpdateDialog});
+      items.push({separator: true});
+    }
+    items.push(
+      {id: 'readme', label: 'View README', action: openReadmeDialog},
+      {id: 'certificate', label: 'Certificate setup', action: () => window.open('/certificate-setup', '_blank', 'noopener')},
+      {id: 'check-updates', label: 'Check for updates', action: checkForUpdates},
+      {separator: true},
+      {id: 'about', label: 'About', action: () => openMenuDialog('aboutModal')},
+    );
+    return items;
+  }},
+];
+
+let activeMenu = null;
+let menuOpener = null;
+
+function menusBlocked() {
+  return !!document.querySelector('.overlay.show, .idle-overlay.show, #restartOverlay[open]');
+}
+
+function menuButton(index) { return $('menu-' + menuDefinitions[index].key); }
+function menuDropdown(index) { return $('menu-dropdown-' + menuDefinitions[index].key); }
+
+function setMenuFocus(index) {
+  const count = menuDefinitions.length;
+  index = (index + count) % count;
+  menuDefinitions.forEach((_, i) => { menuButton(i).tabIndex = i === index ? 0 : -1; });
+  return menuButton(index);
+}
+
+function closeMenus() {
+  if (activeMenu === null) return;
+  menuButton(activeMenu).classList.remove('open');
+  menuButton(activeMenu).setAttribute('aria-expanded', 'false');
+  menuDropdown(activeMenu).classList.remove('open');
+  activeMenu = null;
+  menuOpener = null;
+}
+
+function focusMenuItem(index) {
+  const items = menuDropdown(activeMenu).querySelectorAll('.dd-item');
+  items[(index + items.length) % items.length].focus();
+}
+
+function openMenu(index, focusItem = false) {
+  if (menusBlocked()) return;
+  const count = menuDefinitions.length;
+  index = (index + count) % count;
+  const opener = menuOpener ?? index;
+  closeMenus();
+  const button = setMenuFocus(index);
+  const dropdown = menuDropdown(index);
+  populateMenu(menuDefinitions[index], dropdown);
+  activeMenu = index;
+  menuOpener = opener;
+  button.classList.add('open');
+  button.setAttribute('aria-expanded', 'true');
+  dropdown.classList.add('open');
+  if (focusItem) focusMenuItem(0);
+}
+
+function populateMenu(definition, dropdown) {
+  dropdown.replaceChildren();
+  for (const entry of definition.build()) {
+    if (entry.heading || entry.separator) {
+      const row = document.createElement('div');
+      row.className = entry.heading ? 'dd-heading' : 'dd-sep';
+      row.setAttribute('role', entry.heading ? 'presentation' : 'separator');
+      if (entry.heading) row.textContent = entry.heading;
+      dropdown.appendChild(row);
+      continue;
+    }
+
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'dd-item';
+    item.id = 'menu-' + entry.id;
+    item.tabIndex = -1;
+    item.setAttribute('role', entry.checked === undefined ? 'menuitem' : entry.radio ? 'menuitemradio' : 'menuitemcheckbox');
+    if (entry.title) item.title = entry.title;
+    const check = document.createElement('span');
+    check.className = 'chk';
+    check.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.textContent = entry.label;
+    item.append(check, label);
+    if (entry.checked !== undefined) setMenuCheck(item, entry.checked);
+    item.onclick = () => {
+      if (menusBlocked() || !dropdown.classList.contains('open')) return;
+      const button = menuButton(activeMenu);
+      closeMenus();
+      button.focus();
+      entry.action();
+    };
+    dropdown.appendChild(item);
+  }
+}
+
+function renderMenuBar() {
+  menuDefinitions.forEach((definition, index) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'mb-wrap';
+    wrap.setAttribute('role', 'none');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'menu-' + definition.key;
+    button.className = 'mb-item';
+    button.tabIndex = index === 0 ? 0 : -1;
+    button.setAttribute('role', 'menuitem');
+    button.setAttribute('aria-haspopup', 'menu');
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('aria-keyshortcuts', 'Alt+' + definition.mnemonic.toUpperCase());
+    const dropdown = document.createElement('div');
+    dropdown.id = 'menu-dropdown-' + definition.key;
+    dropdown.className = 'dd';
+    dropdown.setAttribute('role', 'menu');
+    dropdown.setAttribute('aria-labelledby', button.id);
+    button.setAttribute('aria-controls', dropdown.id);
+    const mnemonic = document.createElement('span');
+    mnemonic.className = 'mn';
+    mnemonic.textContent = definition.label[0];
+    button.append(mnemonic, definition.label.slice(1));
+    button.onclick = () => {
+      if (activeMenu === index) closeMenus();
+      else openMenu(index);
+    };
+    button.onmouseenter = () => {
+      if (activeMenu !== null && activeMenu !== index) openMenu(index);
+    };
+    wrap.append(button, dropdown);
+    $('menuBar').appendChild(wrap);
+  });
+}
+
+document.addEventListener('click', event => {
+  if (!$('menuBar').contains(event.target)) closeMenus();
 });
 
-/* ============================================================
-   Update check
-   ============================================================ */
-function openUpdateErrorModal(reason) {
-  $('updateErrMsg').textContent = reason || "The app couldn't run the update check.";
-  $('updateErrModal').classList.add('show');
-}
-
-$('updateErrClose').onclick = () => $('updateErrModal').classList.remove('show');
-
-$('updateBtn').onclick = async () => {
-  const btn    = $('updateBtn');
-  const notice = $('updateNotice');
-  btn.disabled = true;
-  btn.textContent = 'Checking…';
-  notice.style.opacity = '1';
-  notice.innerHTML = '';
-  try {
-    const r = await GET('/api/check-update');
-    if (r.ok && r.update_available) {
-      notice.innerHTML = 'Update available: <a href="https://github.com/JDE-Projects/Simple-Network-Dashboard/blob/main/README.md#updating" target="_blank" rel="noopener">v' + esc(r.latest) + '</a>';
-    } else if (r.ok) {
-      notice.textContent = "You're on the latest version (v" + esc(r.current) + ")";
-      fadeNotice();
-    } else {
-      notice.textContent = "Couldn't reach GitHub to check for updates.";
-      fadeNotice();
-      openUpdateErrorModal(r.reason);
+document.addEventListener('keydown', event => {
+  const handled = () => { event.preventDefault(); event.stopPropagation(); };
+  if (menusBlocked()) {
+    if (event.key === 'Escape' && menuDialog && !$('restartOverlay').open && !$('idleOverlay').classList.contains('show')
+        && !$('sessionExpiredModal').classList.contains('show')) {
+      handled();
+      closeMenuDialog();
     }
-  } catch (e) {
-    notice.textContent = "Couldn't reach GitHub to check for updates.";
-    fadeNotice();
-    openUpdateErrorModal();
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Check for updates';
+    return;
   }
-};
+  const plainAlt = !event.ctrlKey && !event.metaKey && !event.getModifierState('AltGraph');
+  if (event.key === 'Alt' && plainAlt) document.body.classList.add('show-mn');
+  if (event.altKey && plainAlt) {
+    const index = menuDefinitions.findIndex(menu => menu.mnemonic === event.key.toLowerCase());
+    if (index !== -1) {
+      handled();
+      closeMenus();
+      openMenu(index, true);
+    }
+    return;
+  }
 
-function fadeNotice() {
-  const notice = $('updateNotice');
-  setTimeout(() => {
-    notice.style.opacity = '0';
-    setTimeout(() => { notice.textContent = ''; notice.style.opacity = '1'; }, 500);
-  }, 5000);
-}
+  const step = event.key === 'ArrowLeft' ? -1 : 1;
+  const horizontal = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
+  const enter = event.key === 'Enter' || event.key === ' ';
+  const topIndex = menuDefinitions.findIndex((_, i) => menuButton(i) === event.target);
+  if (activeMenu !== null && event.key === 'Escape') {
+    handled();
+    const opener = menuOpener;
+    closeMenus();
+    setMenuFocus(opener).focus();
+  } else if (activeMenu !== null && event.key === 'Tab') {
+    const opened = activeMenu;
+    closeMenus();
+    menuButton(opened).focus();
+  } else if (topIndex !== -1) {
+    if (enter || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      handled();
+      openMenu(topIndex, true);
+      if (event.key === 'ArrowUp') focusMenuItem(-1);
+    } else if (horizontal) {
+      handled();
+      if (activeMenu === null) setMenuFocus(topIndex + step).focus();
+      else openMenu(topIndex + step, true);
+    }
+  } else if (activeMenu !== null && event.target.classList?.contains('dd-item')) {
+    const items = [...menuDropdown(activeMenu).querySelectorAll('.dd-item')];
+    const index = items.indexOf(event.target);
+    switch (event.key) {
+      case 'ArrowUp': handled(); focusMenuItem(index - 1); break;
+      case 'ArrowDown': handled(); focusMenuItem(index + 1); break;
+      case 'Home': handled(); focusMenuItem(0); break;
+      case 'End': handled(); focusMenuItem(-1); break;
+      case 'ArrowLeft':
+      case 'ArrowRight': handled(); openMenu(activeMenu + step, true); break;
+      case 'Enter':
+      case ' ': handled(); event.target.click(); break;
+    }
+  }
+}, true);
+
+function hideMnemonics() { document.body.classList.remove('show-mn'); }
+document.addEventListener('keyup', event => { if (event.key === 'Alt') hideMnemonics(); });
+window.addEventListener('blur', hideMnemonics);
+const menuBlockObserver = new MutationObserver(() => { if (menusBlocked()) closeMenus(); });
+document.querySelectorAll('.overlay, .idle-overlay').forEach(overlay => {
+  menuBlockObserver.observe(overlay, {attributes: true, attributeFilter: ['class']});
+});
 
 /* ============================================================
    Lock visibility
@@ -3044,6 +3525,7 @@ function clearIdleTimer() {
    Boot
    ============================================================ */
 fitConsoleTimeColumn();
+renderMenuBar();
 connectWS();
 </script>
 </body>

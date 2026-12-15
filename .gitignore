@@ -18,6 +18,10 @@ Debug_Log_*.txt
 # Chromium's own log, left by browser test runs
 /debug.log
 
+# Generated release README
+/README.txt
+/simple_network_dashboard/README.txt
+
 # Console export files
 *_Console_*.txt
 

@@ -19,7 +19,7 @@ _STAGING_DESTINATION = "$staged_package"
 
 
 def parse_copy_lines(installer_text: str) -> tuple[list[str], list[str]]:
-    """Return the loose files and package folder copied by the installer.
+    """Validate the README copy and return the loose files and package copy.
 
     The parser accepts only ``cp`` commands with exact source names and
     destinations, written either plainly or as ``if ! cp ...; then``.
@@ -40,8 +40,6 @@ def parse_copy_lines(installer_text: str) -> tuple[list[str], list[str]]:
             tokens[-1] = tokens[-1].removesuffix(";")
         if tokens and tokens[0] == "cp":
             copy_lines.append(tokens)
-    assert len(copy_lines) == 2, f"expected exactly two cp lines in copy_application_files, found {len(copy_lines)}"
-
     loose_line = next((line for line in copy_lines if line[-1] == _APP_DESTINATION), None)
     package_line = next((line for line in copy_lines if line[-1] == _STAGING_DESTINATION), None)
     assert loose_line and package_line, "copy_application_files must copy loose runtime files and the package folder"
@@ -49,6 +47,8 @@ def parse_copy_lines(installer_text: str) -> tuple[list[str], list[str]]:
     assert sum(line[-1] == _STAGING_DESTINATION for line in copy_lines) == 1, "copy_application_files must have one staged package copy"
     assert loose_line[1:-1] == list(LOOSE_RUNTIME_FILES), "loose runtime copy line does not match the installed runtime files"
     assert package_line[1:-1] == ["-R", "--no-preserve=ownership", PACKAGE], "package copy line must use cp -R --no-preserve=ownership"
+    readme_line = ["cp", "--no-preserve=ownership", "README.txt", f"{_STAGING_DESTINATION}/README.txt"]
+    assert copy_lines == [loose_line, package_line, readme_line], "expected only the loose-file, package, and staged README copies in order"
     return loose_line[1:-1], package_line[1:-1]
 
 
