@@ -55,6 +55,7 @@ from simple_network_dashboard.config import (
     PUBLIC_ORIGIN_ENV,
     SESSION_COOKIE_NAME,
     SESSIONS_FILE,
+    SETTINGS_FILE,
     SNMP_DEFAULT_PORT,
     WS_POLICY_VIOLATION_CODE,
     WS_RELEASE_GRACE_SECONDS,
@@ -68,7 +69,13 @@ from simple_network_dashboard.metrics_poller import fetch_metrics
 from simple_network_dashboard.metrics_scheduler import MetricsScheduler
 from simple_network_dashboard.session_manager import LoginThrottle, REMEMBERED_SECONDS, SessionStorageError, SessionStore
 from simple_network_dashboard.ssh_manager import SSHManager
-from simple_network_dashboard.update_check import _update_error_reason, _version_tuple, _fetch_latest_version
+from simple_network_dashboard.update_check import (
+    UpdateCheckCoordinator,
+    _fetch_latest_version,
+    _update_error_reason,
+    _version_tuple,
+    load_auto_update_check,
+)
 from simple_network_dashboard.ws_manager import METRICS_SOURCES, _WSManager
 
 
@@ -215,6 +222,9 @@ async def lifespan(app: FastAPI):
         lambda: _snmp_store, fetch_metrics, fetch_snmp=snmp_poller.fetch_snmp_metrics,
     )
     await _refresh_metrics_settings()
+    updates = UpdateCheckCoordinator(load_auto_update_check(SETTINGS_FILE), ws_mgr.broadcast, _fetch_latest_version)
+    app.state.update_checks = updates
+    update_task = asyncio.create_task(updates.run_daily())
     metrics_task = asyncio.create_task(_metrics_loop())
     idle_task    = asyncio.create_task(_idle_loop())
     try:
@@ -222,7 +232,10 @@ async def lifespan(app: FastAPI):
     finally:
         metrics_task.cancel()
         idle_task.cancel()
-        await asyncio.gather(metrics_task, idle_task, return_exceptions=True)
+        update_task.cancel()
+        await updates.close()
+        await asyncio.gather(metrics_task, idle_task, update_task, return_exceptions=True)
+        del app.state.update_checks
         await _metrics_scheduler.close()
         _metrics_scheduler = None
         ssh_mgr.shutdown_delivery()
@@ -626,6 +639,7 @@ async def ws_endpoint(ws: WebSocket):
         # has been delivered, preserving the snapshot's ordering.
         own_connected, own_running = ssh_mgr.owner_ssh_snapshot(owner)
         terminals = ssh_mgr.owner_terminal_snapshot(owner)
+        updates = getattr(app.state, "update_checks", None)
         await ws_mgr.send_init(ws, {
             "type": "init", "devices": runtime_state._devices_cache, "version": APP_VERSION,
             "boot_id": _boot_id,
@@ -635,6 +649,8 @@ async def ws_endpoint(ws: WebSocket):
             "ssh_locked": ssh_mgr.locked_device_ids(),
             "debug": debug_log._debug_enabled(),
             "debug_failed": debug_log._debug_failed_notice,
+            "auto_update_check": updates.enabled if updates is not None else True,
+            "update": {"latest": updates.latest} if updates is not None and updates.latest is not None else None,
             "storage_warning": runtime_state._storage_warning,
             "recovery_mode": runtime_state._recovery_mode,
             "recovery_retry_available": runtime_state._recovery_backup_contents is not None,
@@ -1197,6 +1213,17 @@ async def toggle_debug(body: DebugIn):
     return {"ok": True, "enabled": False}
 
 
+class AutoUpdateCheckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+@app.post("/api/settings/auto-update-check")
+async def set_auto_update_check(body: AutoUpdateCheckIn):
+    return await app.state.update_checks.save_enabled(SETTINGS_FILE, body.enabled)
+
+
 @app.get("/api/readme")
 def get_readme():
     limit = 256 * 1024
@@ -1224,8 +1251,10 @@ def get_readme():
 @app.get("/api/check-update")
 async def check_update():
     try:
-        loop = asyncio.get_running_loop()
-        latest = await loop.run_in_executor(None, _fetch_latest_version, APP_VERSION)
+        updates = getattr(app.state, "update_checks", None)
+        if updates is None:
+            updates = UpdateCheckCoordinator(True, ws_mgr.broadcast, _fetch_latest_version)
+        latest = await updates.check()
         return {
             "ok": True,
             "current": APP_VERSION,

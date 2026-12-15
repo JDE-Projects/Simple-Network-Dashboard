@@ -250,7 +250,7 @@ non-interactive backup and uninstall.
 - The SNMP login file keeps device-locked keys derived from the passwords. Only the dashboard's service account and root can read `snmp-credentials.json` in the private data folder.
 - `devices.json` contains no credentials, but it maps internal hosts and usernames. Treat it as sensitive and do not share it publicly.
 - The dashboard is intended for use on a private, trusted LAN only. Do not expose or port-forward it to the internet, even with the password in place.
-- **Network use.** The dashboard contacts only the devices you add. It uses SSH when you connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when that source is turned on for the device. When you choose **Help > Check for updates**, it sends a version request to GitHub. It collects and sends no personal data, usage data, or analytics.
+- **Network use.** The dashboard contacts only the devices you add. It uses SSH when you connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when that source is turned on for the device. When you choose **Help > Check for updates**, it sends a version request to GitHub. The dashboard also sends that version request once at startup and once a day while **Settings > Automatic update check** is on (the default), and stops checking automatically after it finds an update. It collects and sends no personal data, usage data, or analytics.
 - **Privacy policy.** The full privacy policy for this app and the other JDE-Projects tools is at https://jde-projects.com/privacy.
 
 ## A note on how this was built

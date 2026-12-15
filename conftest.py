@@ -17,7 +17,18 @@ for _variable, _folder in (("SND_DATA_DIR", "data"), ("SND_LOG_DIR", "logs")):
     os.environ[_variable] = os.path.join(_test_storage.name, _folder)
     os.makedirs(os.environ[_variable])
 
-from simple_network_dashboard import runtime_state  # noqa: E402
+from simple_network_dashboard import runtime_state, update_check  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fake_github_release(monkeypatch):
+    from simple_network_dashboard import main
+
+    def current_version(app_version=update_check.APP_VERSION):
+        return app_version
+
+    monkeypatch.setattr(update_check, "_fetch_latest_version", current_version)
+    monkeypatch.setattr(main, "_fetch_latest_version", current_version)
 
 
 @pytest.fixture(autouse=True)

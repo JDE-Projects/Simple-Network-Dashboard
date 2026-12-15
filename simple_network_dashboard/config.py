@@ -74,6 +74,7 @@ SNMP_CREDENTIALS_FILE = os.path.join(DATA_DIR, "snmp-credentials.json")
 DASHBOARD_ROOT_CERT = os.path.join(DATA_DIR, "caddy-root-ca.crt")
 AUTH_FILE = os.path.join(DATA_DIR, "auth.json")
 SESSIONS_FILE = os.path.join(DATA_DIR, "sessions.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 SESSION_COOKIE_NAME = "__Host-snd-session"
 CSRF_COOKIE_NAME = "__Host-snd-csrf"
 CSRF_HEADER_NAME = "x-csrf-token"
