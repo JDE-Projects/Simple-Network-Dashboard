@@ -22,12 +22,8 @@ If you enjoyed this project and would like to buy me a coffee, check out my [Ko-
 ## Deploy
 
 **Prerequisites for each device you want to monitor:** Set up Node Exporter,
-[SNMPv3](#snmp), or both. For SSH only, you can leave both off.
-
-To install Node Exporter on Ubuntu or Raspberry Pi OS:
-```bash
-sudo apt install prometheus-node-exporter
-```
+SNMPv3, or both; see [Device setup](docs/device-setup.md). For SSH only, you
+can leave both off.
 
 **On the server that will host the dashboard (requires Python 3.11+):**
 
@@ -141,64 +137,7 @@ Open **Help > Check for updates** to check for a newer release. If one is availa
    sign-in, and the browser's other dashboard tabs stop receiving updates within
    about ten seconds.
 
-## SNMP
-
-Simple Network Management Protocol (SNMP) lets the dashboard read stats from a
-device without an SSH connection. The dashboard requires SNMPv3 with password
-authentication and AES-128 privacy, which encrypts the replies and requests.
-It supports SHA (SHA-1), SHA-224, SHA-256, SHA-384, and SHA-512. SHA-256 is
-preselected. SNMPv1 and SNMPv2c are unsupported. SNMP uses UDP, a protocol
-for sending messages across a network.
-
-### Ubuntu and Raspberry Pi OS
-
-On the device you want to monitor, install and stop the Net-SNMP service (`snmpd`),
-then create a read-only user with SHA-256 authentication and AES encryption.
-Enter the username and passwords when prompted. The helper can print the
-passwords on screen, so run it in a private terminal.
-
-```bash
-sudo apt install snmpd
-sudo systemctl stop snmpd
-sudo net-snmp-create-v3-user -ro -a SHA-256 -x AES
-```
-
-In `/etc/snmp/snmpd.conf`, update the generated read-only rule to require
-encryption. Replace `YOUR_SNMP_USER` with the username you created. Replace
-the existing listen setting with the line below, substituting the device's
-actual network IP for `192.0.2.10` so the dashboard can reach it. Allow the
-dashboard server to reach UDP port 161 if the device has a firewall.
-[Net-SNMP configuration manual](https://manpages.debian.org/bookworm/snmpd/snmpd.conf.5.en.html)
-
-`rouser YOUR_SNMP_USER priv`
-
-`agentaddress udp:192.0.2.10:161`
-
-Restart the service:
-
-```bash
-sudo systemctl restart snmpd
-```
-
-### Synology NAS
-
-In DiskStation Manager (DSM), the NAS settings interface, open **Control
-Panel > Terminal & SNMP** and select the **SNMP** tab.
-
-1. Tick **Enable SNMP service** and **SNMPv3 service**. Leave **SNMPv1,
-   SNMPv2c service** unticked.
-2. Enter a **Username**, set **Protocol** to **SHA**, and enter a
-   **Password**.
-3. Tick **Enable SNMP privacy**, set its **Protocol** to **AES**, and enter
-   its **Password**.
-4. Click **Apply**.
-
-In the dashboard, choose **SHA** as the authentication protocol for this
-device. If you used the same password for both, leave **Use the same password
-for encryption** ticked.
-[Synology DSM SNMP help](https://kb.synology.com/en-ca/DSM/help/DSM/AdminCenter/system_snmp?version=7)
-
-### Logins and polling
+## SNMP logins and polling
 
 - The device must be online when you add or re-enter its SNMP login. The
   dashboard checks the login before saving anything. A failed check saves nothing.
