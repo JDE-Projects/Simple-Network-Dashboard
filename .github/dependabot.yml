@@ -10,6 +10,10 @@ updates:
       # workflow SHA is repointed, so Dependabot must not bump them locally.
       - dependency-name: ruff
       - dependency-name: pytest
+      # pysnmp 7.1.33 and later need Python 3.11.5; Debian 12 (the Pi)
+      # ships 3.11.2. Remove this when the Pi moves to Debian 13.
+      - dependency-name: pysnmp
+        versions: [">=7.1.33"]
 
   - package-ecosystem: github-actions
     directory: /

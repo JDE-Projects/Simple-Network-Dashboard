@@ -12,6 +12,14 @@ from fastapi import WebSocket
 
 _ENCODE_FAILURE_REPORT_SECONDS = 300
 _monotonic = time.monotonic
+METRICS_SOURCES = ("node_exporter", "snmp")
+MetricsPair = tuple[str, str]
+
+
+def source_enabled(device: dict, source: str) -> bool:
+    if source == "node_exporter":
+        return device.get("node_exporter", True)
+    return device.get("snmp", {}).get("enabled", False)
 
 
 @dataclass
@@ -28,7 +36,8 @@ class _WSManager:
         self._connections: list[WebSocket] = []
         self._owners: dict[WebSocket, str] = {}  # ws -> signed-in session owner
         self._socket_ids: dict[WebSocket, str] = {}  # ws -> opaque socket id
-        self._selections: dict[WebSocket, str] = {}  # ws -> selected device id
+        self._selections: dict[WebSocket, tuple[str, str | None]] = {}
+        self.on_selection_change: Callable[[], None] | None = None
         self._states: dict[WebSocket, _SocketState] = {}
         self._closing: set[asyncio.Task] = set()  # keeps close tasks alive until done
         self._encode_failure_reports: dict[str, float] = {}
@@ -91,7 +100,8 @@ class _WSManager:
         self._connections = [c for c in self._connections if c is not ws]
         self._owners.pop(ws, None)
         self._socket_ids.pop(ws, None)
-        self._selections.pop(ws, None)
+        if self._selections.pop(ws, None) is not None:
+            self._selection_changed()
         state = self._states.pop(ws, None)
         if state is not None:
             state.queue.clear()
@@ -146,28 +156,52 @@ class _WSManager:
             if ws in self._states:
                 self._close_socket(ws)
 
-    def set_selected_device(self, ws: WebSocket, device_id: Optional[str]):
-        """Record (or clear) the device this socket has selected. An empty
-        or missing id removes the socket's entry rather than storing None.
-        Any other non-string value is ignored, so the selection set only
-        ever holds string ids."""
+    def _selection_changed(self):
+        if self.on_selection_change is not None:
+            self.on_selection_change()
+
+    def set_selected_device(self, ws: WebSocket, device_id: str | None,
+                            source: str | None = None):
+        """Keep the requested source with the device id, or clear an empty id."""
         if device_id is not None and not isinstance(device_id, str):
             return
+        if source is not None and (not isinstance(source, str) or source not in METRICS_SOURCES):
+            return
         if device_id:
-            self._selections[ws] = device_id
+            self._selections[ws] = (device_id, source)
         else:
             self._selections.pop(ws, None)
+        self._selection_changed()
 
-    def selected_device_ids(self) -> set[str]:
-        """The union of device ids currently selected by any connected socket."""
-        return set(self._selections.values())
+    def effective_pair(self, ws: WebSocket, devices: dict[str, dict]) -> MetricsPair | None:
+        selection = self._selections.get(ws)
+        if selection is None:
+            return None
+        device_id, requested = selection
+        device = devices.get(device_id)
+        if device is None:
+            return None
+        if requested is not None and source_enabled(device, requested):
+            return device_id, requested
+        for source in METRICS_SOURCES:
+            if source_enabled(device, source):
+                return device_id, source
+        return None
+
+    def selected_pairs(self, devices: dict[str, dict]) -> set[MetricsPair]:
+        return {pair for ws in self._selections
+                if (pair := self.effective_pair(ws, devices)) is not None}
+
+    def sockets_for_pair(self, pair: MetricsPair, devices: dict[str, dict]) -> list[WebSocket]:
+        return [ws for ws in self._selections if self.effective_pair(ws, devices) == pair]
 
     def unselect_device_everywhere(self, device_id: str):
         """Remove a device id from every socket's selection, e.g. after it
         has been deleted."""
-        for ws, did in list(self._selections.items()):
+        for ws, (did, _) in list(self._selections.items()):
             if did == device_id:
                 self._selections.pop(ws, None)
+        self._selection_changed()
 
     def owner_of(self, ws: WebSocket) -> str:
         return self._owners.get(ws)

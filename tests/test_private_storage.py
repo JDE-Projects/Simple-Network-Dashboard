@@ -23,7 +23,10 @@ def _device(device_id: str) -> dict:
 
 
 def _normalized(device_id: str) -> dict:
-    return {**_device(device_id), "commands": [], "metrics_port": 9100}
+    return {
+        **_device(device_id), "commands": [], "metrics_port": 9100,
+        "node_exporter": True, "snmp": {"enabled": False, "port": 161},
+    }
 
 
 def _devices_json(*device_ids: str) -> str:
@@ -51,6 +54,7 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 APP_DIR="$TEST_ROOT/app"
 DATA_DIR="$TEST_ROOT/data"
 LOG_DIR="$TEST_ROOT/log"
+SNMP_CREDENTIALS_FILE="$DATA_DIR/snmp-credentials.json"
 chown() {{ :; }}
 python3() {{ :; }}
 {body}
@@ -169,6 +173,36 @@ printf 'mutations=%s\\n' "$(test -e "$TEST_ROOT/mutations" && cat "$TEST_ROOT/mu
     assert "mutations=none" in result.stdout
 
 
+def test_installer_rejects_unsafe_snmp_login_file_before_runtime_mutation() -> None:
+    result = _run_installer_contract(
+        """
+mkdir -p "$DATA_DIR"
+printf '{}' > "$DATA_DIR/snmp-credentials.json"
+chown() { printf chown >> "$TEST_ROOT/mutations"; }
+chmod() { printf chmod >> "$TEST_ROOT/mutations"; }
+mv() { printf mv >> "$TEST_ROOT/mutations"; }
+is_safe_runtime_file() {
+  if [ "$1" = "$DATA_DIR/snmp-credentials.json" ]; then return 1; fi
+  return 0
+}
+ACCOUNT_STATE=managed-update
+if repair_runtime_storage; then exit 10; fi
+printf 'mutations=%s\\n' "$(test -e "$TEST_ROOT/mutations" && cat "$TEST_ROOT/mutations" || echo none)"
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "snmp-credentials.json is unsafe" in result.stdout
+    assert "mutations=none" in result.stdout
+
+
+def test_installer_repairs_snmp_login_file_ownership_and_mode() -> None:
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    metadata = installer.split("repair_runtime_storage_metadata() {", 1)[1].split("\nPY\n", 1)[0]
+    repaired = metadata.split("for filename in (", 1)[1].split(")", 1)[0]
+    assert '"snmp-credentials.json"' in repaired
+
+
 def test_installer_writes_restrictive_systemd_mask() -> None:
     assert "UMask=0077" in (ROOT / "install.sh").read_text(encoding="utf-8")
 
@@ -227,7 +261,7 @@ def test_devices_save_uses_private_temp_file_and_atomic_replace(monkeypatch) -> 
         ("replace", temp_path, f"{persistence.DEVICES_FILE}.bak"),
         *directory_sync_events,
     ]
-    assert runtime_state._devices_cache == devices
+    assert runtime_state._devices_cache == [_normalized("new")]
 
 
 def test_fsync_data_directory_skips_windows_and_syncs_other_platforms(monkeypatch) -> None:
@@ -302,9 +336,9 @@ def test_backup_staging_failure_keeps_new_primary_and_previous_confirmed_backup(
 
     assert not persistence._save(new_devices)
 
-    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == new_devices
+    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
     assert (data_dir / "devices.json.bak").read_text(encoding="utf-8") == confirmed_backup
-    assert runtime_state._devices_cache == new_devices
+    assert runtime_state._devices_cache == [_normalized("new")]
     output = capsys.readouterr().out
     assert "durable mirrored save did not complete" in output
     assert "secret backup failure" not in output
@@ -338,7 +372,7 @@ def test_primary_directory_fsync_failure_keeps_visible_replacement_in_cache(monk
     devices = [_device("new")]
 
     assert not persistence._save(devices)
-    assert runtime_state._devices_cache == devices
+    assert runtime_state._devices_cache == [_normalized("new")]
 
 
 @pytest.mark.parametrize("failure", ["write", "flush", "file-fsync", "replace"])
@@ -402,9 +436,9 @@ def test_payload_write_failures_preserve_the_last_durable_configuration(
         assert runtime_state._devices_cache == confirmed_devices
         assert "SAVE FAILED" in output
     else:
-        assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == new_devices
+        assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
         assert backup_file.read_text(encoding="utf-8") == confirmed_contents
-        assert runtime_state._devices_cache == new_devices
+        assert runtime_state._devices_cache == [_normalized("new")]
         assert "durable mirrored save did not complete" in output
     assert list(data_dir.glob(".devices-*.tmp")) == []
     assert "private payload failure" not in output
@@ -436,12 +470,12 @@ def test_payload_directory_fsync_failures_keep_visible_replacements(monkeypatch,
 
     assert not persistence._save(new_devices)
 
-    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == new_devices
+    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
     if payload == "primary":
         assert backup_file.read_text(encoding="utf-8") == confirmed_contents
     else:
-        assert json.loads(backup_file.read_text(encoding="utf-8"))["devices"] == new_devices
-    assert runtime_state._devices_cache == new_devices
+        assert json.loads(backup_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
+    assert runtime_state._devices_cache == [_normalized("new")]
     assert list(data_dir.glob(".devices-*.tmp")) == []
     output = capsys.readouterr().out
     assert "durable mirrored save did not complete" in output
@@ -460,7 +494,7 @@ def test_first_devices_save_creates_matching_primary_and_backup(monkeypatch, tmp
     assert persistence._save(devices)
     assert json.loads(devices_file.read_text(encoding="utf-8")) == {
         "_app": main.APP_NAME,
-        "devices": devices,
+        "devices": [_normalized("saved")],
     }
     assert (data_dir / "devices.json.bak").read_text(encoding="utf-8") == devices_file.read_text(encoding="utf-8")
     assert list(data_dir.glob(".devices-*.tmp")) == []
@@ -498,7 +532,7 @@ def test_devices_save_mirrors_exact_new_payload_to_private_backup(monkeypatch, t
     assert persistence._save([_device("new")])
 
     assert backup_file.read_text(encoding="utf-8") == devices_file.read_text(encoding="utf-8")
-    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_device("new")]
+    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
     if os.name != "nt":
         assert stat.S_IMODE(backup_file.stat().st_mode) == 0o600
 
@@ -538,7 +572,7 @@ def test_devices_save_replaces_backup_with_new_payload_when_primary_is_corrupt(m
     assert persistence._save([_device("new")])
 
     assert backup_file.read_text(encoding="utf-8") == devices_file.read_text(encoding="utf-8")
-    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_device("new")]
+    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
 
 
 def test_devices_save_replaces_backup_with_new_payload_when_primary_is_unreadable(monkeypatch, tmp_path) -> None:
@@ -563,7 +597,7 @@ def test_devices_save_replaces_backup_with_new_payload_when_primary_is_unreadabl
     assert persistence._save([_device("new")])
 
     assert backup_file.read_text(encoding="utf-8") == devices_file.read_text(encoding="utf-8")
-    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_device("new")]
+    assert json.loads(devices_file.read_text(encoding="utf-8"))["devices"] == [_normalized("new")]
 
 
 @pytest.mark.parametrize(
@@ -1235,7 +1269,10 @@ printf 'directory=%s devices=%s hosts=%s\\n' \\
     os.name == "nt",
     reason="the Windows sandbox cannot create POSIX symlinks for this shell contract",
 )
-@pytest.mark.parametrize("unsafe_path", ["$APP_DIR/devices.json", "$DATA_DIR/devices.json"])
+@pytest.mark.parametrize(
+    "unsafe_path",
+    ["$APP_DIR/devices.json", "$DATA_DIR/devices.json", "$DATA_DIR/snmp-credentials.json"],
+)
 def test_installer_rejects_real_symlinked_runtime_paths(unsafe_path: str) -> None:
     result = _run_installer_contract(
         f"""
@@ -1434,7 +1471,11 @@ def test_save_then_parse_round_trips_full_device_list(monkeypatch, tmp_path) -> 
 
     assert persistence._save(devices) is True
 
-    assert persistence._parse_devices(devices_file.read_text(encoding="utf-8")) == devices
+    expected = [
+        {**_normalized(device["id"]), **device}
+        for device in devices
+    ]
+    assert persistence._parse_devices(devices_file.read_text(encoding="utf-8")) == expected
 
 
 def test_validation_failure_reason_names_structure_and_hides_contents() -> None:

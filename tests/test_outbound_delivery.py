@@ -480,7 +480,6 @@ def test_poll_cycle_continues_after_bad_device(monkeypatch):
         {"id": "bad", "host": "10.0.0.4", "metrics_port": 9100},
         {"id": "good", "host": "10.0.0.5", "metrics_port": 9100},
     ])
-    monkeypatch.setattr(main, "_metrics_cache", {})
 
     release_bad = asyncio.Event()
 
@@ -489,8 +488,6 @@ def test_poll_cycle_continues_after_bad_device(monkeypatch):
             await release_bad.wait()
             return {"reading": float("nan")}
         return {"cpu_percent": 5.0}
-
-    monkeypatch.setattr(main, "fetch_metrics", fake_fetch)
 
     async def exercise():
         manager = _WSManager()
@@ -510,17 +507,22 @@ def test_poll_cycle_continues_after_bad_device(monkeypatch):
         await manager.send_init(good_socket, {"type": "init"})
         manager.set_selected_device(bad_socket, "bad")
         manager.set_selected_device(good_socket, "good")
-        monkeypatch.setattr(main, "ws_mgr", manager)
-        poll = asyncio.create_task(main._poll_once())
-        await good_frame.wait()
-        release_bad.set()
-        await poll
-        for _ in range(10):
-            await asyncio.sleep(0)
-        manager.drop(bad_socket)
-        manager.drop(good_socket)
-        return bad_socket, good_socket
+        devices = {d["id"]: d for d in main.runtime_state._devices_cache}
+        scheduler = main.MetricsScheduler(manager, lambda: devices, lambda: main._snmp_store, fake_fetch)
+        await scheduler.settings_changed()
+        try:
+            scheduler._schedule()
+            await asyncio.wait_for(good_frame.wait(), 1)
+            release_bad.set()
+            await asyncio.gather(*scheduler._running.values())
+            await asyncio.gather(*manager._closing)
+            return bad_socket, good_socket
+        finally:
+            await scheduler.close()
+            manager.drop(bad_socket)
+            manager.drop(good_socket)
 
     bad_socket, good_socket = asyncio.run(exercise())
-    assert bad_socket.closed == good_socket.closed == [1013]
+    assert bad_socket.closed == [1013]
+    assert good_socket.closed == []
     assert any(frame.get("device_id") == "good" for frame in good_socket.frames)

@@ -10,8 +10,7 @@ def _render_metrics(page, metrics):
     page.evaluate(
         """([deviceId, readings]) => {
             currentDeviceId = deviceId;
-            METRICS[deviceId] = readings;
-            renderStats();
+            keepMetrics({device_id: deviceId, source: "node_exporter", stale: false, data: readings});
         }""",
         [SEEDED_DEVICE_ID, metrics],
     )

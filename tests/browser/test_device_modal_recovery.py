@@ -28,7 +28,7 @@ def _assert_modal_recovered(page):
     save_btn = page.locator("#devSave")
     expect(page.locator("#deviceModal")).to_have_class(re.compile(r"\bshow\b"))
     expect(save_btn).to_be_enabled()
-    expect(save_btn).to_have_text("Save Device")
+    expect(save_btn).to_have_text("Save & Close")
     expect(page.locator("#fName")).to_have_value(NAME)
     expect(page.locator("#fHost")).to_have_value(HOST)
     expect(page.locator("#fUser")).to_have_value(USER)

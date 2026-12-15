@@ -304,6 +304,12 @@
   .stats-offline .err-icon { font-size: 28px; margin-bottom: 10px; }
   .stats-offline .err-msg { font-size: 13px; color: var(--text-dim); margin-bottom: 14px; }
   .stats-offline .install-box { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 14px; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: var(--text-dim); text-align: left; }
+  .stats-sources { display: flex; gap: 6px; }
+  .stats-sources button[aria-pressed=true] { color: var(--text); border-color: var(--accent-2); }
+  .stats-status { display: flex; align-items: center; gap: 8px; }
+  .stats-updating { color: var(--text-dim); font-size: 11px; }
+  .stats-off-note { flex-direction: column; }
+  .stats-off-note strong { display: block; color: var(--text); margin-bottom: 6px; }
 
   /* ---- console panel ---- */
   .console-wrap { grid-area: right; display: flex; flex-direction: column; overflow: hidden; }
@@ -383,9 +389,16 @@
   .modal p.hint { font-size: 12px; color: var(--text-faint); margin-bottom: 16px; }
   .field { margin-bottom: 13px; }
   .field label { display: block; font-size: 10.5px; letter-spacing: 0.8px; text-transform: uppercase; color: var(--text-dim); margin-bottom: 5px; font-weight: 600; }
-  .field input[type=text], .field input[type=number], .field textarea { width: 100%; background: var(--bg); border: 1px solid var(--border-2); border-radius: var(--radius-sm); color: var(--text); padding: 9px 11px; font-family: inherit; font-size: 13px; }
+  .field input[type=text], .field input[type=number], .field input[type=password], .field select, .field textarea { width: 100%; background: var(--bg); border: 1px solid var(--border-2); border-radius: var(--radius-sm); color: var(--text); padding: 9px 11px; font-family: inherit; font-size: 13px; }
   .field textarea { font-family: 'JetBrains Mono', monospace; font-size: 12px; resize: vertical; min-height: 42px; }
-  .field input:focus, .field textarea:focus { outline: none; border-color: var(--accent); }
+  .field input:focus, .field select:focus, .field textarea:focus { outline: none; border-color: var(--accent); }
+  #deviceModal .modal { max-height: calc(100dvh - 24px); overflow-y: auto; }
+  #deviceFields { border: 0; padding: 0; min-width: 0; }
+  .device-sources { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; min-width: 0; }
+  .device-sources legend { padding: 0 4px; color: var(--text-dim); font-size: 12px; }
+  .device-sources .source-check { display: flex; align-items: center; gap: 7px; font-size: 13px; margin-bottom: 8px; }
+  .device-sources input:disabled, .device-sources select:disabled { opacity: 0.6; }
+  .device-sources .hint:last-child { margin-bottom: 0; }
   .checkrow { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-dim); cursor: pointer; user-select: none; margin-bottom: 13px; }
   .checkrow input { accent-color: var(--accent); width: 14px; height: 14px; }
   .modal-actions { display: flex; gap: 9px; justify-content: flex-end; margin-top: 6px; }
@@ -532,7 +545,13 @@
 
   <!-- stats -->
   <div class="panel stats-panel">
-    <div class="panel-head"><h2>Stats</h2></div>
+    <div class="panel-head">
+      <h2>Stats</h2>
+      <div class="stats-sources" role="group" aria-label="Stats source">
+        <button type="button" class="btn tiny" id="statsNodeExporter" aria-pressed="false" aria-controls="statsPanel" disabled>Node Exporter</button>
+        <button type="button" class="btn tiny" id="statsSnmp" aria-pressed="false" aria-controls="statsPanel" disabled>SNMP</button>
+      </div>
+    </div>
     <div class="stats-body" id="statsPanel">
       <div class="stats-empty">Select a device to view stats.</div>
     </div>
@@ -590,17 +609,44 @@
 <div class="overlay" id="deviceModal">
   <div class="modal">
     <h3 id="devModalTitle">Add Device</h3>
-    <p class="hint">Name, host and username are saved. Passwords are never stored.</p>
-    <input type="hidden" id="fId" />
-    <div class="field"><label>Display Name</label><input type="text" id="fName" placeholder="e.g. Pi 4 Media Server" /></div>
-    <div class="field"><label>Host / IP Address</label><input type="text" id="fHost" placeholder="e.g. 192.168.1.50" /></div>
-    <div class="field"><label>SSH Username</label><input type="text" id="fUser" placeholder="e.g. youruser" /></div>
-    <p class="hint" id="fIdentityNote" hidden>Disconnect to change host or username.</p>
-    <div class="field"><label>Node Exporter Port</label><input type="number" id="fPort" value="9100" min="1" max="65535" /></div>
-    <div class="modal-err" id="devErr"></div>
+    <fieldset id="deviceFields">
+      <div class="field"><label for="fName">Name</label><input type="text" id="fName" placeholder="e.g. Pi 4 Media Server" /></div>
+      <div class="field"><label for="fHost">Host</label><input type="text" id="fHost" placeholder="e.g. 192.168.1.50" /></div>
+      <div class="field"><label for="fUser">SSH Username</label><input type="text" id="fUser" placeholder="e.g. youruser" /></div>
+      <p class="hint" id="fIdentityNote" hidden>Disconnect to change host or username.</p>
+      <fieldset class="device-sources">
+        <legend>Stats sources</legend>
+        <label class="source-check"><input type="checkbox" id="fNodeExporter" />Node Exporter</label>
+        <div class="field"><label for="fPort">Node Exporter Port</label><input type="number" id="fPort" value="9100" min="1" max="65535" /></div>
+        <label class="source-check"><input type="checkbox" id="fSnmp" />SNMP</label>
+        <div id="fSnmpSettings" hidden>
+          <div class="field"><label for="fSnmpPort">SNMP Port</label><input type="number" id="fSnmpPort" value="161" min="1" max="65535" /></div>
+          <p class="hint" id="fSnmpAddressNote" hidden>New address. Enter the SNMP login again.</p>
+          <p class="hint" id="fSnmpStatus" aria-live="polite"></p>
+          <div id="fSnmpChangeRow" hidden>
+            <label class="source-check"><input type="checkbox" id="fSnmpChange" />Change SNMP login</label>
+          </div>
+          <div class="field"><label for="fSnmpUser">SNMP Username</label><input type="text" id="fSnmpUser" maxlength="64" autocomplete="off" /></div>
+          <div class="field">
+            <label for="fSnmpProtocol">Authentication Protocol</label>
+            <select id="fSnmpProtocol">
+              <option>SHA</option><option>SHA-224</option><option selected>SHA-256</option><option>SHA-384</option><option>SHA-512</option>
+            </select>
+          </div>
+          <p class="hint" id="fSnmpEncryptionNote">Encryption: AES-128 (set the device's privacy protocol to AES)</p>
+          <div class="field"><label for="fSnmpAuthPassword">SNMP Password</label><input type="password" id="fSnmpAuthPassword" autocomplete="new-password" /></div>
+          <div id="fSnmpSamePasswordRow">
+            <label class="source-check"><input type="checkbox" id="fSnmpSamePassword" checked />Use the same password for encryption</label>
+          </div>
+          <div class="field" id="fSnmpPrivPasswordRow" hidden><label for="fSnmpPrivPassword">Encryption Password</label><input type="password" id="fSnmpPrivPassword" autocomplete="new-password" /></div>
+        </div>
+        <p class="hint" id="fSnmpRemoveNote" hidden>Saving removes the saved SNMP login.</p>
+      </fieldset>
+    </fieldset>
+    <div class="modal-err" id="devErr" aria-live="polite"></div>
     <div class="modal-actions">
       <button class="btn ghost" id="devCancel">Cancel</button>
-      <button class="btn primary" id="devSave">Save Device</button>
+      <button class="btn primary" id="devSave">Save &amp; Close</button>
     </div>
   </div>
 </div>
@@ -741,7 +787,7 @@ applyTheme(localStorage.getItem("snd-theme") || "dark");
    State
    ============================================================ */
 let DEVICES   = [];
-let METRICS   = {};          // device_id -> metrics dict (no _raw fields)
+const METRICS = new Map();    // device id -> source -> latest message
 let SSH_STATE = {};          // device_id -> 'connected'|'running'|'idle'
 let SSH_LOCKS = {};          // device_id -> true (locked by any browser)
 const TERMINAL_RUN_IDS = {}; // device_id -> current terminal run_id
@@ -769,6 +815,25 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dev = id => DEVICES.find(d => d.id === id);
 
+function setDevices(devices) {
+  const byId = new Map(devices.map(device => [device.id, device]));
+  let selectionChanged = false;
+  for (const previous of DEVICES) {
+    const next = byId.get(previous.id);
+    if (!next || previous.host !== next.host ||
+        (previous.metrics_port || 9100) !== (next.metrics_port || 9100) ||
+        (previous.snmp?.port || 161) !== (next.snmp?.port || 161) ||
+        sourceEnabled(previous, 'node_exporter') !== sourceEnabled(next, 'node_exporter') ||
+        sourceEnabled(previous, 'snmp') !== sourceEnabled(next, 'snmp')) {
+      METRICS.delete(previous.id);
+      if (previous.id === currentDeviceId) selectionChanged = true;
+    }
+  }
+  DEVICES = devices;
+  if (!byId.has(currentDeviceId)) currentDeviceId = null;
+  if (selectionChanged) subscribeToStats();
+}
+
 /* ============================================================
    WebSocket
    ============================================================ */
@@ -782,7 +847,7 @@ function connectWS() {
     $('wsChip').className = 'ws-dot ok';
     // Selection lives per connection on the server, so a reconnected socket
     // starts with none: resend this tab's choice to resume its polling.
-    if (currentDeviceId) ws.send(JSON.stringify({type: 'select_device', id: currentDeviceId}));
+    if (currentDeviceId) subscribeToStats();
   };
 
   ws.onclose = event => {
@@ -802,7 +867,7 @@ function connectWS() {
     const msg = JSON.parse(evt.data);
     switch (msg.type) {
       case 'init':
-        DEVICES = msg.devices || [];
+        setDevices(msg.devices || []);
         CONFIG_READ_ONLY = !!msg.recovery_mode;
         if (msg.version) $('verLabel').textContent = 'v' + msg.version;
         $('debugChk').checked = !!msg.debug;
@@ -837,7 +902,10 @@ function connectWS() {
         // Track which devices are locked (in use by any browser)
         SSH_LOCKS = {};
         (msg.ssh_locked || []).forEach(id => { SSH_LOCKS[id] = true; });
-        refreshDeviceEditorIdentityLock($('fId').value, false);
+        if (deviceEditor) {
+          refreshDeviceEditorIdentityLock(deviceEditor.id, false);
+          renderDeviceEditor();
+        }
         updateDisconnectAllBtn();
         renderDevices();
         renderStats();
@@ -846,8 +914,7 @@ function connectWS() {
         rebuildLiveTerminals(msg.ssh_terminals || []);
         break;
       case 'metrics':
-        METRICS[msg.device_id] = msg.data;
-        if (msg.device_id === currentDeviceId) renderStats();
+        keepMetrics(msg);
         break;
       case 'ssh_log':
         queueOrAddLine(msg.device_id, msg.text, msg.level, msg.cmd_id);
@@ -886,7 +953,7 @@ function connectWS() {
         showIdleTimeout();
         break;
       case 'devices':
-        DEVICES = msg.devices || [];
+        setDevices(msg.devices || []);
         renderDevices();
         renderStats();
         renderLibrary();
@@ -923,7 +990,7 @@ function showSessionExpired() {
 }
 $('sessionExpiredSignIn').onclick = () => location.assign('/login');
 
-async function api(method, path, body, extraHeaders) {
+async function api(method, path, body, extraHeaders, isCurrent = () => true) {
   const headers = {'Content-Type': 'application/json'};
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) headers['X-CSRF-Token'] = csrfToken();
   if (extraHeaders) Object.assign(headers, extraHeaders);
@@ -965,7 +1032,7 @@ async function api(method, path, body, extraHeaders) {
   }
 
   if (r.status === 401 || r.status === 403) {
-    showSessionExpired();
+    if (isCurrent()) showSessionExpired();
     return apiFailure('Your session has expired. Please sign in again.', {status: r.status, authExpired: true});
   }
 
@@ -1018,19 +1085,91 @@ function fmtRate(kbs) {
 }
 
 
+const STATS_BUTTONS = {node_exporter: 'statsNodeExporter', snmp: 'statsSnmp'};
+const statsChoices = new Map();
+const STATS_OFF_NOTES = {
+  node_exporter: [
+    "Node Exporter isn't turned on for this device.",
+    "Install and start Node Exporter on the device itself, click the pencil icon in this device's card on the left pane, tick Node Exporter, then click Save & Close.",
+  ],
+  snmp: [
+    "SNMP isn't turned on for this device.",
+    "Enable SNMPv3 on the device itself, click the pencil icon in this device's card on the left pane, tick SNMP, enter its username and password, then click Save & Close.",
+  ],
+};
+const SNMP_STORAGE_PROBLEM = "The dashboard can't read or save its SNMP login file. Check the server's disk space and health, then try again.";
+const SNMP_LOGIN_NOT_SAVED = 'No SNMP login saved.';
+const SNMP_ERRORS = new Map(Object.entries({
+  'snmp login not saved': SNMP_LOGIN_NOT_SAVED,
+  'snmp storage problem': SNMP_STORAGE_PROBLEM,
+  'engine id changed': 'The SNMP engine ID changed. Please re-enter the SNMP passwords.',
+  'auth failed': 'The SNMP device rejected the credentials.',
+  'timeout': 'The SNMP device did not respond in time.',
+  'invalid host': 'The saved SNMP host is invalid.',
+  'dns timeout': 'Looking up the SNMP host timed out.',
+  'dns': 'The SNMP host could not be resolved.',
+  'blocked': 'The saved SNMP host is not an allowed target.',
+  'bad response': 'The SNMP device returned an invalid response.',
+  'no snmp data': 'The SNMP device returned no data.',
+}));
+
+function sourceEnabled(device, source) {
+  return source === 'node_exporter' ? device.node_exporter !== false : !!device.snmp?.enabled;
+}
+
+function statsSource(device) {
+  if (!device) return 'node_exporter';
+  const id = device.id;
+  if (!statsChoices.has(id)) {
+    let saved;
+    try { saved = localStorage.getItem(`snd-stats-source-${id}`); } catch (error) {}
+    statsChoices.set(id, Object.hasOwn(STATS_BUTTONS, saved) ? saved : null);
+  }
+  return statsChoices.get(id) ||
+    Object.keys(STATS_BUTTONS).find(source => sourceEnabled(device, source)) ||
+    'node_exporter';
+}
+
+function subscribeToStats() {
+  if (ws?.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({
+    type: 'select_device', id: currentDeviceId, source: statsSource(dev(currentDeviceId)),
+  }));
+}
+
+Object.entries(STATS_BUTTONS).forEach(([source, button]) => {
+  $(button).onclick = () => {
+    if (!currentDeviceId) return;
+    statsChoices.set(currentDeviceId, source);
+    try { localStorage.setItem(`snd-stats-source-${currentDeviceId}`, source); } catch (error) {}
+    subscribeToStats();
+    renderStats();
+  };
+});
+
+function keepMetrics(message) {
+  const device = dev(message.device_id);
+  if (!device || !Object.hasOwn(STATS_BUTTONS, message.source) || !sourceEnabled(device, message.source)) return;
+  if (!METRICS.has(device.id)) METRICS.set(device.id, {});
+  METRICS.get(device.id)[message.source] = message;
+  if (device.id === currentDeviceId && message.source === statsSource(device)) renderStats();
+}
+
 function renderStats() {
   const panel = $('statsPanel');
-  if (!currentDeviceId) {
-    panel.innerHTML = '<div class="stats-empty">Select a device to view stats.</div>';
-    return;
-  }
   const device = dev(currentDeviceId);
+  const source = statsSource(device);
+  Object.entries(STATS_BUTTONS).forEach(([name, button]) => {
+    $(button).disabled = !device;
+    $(button).setAttribute('aria-pressed', !!device && name === source);
+  });
   if (!device) {
-    currentDeviceId = null;
     panel.innerHTML = '<div class="stats-empty">Select a device to view stats.</div>';
     return;
   }
-  const m = METRICS[currentDeviceId];
+  const enabled = sourceEnabled(device, source);
+  const result = enabled ? METRICS.get(device.id)?.[source] : null;
+  const m = result?.data;
 
   // Header (always shown)
   const hostname = m && !m.error && m.hostname ? ` · ${m.hostname}` : '';
@@ -1045,14 +1184,24 @@ function renderStats() {
         <div class="stats-dev-name">${esc(device.name)}</div>
         <div class="stats-meta">${esc(device.host)}${esc(hostname)}${esc(uptime)}</div>
       </div>
-      ${chip}
+      <div class="stats-status">${result?.stale ? '<span class="stats-updating">Updating</span>' : ''}${enabled ? chip : ''}</div>
     </div>`;
 
+  if (!enabled) {
+    const [heading, instruction] = STATS_OFF_NOTES[source];
+    panel.innerHTML = html + `<div class="stats-empty stats-off-note"><strong>${esc(heading)}</strong>${esc(instruction)}</div>`;
+    return;
+  }
   if (!m) {
     html += `<div class="stats-empty" style="padding-top:30px;">Waiting for first poll…</div>`;
     panel.innerHTML = html; return;
   }
   if (m.error) {
+    if (source === 'snmp') {
+      const message = SNMP_ERRORS.get(m.error) || 'Could not read SNMP stats.';
+      panel.innerHTML = html + `<div class="stats-offline"><div class="err-msg">${esc(message)}</div></div>`;
+      return;
+    }
     const invalidMetrics = m.error === 'invalid metrics';
     html += `
       <div class="stats-offline">
@@ -1742,6 +1891,7 @@ function showNoticeBanner(text) {
 
 function handleRecoveryRestored() {
   CONFIG_READ_ONLY = false;
+  if (deviceEditor) renderDeviceEditor();
   $('recoveryBanner').classList.remove('show');
   $('recoveryRetryStatus').textContent = '';
   $('retryRecovery').disabled = false;
@@ -2009,9 +2159,10 @@ function wireCard(card, d) {
     askConfirm('Delete device?', `Remove "${d.name}" and all its saved commands?`, async () => {
       const r = await DELETE(`/api/devices/${id}`);
       if (r.ok) {
-        DEVICES = r.devices;
-        if (currentDeviceId === id) { currentDeviceId = null; if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'select_device', id: null})); }
+        setDevices(r.devices);
+        renderDevices(); renderStats(); renderLibrary();
         if (openTabs[id]) closeTab(id);
+        if (r.warning) showErrorBanner(r.warning);
       } else {
         showErrorBanner(r.error || 'Delete failed: the device was NOT removed.');
       }
@@ -2150,7 +2301,7 @@ function wireCard(card, d) {
 function selectDevice(id) {
   if (currentDeviceId === id) return;
   currentDeviceId = id;
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'select_device', id}));
+  subscribeToStats();
   applySelection();
   renderStats();
   renderLibrary();
@@ -2245,21 +2396,22 @@ async function persistCommands(d) {
   try {
     const r = await PUT(`/api/devices/${d.id}/commands`, {commands: d.commands});
     if (r.ok) {
-      DEVICES = r.devices;
+      setDevices(r.devices);
       ok = true;
     } else {
       showErrorBanner(r.error || 'Save failed: your change was NOT stored.');
       const rollback = await GET('/api/devices');  // roll back the optimistic local edit
-      if (Array.isArray(rollback)) DEVICES = rollback;
+      if (Array.isArray(rollback)) setDevices(rollback);
     }
   } catch (e) {
     showErrorBanner('Save failed: could not reach the server. Your change was NOT stored.');
     try {
       const rollback = await GET('/api/devices');
-      if (Array.isArray(rollback)) DEVICES = rollback;
+      if (Array.isArray(rollback)) setDevices(rollback);
     } catch (e2) { /* server unreachable, keep current DEVICES */ }
   }
   renderDevices();
+  renderStats();
   renderLibrary();
   return ok;
 }
@@ -2370,6 +2522,10 @@ $('saveName').addEventListener('keydown', e => { if (e.key === 'Enter') $('saveD
 /* ============================================================
    Device editor modal
    ============================================================ */
+let deviceEditor = null;
+const SAVED_PASSWORD_MASK = '••••••••';
+const SNMP_LOGIN_FIELDS = ['fSnmpUser', 'fSnmpProtocol', 'fSnmpSamePassword', 'fSnmpAuthPassword', 'fSnmpPrivPassword'];
+
 // Host and username cannot change while the device has an SSH session, here
 // or in another browser. Only the disabled state and the note change; typed
 // values are never touched.
@@ -2381,43 +2537,209 @@ function applyDeviceEditorIdentityLock(deviceId, stateIsIdle) {
   $('fIdentityNote').hidden = !inUse;
 }
 function refreshDeviceEditorIdentityLock(deviceId, stateIsIdle) {
-  if (!$('deviceModal').classList.contains('show')) return;
-  if ($('fId').value !== deviceId) return;
+  if (!deviceEditor || deviceEditor.id !== deviceId) return;
   applyDeviceEditorIdentityLock(deviceId, !!stateIsIdle);
 }
-function openDeviceEditor(d) {
-  $('devModalTitle').textContent = d ? 'Edit Device' : 'Add Device';
-  $('fId').value   = d ? d.id       : '';
-  $('fName').value = d ? d.name     : '';
-  $('fHost').value = d ? d.host     : '';
-  $('fUser').value = d ? d.username : '';
-  $('fPort').value = d ? (d.metrics_port || 9100) : 9100;
-  $('devErr').textContent = '';
-  applyDeviceEditorIdentityLock(d ? d.id : '', false);
-  $('deviceModal').classList.add('show');
-  $('fName').focus();
+
+function resetSnmpLogin() {
+  const saved = !deviceEditor.addressChanged && deviceEditor.savedLogin;
+  const locked = saved && !$('fSnmpChange').checked;
+  $('fSnmpUser').value = saved?.username || '';
+  $('fSnmpProtocol').value = saved?.auth_protocol || 'SHA-256';
+  $('fSnmpSamePassword').checked = true;
+  $('fSnmpAuthPassword').value = locked ? SAVED_PASSWORD_MASK : '';
+  $('fSnmpPrivPassword').value = locked ? SAVED_PASSWORD_MASK : '';
 }
-$('addBtn').onclick    = () => openDeviceEditor(null);
-$('devCancel').onclick = () => $('deviceModal').classList.remove('show');
-$('devSave').onclick   = async () => {
+
+function snmpLoginMode() {
+  const originalAddress = deviceEditor.wasSnmpOn && !deviceEditor.addressChanged;
+  const changingLogin = $('fSnmpChange').checked;
+  return {
+    originalAddress,
+    locked: originalAddress && !changingLogin &&
+      (deviceEditor.snmpStatus === 'loading' || deviceEditor.snmpStatus === 'saved'),
+    required: !originalAddress || changingLogin,
+  };
+}
+
+function readSnmpLogin() {
+  const authPassword = $('fSnmpAuthPassword').value;
+  return {
+    username: $('fSnmpUser').value.trim(),
+    auth_protocol: $('fSnmpProtocol').value,
+    priv_protocol: 'AES-128',
+    auth_password: authPassword,
+    priv_password: $('fSnmpSamePassword').checked ? authPassword : $('fSnmpPrivPassword').value,
+  };
+}
+
+function validPort(port) {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function deviceEditorPayload() {
+  const editor = deviceEditor;
   const name = $('fName').value.trim();
   const host = $('fHost').value.trim();
-  const user = $('fUser').value.trim();
-  const port = parseInt($('fPort').value) || 9100;
-  if (!name || !host || !user) { $('devErr').textContent = 'Name, host and username are required.'; return; }
-  const body = {id: $('fId').value || null, name, host, username: user, metrics_port: port};
-  const btn = $('devSave'); const label = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Saving…';
+  const username = $('fUser').value.trim();
+  const nodeExporter = $('fNodeExporter').checked;
+  const nodePort = Number($('fPort').value);
+  const snmpOn = $('fSnmp').checked;
+  const snmpPort = Number($('fSnmpPort').value);
+  if (!name || !host || /\s/.test(host) || !username ||
+      (nodeExporter && !validPort(nodePort)) || (snmpOn && !validPort(snmpPort))) return null;
+
+  const body = {
+    id: editor.id, name, host, username,
+    node_exporter: nodeExporter,
+    metrics_port: validPort(nodePort) ? nodePort : editor.nodePort,
+    snmp: {enabled: snmpOn, port: validPort(snmpPort) ? snmpPort : editor.snmpPort},
+  };
+  const mode = snmpLoginMode();
+  if (snmpOn && !mode.locked) {
+    const login = readSnmpLogin();
+    if (mode.required || login.username || login.auth_password || login.priv_password) {
+      const passwordValid = password => {
+        const length = [...password].length;
+        return length >= 8 && length <= 256;
+      };
+      if (!login.username || !passwordValid(login.auth_password) || !passwordValid(login.priv_password)) return null;
+      body.snmp_login = login;
+    }
+  }
+  return body;
+}
+
+function renderDeviceEditor() {
+  const editor = deviceEditor;
+  const snmpOn = $('fSnmp').checked;
+  const mode = snmpLoginMode();
+  const saved = mode.originalAddress && editor.snmpStatus === 'saved';
+  const statusMessages = {
+    loading: 'Checking the saved SNMP login…',
+    saved: mode.locked ? 'Saved' : '',
+    not_saved: SNMP_LOGIN_NOT_SAVED,
+    storage_problem: SNMP_STORAGE_PROBLEM,
+    failed: 'Could not check the saved SNMP login.',
+  };
+  const status = mode.originalAddress ? statusMessages[editor.snmpStatus] : '';
+  const host = $('fHost').value.trim();
+  const hostError = !host ? (editor.hostTouched ? 'Enter a host.' : '')
+    : /\s/.test(host) ? 'The host cannot contain spaces.' : '';
+  $('fHost').setAttribute('aria-invalid', !!hostError);
+  $('fPort').disabled = !$('fNodeExporter').checked;
+  $('fSnmpSettings').hidden = !snmpOn;
+  $('fSnmpRemoveNote').hidden = snmpOn || !editor.wasSnmpOn;
+  $('fSnmpAddressNote').hidden = !editor.addressChanged;
+  $('fSnmpStatus').textContent = status || '';
+  $('fSnmpStatus').hidden = !status;
+  $('fSnmpChangeRow').hidden = !saved;
+  $('fSnmpSamePasswordRow').hidden = mode.locked;
+  $('fSnmpPrivPasswordRow').hidden = !(saved && mode.locked) && $('fSnmpSamePassword').checked;
+  for (const field of SNMP_LOGIN_FIELDS) $(field).disabled = mode.locked;
+  $('deviceFields').disabled = editor.saving || CONFIG_READ_ONLY;
+  $('devCancel').disabled = editor.saving;
+  $('devSave').disabled = editor.saving || CONFIG_READ_ONLY || !deviceEditorPayload();
+  $('devSave').textContent = editor.saving ? 'Saving…' : 'Save & Close';
+  $('devErr').textContent = hostError || editor.error;
+}
+
+function currentDeviceEditor(editor, id) {
+  return () => deviceEditor === editor && deviceEditor.id === id;
+}
+
+async function openDeviceEditor(d) {
+  if (CONFIG_READ_ONLY) return;
+  const id = d?.id ?? null;
+  const wasSnmpOn = !!d?.snmp?.enabled;
+  const editor = {
+    id, wasSnmpOn, host: d?.host || '', snmpPort: d?.snmp?.port || 161,
+    nodePort: d?.metrics_port || 9100, addressChanged: false,
+    snmpStatus: wasSnmpOn ? 'loading' : '', savedLogin: null, saving: false, error: '',
+  };
+  deviceEditor = editor;
+  $('devModalTitle').textContent = d ? 'Edit Device' : 'Add Device';
+  $('fName').value = d?.name || '';
+  $('fHost').value = editor.host;
+  $('fUser').value = d?.username || '';
+  $('fNodeExporter').checked = !d || sourceEnabled(d, 'node_exporter');
+  $('fPort').value = editor.nodePort;
+  $('fSnmp').checked = wasSnmpOn;
+  $('fSnmpPort').value = editor.snmpPort;
+  $('fSnmpChange').checked = false;
+  resetSnmpLogin();
+  applyDeviceEditorIdentityLock(id, false);
+  renderDeviceEditor();
+  $('deviceModal').classList.add('show');
+  $('fName').focus();
+  if (!wasSnmpOn) return;
+
+  const isCurrent = currentDeviceEditor(editor, id);
+  const result = await api('GET', `/api/devices/${encodeURIComponent(id)}/snmp-credentials`, undefined, undefined, isCurrent);
+  if (!isCurrent()) return;
+  editor.snmpStatus = result.ok && ['saved', 'not_saved', 'storage_problem'].includes(result.status)
+    ? result.status : 'failed';
+  if (editor.snmpStatus === 'saved') editor.savedLogin = result;
+  if (!editor.addressChanged) resetSnmpLogin();
+  renderDeviceEditor();
+}
+
+function closeDeviceEditor() {
+  deviceEditor = null;
+  $('deviceModal').classList.remove('show');
+  $('fSnmpStatus').textContent = '';
+  $('fSnmpAuthPassword').value = '';
+  $('fSnmpPrivPassword').value = '';
+}
+
+$('deviceFields').addEventListener('input', event => {
+  const editor = deviceEditor;
+  if (!editor || editor.saving) return;
+  if (editor.wasSnmpOn && (event.target.id === 'fHost' || event.target.id === 'fSnmpPort')) {
+    const addressChanged = $('fHost').value.trim() !== editor.host || Number($('fSnmpPort').value) !== editor.snmpPort;
+    if (addressChanged || editor.addressChanged) {
+      editor.addressChanged = addressChanged;
+      $('fSnmpChange').checked = false;
+      resetSnmpLogin();
+    }
+  }
+  if (event.target.id === 'fHost') editor.hostTouched = true;
+  if (event.target.id === 'fSnmpChange') resetSnmpLogin();
+  editor.error = '';
+  renderDeviceEditor();
+});
+
+$('addBtn').onclick = () => openDeviceEditor(null);
+$('devCancel').onclick = () => {
+  if (!deviceEditor?.saving) closeDeviceEditor();
+};
+$('devSave').onclick = async () => {
+  const editor = deviceEditor;
+  if (!editor || editor.saving || CONFIG_READ_ONLY) return;
+  const body = deviceEditorPayload();
+  if (!body) return;
+  const isCurrent = currentDeviceEditor(editor, body.id);
+  editor.saving = true;
+  editor.error = '';
+  renderDeviceEditor();
   try {
-    const r = await POST('/api/devices', body);
-    if (!r.ok) { $('devErr').textContent = r.error || 'Save failed.'; return; }
-    DEVICES = r.devices;
-    $('deviceModal').classList.remove('show');
+    const r = await api('POST', '/api/devices', body, undefined, isCurrent);
+    if (!isCurrent()) return;
+    if (!r.ok) { editor.error = r.error || 'Save failed.'; return; }
+    if (!Array.isArray(r.devices) || !r.devices.some(device => device.id === r.id)) {
+      editor.error = 'The server sent an unexpected response. Please try again.';
+      return;
+    }
+    closeDeviceEditor();
+    setDevices(r.devices);
+    selectDevice(r.id);
     renderDevices(); renderStats(); renderLibrary();
-    const saved = DEVICES.find(x => x.name === name && x.host === host);
-    if (saved) selectDevice(saved.id);
+    if (r.warning) showErrorBanner(r.warning);
   } finally {
-    btn.disabled = false; btn.textContent = label;
+    if (isCurrent()) {
+      editor.saving = false;
+      renderDeviceEditor();
+    }
   }
 };
 

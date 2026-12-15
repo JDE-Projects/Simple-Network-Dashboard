@@ -13,9 +13,18 @@ def _ws_revalidate_seconds() -> float:
 
 
 METRICS_INTERVAL = 2  # seconds between polls for the selected device
+METRICS_RESELECT_MIN_SECONDS = 2  # minimum time between attempts on reselection
 METRICS_FETCH_DEADLINE = 8  # seconds from connection through the last metrics response byte
 METRICS_MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # cap metrics responses to bound memory use
 METRICS_MAX_CONCURRENT_FETCHES = 8  # cap simultaneous exporter requests per polling cycle
+SNMP_INTERVAL = 10  # seconds between SNMP polls
+SNMP_REQUEST_TIMEOUT = 2  # seconds allowed for each SNMP request
+SNMP_REQUEST_RETRIES = 1  # retries for an unanswered SNMP request
+SNMP_FETCH_DEADLINE = 8  # seconds allowed for a complete SNMP poll
+SNMP_MAX_WALK_ROWS = 256  # maximum rows per walked column
+SNMP_MAX_STRING_CHARS = 255  # maximum characters in an SNMP string
+SNMP_MAX_RATE_GAP_SECONDS = 60  # maximum interval between rate samples
+SNMP_DEFAULT_PORT = 161  # default SNMP UDP port
 DELIVERY_QUEUE_MAX_BYTES = 4 * 1024 * 1024  # cap queued worker-to-loop delivery bytes
 DELIVERY_QUEUE_MAX_ITEMS = 4096  # cap queued worker-to-loop delivery items
 DELIVERY_RESERVED_FRACTION = 0.10  # reserve delivery capacity for non-terminal messages
@@ -61,6 +70,7 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("SND_DATA_DIR", "/var/lib/simple-network-dashboard")
 LOG_DIR = os.environ.get("SND_LOG_DIR", "/var/log/simple-network-dashboard")
 DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
+SNMP_CREDENTIALS_FILE = os.path.join(DATA_DIR, "snmp-credentials.json")
 DASHBOARD_ROOT_CERT = os.path.join(DATA_DIR, "caddy-root-ca.crt")
 AUTH_FILE = os.path.join(DATA_DIR, "auth.json")
 SESSIONS_FILE = os.path.join(DATA_DIR, "sessions.json")

@@ -12,6 +12,7 @@ If you enjoyed this project and would like to buy me a coffee, check out my [Ko-
 
 ## Highlights
 - Live device stats for CPU, RAM, disk, temperature, and network activity
+- SNMPv3 is a second source of device stats alongside Node Exporter. Use either or both.
 - SSH management per device: run saved commands or one-off custom commands in a live terminal you can type into, so prompts, `nano`, `less`, and `top` work
 - Per-device command library with optional sudo and optional confirm prompts
 - SSH passwords are never saved: held in server memory only while connected, wiped immediately on disconnect
@@ -20,7 +21,10 @@ If you enjoyed this project and would like to buy me a coffee, check out my [Ko-
 
 ## Deploy
 
-**Prerequisites, on each device you want to monitor (Ubuntu / Raspberry Pi OS):**
+**Prerequisites for each device you want to monitor:** Set up Node Exporter,
+[SNMPv3](#snmp), or both. For SSH only, you can leave both off.
+
+To install Node Exporter on Ubuntu or Raspberry Pi OS:
 ```bash
 sudo apt install prometheus-node-exporter
 ```
@@ -114,7 +118,12 @@ The dashboard's bottom bar also has a **Check for updates** button that tells yo
 ## Using it
 1. Sign in with the dashboard password. Check **Remember this browser** to stay
    signed in on that browser for 30 days; otherwise the session lasts 24 hours.
-2. Click **Add Device** and enter the display name, IP address, SSH username, and Node Exporter port (default 9100).
+2. Click **Add Device** and fill in **Name**, **Host**, and **SSH Username**.
+   Under **Stats sources**, tick **Node Exporter** and set **Node Exporter Port**
+   (default 9100) if needed. Tick **SNMP** to show **SNMP Port** (default 161), **SNMP Username**,
+   **Authentication Protocol**, and **SNMP Password**. **Use the same password for
+   encryption** is ticked by default. Untick it to enter a separate **Encryption
+   Password**. Click **Save & Close**.
 3. Stats appear automatically: CPU, RAM, disk, temperature, and network rates.
 4. To manage a device via SSH, enter the password for that device and click **Connect**.
 5. Use the **Command Library** to save and reuse commands per device. All
@@ -126,6 +135,87 @@ The dashboard's bottom bar also has a **Check for updates** button that tells yo
    from returns to the sign-in page at once; any other open tabs of that browser stop receiving
    updates within about ten seconds.
 
+## SNMP
+
+Simple Network Management Protocol (SNMP) lets the dashboard read stats from a
+device without an SSH connection. The dashboard requires SNMPv3 with password
+authentication and AES-128 privacy, which encrypts the replies and requests.
+It supports SHA (SHA-1), SHA-224, SHA-256, SHA-384, and SHA-512. SHA-256 is
+preselected. SNMPv1 and SNMPv2c are unsupported. SNMP uses UDP, a protocol
+for sending messages across a network.
+
+### Ubuntu and Raspberry Pi OS
+
+On the device you want to monitor, install and stop the Net-SNMP service (`snmpd`),
+then create a read-only user with SHA-256 authentication and AES encryption.
+Enter the username and passwords when prompted. The helper can print the
+passwords on screen, so run it in a private terminal.
+
+```bash
+sudo apt install snmpd
+sudo systemctl stop snmpd
+sudo net-snmp-create-v3-user -ro -a SHA-256 -x AES
+```
+
+In `/etc/snmp/snmpd.conf`, update the generated read-only rule to require
+encryption. Replace `YOUR_SNMP_USER` with the username you created. Replace
+the existing listen setting with the line below, substituting the device's
+actual network IP for `192.0.2.10` so the dashboard can reach it. Allow the
+dashboard server to reach UDP port 161 if the device has a firewall.
+[Net-SNMP configuration manual](https://manpages.debian.org/bookworm/snmpd/snmpd.conf.5.en.html)
+
+`rouser YOUR_SNMP_USER priv`
+
+`agentaddress udp:192.0.2.10:161`
+
+Restart the service:
+
+```bash
+sudo systemctl restart snmpd
+```
+
+### Synology NAS
+
+In DiskStation Manager (DSM), the NAS settings interface, open **Control
+Panel > Terminal & SNMP** and select the **SNMP** tab.
+
+1. Tick **Enable SNMP service** and **SNMPv3 service**. Leave **SNMPv1,
+   SNMPv2c service** unticked.
+2. Enter a **Username**, set **Protocol** to **SHA**, and enter a
+   **Password**.
+3. Tick **Enable SNMP privacy**, set its **Protocol** to **AES**, and enter
+   its **Password**.
+4. Click **Apply**.
+
+In the dashboard, choose **SHA** as the authentication protocol for this
+device. If you used the same password for both, leave **Use the same password
+for encryption** ticked.
+[Synology DSM SNMP help](https://kb.synology.com/en-ca/DSM/help/DSM/AdminCenter/system_snmp?version=7)
+
+### Logins and polling
+
+- The device must be online when you add or re-enter its SNMP login. The
+  dashboard checks the login before saving anything. A failed check saves nothing.
+- Changing **Host** or **SNMP Port** requires entering the login again if SNMP
+  stays on. Turning SNMP off and saving removes the saved login. The dashboard
+  warns you if it cannot remove it.
+- The dashboard derives keys from the passwords that work only with that
+  device's SNMP identity. It saves those keys in `snmp-credentials.json` in
+  `/var/lib/simple-network-dashboard`, readable only by the dashboard's service
+  account and root (the Linux administrator). It discards the passwords after
+  the check.
+- If the dashboard can't read or save its SNMP login file, it shows an error.
+  It checks the file again when needed, so after the disk recovers you can retry
+  without restarting the dashboard.
+- The engine ID is the device's SNMP identity. If it changes, for example
+  after a reset or reinstall of Net-SNMP, the dashboard asks you to "re-enter
+  the SNMP passwords". With Net-SNMP, first recreate the user on the device
+  because the user is tied to the old engine ID. Then edit the device in the
+  dashboard, tick **Change SNMP login**, and enter the login again.
+- Each device's stats panel has **Node Exporter** and **SNMP** tabs. A tab
+  for a source that's off explains how to turn it on. While selected, Node
+  Exporter polls about every 2 seconds and SNMP about every 10 seconds.
+
 ## Uninstall
 
 Run the uninstaller from the extracted release folder or from an installed system:
@@ -135,8 +225,12 @@ sudo bash uninstall.sh
 sudo bash /opt/simple-network-dashboard/uninstall.sh
 ```
 
-Before removing data, the uninstaller offers to back up `devices.json` and
-`known_hosts`. It removes the dashboard service, files, private data, logs,
+Before removing data, the uninstaller offers to back up only `devices.json` and
+`known_hosts`. The SNMP login file is removed with the private data. After
+restoring a backed-up `devices.json`, devices with SNMP turned on show
+"No SNMP login saved." until you enter the login again.
+
+The uninstaller removes the dashboard service, files, private data, logs,
 owned Caddy configuration, and owned UFW rules. Shared Caddy configuration and
 its local certificate authority are preserved. Pass `--yes` for a
 non-interactive backup and uninstall.
@@ -147,9 +241,10 @@ non-interactive backup and uninstall.
   Sign-in sets a browser cookie that only that browser can use; repeated
   failed logins are slowed down automatically.
 - SSH passwords are never written to disk. They are held in server memory only while a session is active and wiped immediately on disconnect.
+- The SNMP login file keeps device-locked keys derived from the passwords. Only the dashboard's service account and root can read `snmp-credentials.json` in the private data folder.
 - `devices.json` contains no credentials, but it maps internal hosts and usernames. Treat it as sensitive and do not share it publicly.
 - The dashboard is intended for use on a private, trusted LAN only. Do not expose or port-forward it to the internet, even with the password in place.
-- **Network use.** Other than the job you ask of it, this app makes one other network call: a check to GitHub for a newer release when you press **Check for updates**, which sends only a version request. It collects and sends no personal data, usage data, or analytics.
+- **Network use.** The dashboard contacts only the devices you add. It uses SSH when you connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when that source is turned on for the device. When you press **Check for updates**, it sends a version request to GitHub. It collects and sends no personal data, usage data, or analytics.
 - **Privacy policy.** The full privacy policy for this app and the other JDE-Projects tools is at https://jde-projects.com/privacy.
 
 ## A note on how this was built
