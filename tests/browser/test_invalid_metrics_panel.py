@@ -21,7 +21,7 @@ def test_panel_stays_live_with_reading_missing(logged_in_page_with_device):
     page = logged_in_page_with_device
     _render_metrics(page, {"cpu_count": 4})
 
-    expect(page.locator("#statsPanel .live-chip")).to_have_text("Live")
+    expect(page.locator("#statsPanel .stats-chip")).to_have_attribute("data-state", "ok")
     expect(page.locator("#statsPanel .stat-label", has_text="CPU")).to_be_visible()
     expect(page.locator("#statsPanel")).not_to_contain_text("undefined")
 
