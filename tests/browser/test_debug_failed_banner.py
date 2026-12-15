@@ -24,9 +24,9 @@ def test_debug_failed_message_shows_banner_and_clears_checkbox(logged_in_page):
 
     # Turn debug logging on first so the flip back to off is meaningful. The
     # harness log directory is writable, so this real toggle succeeds and sticks.
-    # The visible toggle track sits over the real checkbox, so click by force.
-    page.locator("#debugChk").check(force=True)
-    expect(page.locator("#debugChk")).to_be_checked()
+    page.locator("#menu-settings").click()
+    page.get_by_role("menuitemcheckbox", name="Debug log").click()
+    expect(page.locator("#menu-debug")).to_have_attribute("aria-checked", "true")
 
     banner = page.locator("#errorBanners .error-banner .eb-text", has_text=DEBUG_FAILED_TEXT)
     expect(banner).to_have_count(0)
@@ -38,7 +38,9 @@ def test_debug_failed_message_shows_banner_and_clears_checkbox(logged_in_page):
     )
 
     expect(banner).to_be_visible()
-    expect(page.locator("#debugChk")).not_to_be_checked()
+    page.locator("#menu-settings").click()
+    expect(page.get_by_role("menuitemcheckbox", name="Debug log")).to_have_attribute("aria-checked", "false")
+    page.keyboard.press("Escape")
 
     # A repeat of the same message must not stack a second identical banner.
     page.evaluate(

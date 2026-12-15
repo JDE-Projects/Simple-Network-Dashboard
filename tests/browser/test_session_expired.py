@@ -2,9 +2,8 @@
 modal (never stacks), offers a Sign In button, and never auto-redirects, so
 anything the user was typing is still there.
 
-See simple_network_dashboard/static/index.html's showSessionExpired() (~line 878, latched by the
-_sessionExpiredShown flag so a second 401 is a no-op) and api()'s 401/403
-branch (~line 921).
+The test holds an update check in flight while a device-save request expires
+the session, then delivers the check's 401 while the modal is open.
 """
 
 from __future__ import annotations
@@ -24,7 +23,13 @@ def test_session_expired_modal_does_not_stack_and_retains_typed_values(logged_in
         "**/api/devices",
         lambda route: unauthorized(route) if route.request.method == "POST" else route.continue_(),
     )
-    page.route("**/api/check-update", unauthorized)
+    pending_checks = []
+    page.route("**/api/check-update", lambda route: pending_checks.append(route))
+    with page.expect_request("**/api/check-update"):
+        page.locator("#menu-help").click()
+        page.get_by_role("menuitem", name="Check for updates").click()
+    expect(page.locator("#updateModalMsg")).to_have_text("Checking for updates…")
+    page.locator("#updateModalClose").click()
 
     # First failing call, from the device-save modal, with typed values still
     # in the open form.
@@ -38,13 +43,10 @@ def test_session_expired_modal_does_not_stack_and_retains_typed_values(logged_in
     expect(modal).to_have_class(re.compile(r"\bshow\b"))
     expect(page.locator("#sessionExpiredSignIn")).to_be_visible()
 
-    # Second, unrelated failing call. The modal is a blocking overlay by
-    # design, so force the click through it the way a background call (e.g.
-    # a poll already in flight) would still reach the API while it is open.
-    # The modal must not stack or duplicate, and the app must not have
-    # navigated away on its own.
-    page.click("#updateBtn", force=True)
-    page.wait_for_timeout(300)
+    # The outstanding check returns a second 401 while the modal is blocking.
+    assert len(pending_checks) == 1
+    unauthorized(pending_checks[0])
+    expect(page.locator("#updateModalMsg")).to_contain_text("Couldn't reach GitHub")
 
     expect(modal).to_have_count(1)
     expect(modal).to_have_class(re.compile(r"\bshow\b"))

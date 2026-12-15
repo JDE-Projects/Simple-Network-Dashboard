@@ -249,7 +249,7 @@ def logged_in_page(_chromium_available, page, app_server: str):
     # waiting for it proves both the login and the live socket succeeded. The
     # app's Content Security Policy forbids eval, so use a locator assertion
     # (DOM snapshot polling) rather than wait_for_function (page-side eval).
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     return page
 
 
@@ -260,7 +260,7 @@ def logged_in_page_with_device(_chromium_available, page, app_server_with_device
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{app_server_with_device}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     expect(page.locator(f'[data-card="{SEEDED_DEVICE_ID}"]')).to_be_visible()
     return page
 
@@ -293,7 +293,7 @@ def connected_device_page(_chromium_available, page, app_server_with_device: str
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{app_server_with_device}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
     card = page.locator(f'[data-card="{SEEDED_DEVICE_ID}"]')
     expect(card).to_be_visible()
 

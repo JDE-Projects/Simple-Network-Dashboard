@@ -19,7 +19,7 @@ def test_revoked_live_socket_shows_session_expired_modal(
     page.fill("#password", "harness-password-123")
     page.click("#submit")
     page.wait_for_url(f"{base_url}/")
-    expect(page.locator("#verLabel")).to_have_text(re.compile(r"^v"))
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
 
     csrf_cookie = next(
         cookie

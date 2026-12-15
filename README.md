@@ -17,7 +17,7 @@ If you enjoyed this project and would like to buy me a coffee, check out my [Ko-
 - Per-device command library with optional sudo and optional confirm prompts
 - SSH passwords are never saved: held in server memory only while connected, wiped immediately on disconnect
 - Local HTTPS out of the box: Caddy terminates the connection and proxies to the dashboard
-- A single dashboard password protects access, with sign-in, sign-out, and an optional "remember this browser" option
+- A single password protects the dashboard, with an optional "remember this browser" setting at sign-in
 
 ## Deploy
 
@@ -113,7 +113,8 @@ backend port, and the local certificate authority. If you use a custom HTTPS
 host or port, pass those options again when updating; the default HTTPS port
 is 443.
 
-The dashboard's bottom bar also has a **Check for updates** button that tells you when a newer release is available.
+Open **Help > Check for updates** to check for a newer release. If one is available,
+**Update available** appears in the header and opens the result with a **How to update** link.
 
 ## Using it
 1. Sign in with the dashboard password. Check **Remember this browser** to stay
@@ -131,9 +132,11 @@ The dashboard's bottom bar also has a **Check for updates** button that tells yo
    go past it is refused with a message. If the service log reports the saved
    configuration is over the limit, remove saved commands or devices until it
    is back under.
-6. Use **Sign out** to end your session on that browser. The tab you sign out
-   from returns to the sign-in page at once; any other open tabs of that browser stop receiving
-   updates within about ten seconds.
+6. Choose **File > Log Off…** and confirm to end your session on that browser.
+   Logging off disconnects your SSH sessions and clears the console output
+   on screen. Use **Export** first to keep it. The current tab returns to
+   sign-in, and the browser's other dashboard tabs stop receiving updates within
+   about ten seconds.
 
 ## SNMP
 
@@ -244,7 +247,7 @@ non-interactive backup and uninstall.
 - The SNMP login file keeps device-locked keys derived from the passwords. Only the dashboard's service account and root can read `snmp-credentials.json` in the private data folder.
 - `devices.json` contains no credentials, but it maps internal hosts and usernames. Treat it as sensitive and do not share it publicly.
 - The dashboard is intended for use on a private, trusted LAN only. Do not expose or port-forward it to the internet, even with the password in place.
-- **Network use.** The dashboard contacts only the devices you add. It uses SSH when you connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when that source is turned on for the device. When you press **Check for updates**, it sends a version request to GitHub. It collects and sends no personal data, usage data, or analytics.
+- **Network use.** The dashboard contacts only the devices you add. It uses SSH when you connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when that source is turned on for the device. When you choose **Help > Check for updates**, it sends a version request to GitHub. It collects and sends no personal data, usage data, or analytics.
 - **Privacy policy.** The full privacy policy for this app and the other JDE-Projects tools is at https://jde-projects.com/privacy.
 
 ## A note on how this was built

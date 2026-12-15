@@ -49,7 +49,7 @@ def screen(_chromium_available, page, app_server):
     page.fill("#password", DASHBOARD_PASSWORD)
     page.click("#submit")
     page.wait_for_url(f"{app_server}/")
-    expect(page.locator("#verLabel")).to_have_text("vtest")
+    expect(page.locator("#aboutVersion")).to_have_text("Version test")
 
     def send(message):
         sockets[-1].send(json.dumps(message))
