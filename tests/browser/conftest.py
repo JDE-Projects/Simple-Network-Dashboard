@@ -156,6 +156,7 @@ def _start_app_server(
     tmp_path: Path,
     *,
     with_device: bool = False,
+    auto_update_check: bool = False,
     extra_env: dict[str, str] | None = None,
 ):
     """Shared body for the app_server fixtures: start uvicorn on fresh storage."""
@@ -163,6 +164,9 @@ def _start_app_server(
     log_dir = tmp_path / "log"
     data_dir.mkdir()
     log_dir.mkdir()
+    (data_dir / "settings.json").write_text(
+        json.dumps({"auto_update_check": auto_update_check}), encoding="utf-8",
+    )
     _seed_auth_state(data_dir)
     if with_device:
         _seed_devices(data_dir)
@@ -184,6 +188,7 @@ def _start_app_server(
             "SND_TEST_PORT": str(port),
             "SND_TEST_CERT": str(cert_path),
             "SND_TEST_KEY": str(key_path),
+            "SND_TEST_GITHUB_RELEASE": "",
             "PYTHONPATH": str(REPO_ROOT),
         }
     )
@@ -207,9 +212,14 @@ def _start_app_server(
 
 
 @pytest.fixture
-def app_server(tmp_path: Path) -> str:
+def app_server(tmp_path: Path, request) -> str:
     """Run the dashboard over HTTPS on fresh temp storage; yield its base URL."""
-    yield from _start_app_server(tmp_path)
+    release = getattr(request, "param", "")
+    yield from _start_app_server(
+        tmp_path,
+        auto_update_check=bool(release),
+        extra_env={"SND_TEST_GITHUB_RELEASE": release},
+    )
 
 
 @pytest.fixture

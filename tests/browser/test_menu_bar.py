@@ -247,7 +247,7 @@ def test_update_dialog_pending_available_current_and_failed(logged_in_page):
     ))
     _choose(page, "help", "Check for updates")
     expect(message).to_have_text("You're on the latest version (v1.2.3).")
-    expect(header_link).to_be_hidden()
+    expect(header_link).to_be_visible()
     expect(link).to_be_hidden()
     dialog.get_by_role("button", name="Close").click()
     page.unroute("**/api/check-update")

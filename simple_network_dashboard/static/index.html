@@ -903,6 +903,8 @@ function connectWS() {
         CONFIG_READ_ONLY = !!msg.recovery_mode;
         if (msg.version) $('aboutVersion').textContent = 'Version ' + msg.version;
         setDebugLogState(!!msg.debug && !msg.debug_failed);
+        if (typeof msg.auto_update_check === 'boolean') setAutoUpdateCheckState(msg.auto_update_check);
+        rememberAvailableUpdate(msg.update?.latest);
         $('recoveryBanner').classList.toggle('show', !!msg.recovery_mode);
         $('recoveryMessage').textContent = msg.recovery_retry_available
           ? 'Your saved devices and commands are available from the backup, but changes are temporarily disabled because automatic recovery did not finish.'
@@ -943,6 +945,12 @@ function connectWS() {
         renderLibrary();
         reconcileTabs();
         rebuildLiveTerminals(msg.ssh_terminals || []);
+        break;
+      case 'auto_update_check':
+        if (typeof msg.enabled === 'boolean') setAutoUpdateCheckState(msg.enabled);
+        break;
+      case 'update_available':
+        rememberAvailableUpdate(msg.latest);
         break;
       case 'metrics':
         keepMetrics(msg);
@@ -3032,10 +3040,55 @@ async function toggleDebugLog() {
   }
 }
 
-let updateResult = null;
+let autoUpdateCheckOn = null;
+let autoUpdateStateRevision = 0;
+let autoUpdateChangePending = false;
+
+function setAutoUpdateCheckState(enabled) {
+  autoUpdateCheckOn = enabled;
+  autoUpdateStateRevision++;
+  const item = $('menu-auto-update-check');
+  if (item) setMenuCheck(item, enabled);
+}
+
+async function toggleAutoUpdateCheck() {
+  if (autoUpdateCheckOn === null || autoUpdateChangePending) return;
+  const desired = !autoUpdateCheckOn;
+  const revision = autoUpdateStateRevision;
+  autoUpdateChangePending = true;
+  try {
+    const result = await POST('/api/settings/auto-update-check', {enabled: desired});
+    if (typeof result.enabled !== 'boolean' || typeof result.ok !== 'boolean' ||
+        (!result.ok && (typeof result.error !== 'string' || !result.error.trim()))) {
+      showErrorBanner("Couldn't save the setting.");
+      return;
+    }
+    if (revision === autoUpdateStateRevision) setAutoUpdateCheckState(result.enabled);
+    if (!result.ok) showErrorBanner(result.error);
+  } catch (error) {
+    showErrorBanner("Couldn't save the setting.");
+  } finally {
+    autoUpdateChangePending = false;
+  }
+}
+
+let availableUpdateVersion = null;
 let updateInFlight = null;
+let showingManualUpdate = false;
 let menuDialog = null;
 let dialogReturnFocus = null;
+
+function rememberAvailableUpdate(latest) {
+  if (typeof latest !== 'string' || !latest || latest === availableUpdateVersion) return;
+  availableUpdateVersion = latest;
+  $('updateLabel').hidden = false;
+  if (activeMenu !== null && menuDefinitions[activeMenu].key === 'help') {
+    const dropdown = menuDropdown(activeMenu);
+    const focusedItem = dropdown.contains(document.activeElement) ? document.activeElement.id : null;
+    populateMenu(menuDefinitions[activeMenu], dropdown);
+    if (focusedItem) $(focusedItem).focus();
+  }
+}
 
 function openMenuDialog(id) {
   if (menusBlocked()) return;
@@ -3055,25 +3108,26 @@ function closeMenuDialog() {
   dialogReturnFocus = null;
 }
 
-function renderUpdateDialog() {
+function renderUpdateDialog(result) {
   let message;
-  if (updateInFlight || !updateResult) {
+  if (!result) {
     message = 'Checking for updates…';
-  } else if (!updateResult.ok) {
-    const reason = updateResult.reason || "The app couldn't run the update check.";
+  } else if (!result.ok) {
+    const reason = result.reason || "The app couldn't run the update check.";
     message = "Couldn't reach GitHub to check for updates.\n" + reason;
-  } else if (updateResult.update_available) {
-    message = 'Version v' + updateResult.latest + ' is available.';
+  } else if (result.update_available) {
+    message = 'Version v' + result.latest + ' is available.';
   } else {
-    message = "You're on the latest version (v" + updateResult.current + ").";
+    message = "You're on the latest version (v" + result.current + ").";
   }
   $('updateModalMsg').textContent = message;
-  $('updateInstructions').hidden = !!updateInFlight || !updateResult?.update_available;
+  $('updateInstructions').hidden = !(result?.ok && result.update_available);
 }
 
-function openUpdateDialog() {
+function openAvailableUpdateDialog() {
   openMenuDialog('updateModal');
-  renderUpdateDialog();
+  showingManualUpdate = false;
+  renderUpdateDialog({ok: true, update_available: true, latest: availableUpdateVersion});
 }
 
 async function fetchUpdateResult() {
@@ -3091,17 +3145,18 @@ async function fetchUpdateResult() {
 function checkForUpdates() {
   if (!updateInFlight) {
     updateInFlight = fetchUpdateResult().then(result => {
-      updateResult = result;
       updateInFlight = null;
-      $('updateLabel').hidden = !result.update_available;
-      renderUpdateDialog();
+      if (result.ok && result.update_available === true) rememberAvailableUpdate(result.latest);
+      if (showingManualUpdate) renderUpdateDialog(result);
     });
   }
-  openUpdateDialog();
+  openMenuDialog('updateModal');
+  showingManualUpdate = true;
+  renderUpdateDialog(null);
   return updateInFlight;
 }
 
-$('updateLabel').onclick = openUpdateDialog;
+$('updateLabel').onclick = openAvailableUpdateDialog;
 $('updateModalClose').onclick = closeMenuDialog;
 $('aboutModalClose').onclick = closeMenuDialog;
 $('readmeModalClose').onclick = closeMenuDialog;
@@ -3164,11 +3219,16 @@ const menuDefinitions = [
       id: 'debug', label: 'Debug log', checked: debugLogOn, action: toggleDebugLog,
       title: 'Write a timestamped debug log next to the app on the server. Passwords are never written.',
     },
+    {
+      id: 'auto-update-check', label: 'Automatic update check', checked: autoUpdateCheckOn === true,
+      action: toggleAutoUpdateCheck,
+      title: 'Check GitHub for a new version when the dashboard starts and once a day.',
+    },
   ]},
   {key: 'help', label: 'Help', mnemonic: 'h', build() {
     const items = [];
-    if (updateResult?.update_available) {
-      items.push({id: 'update-available', label: 'Update available (v' + updateResult.latest + ')', action: openUpdateDialog});
+    if (availableUpdateVersion) {
+      items.push({id: 'update-available', label: 'Update available (v' + availableUpdateVersion + ')', action: openAvailableUpdateDialog});
       items.push({separator: true});
     }
     items.push(
