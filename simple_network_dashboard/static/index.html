@@ -428,6 +428,11 @@
   .about-links a { color: var(--accent); text-decoration: none; font-weight: 500; }
   .about-links a:hover { text-decoration: underline; }
   .about-links .sep { color: var(--text-faint); }
+  #readmeModal .modal { width: 760px; height: min(640px, calc(100dvh - 24px)); display: flex; flex-direction: column; gap: 10px; }
+  #readmeModal a { color: var(--accent); }
+  #readmeModalText { flex: 1; overflow: auto; padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+  #readmeModalText.readme-text { font: 13px/1.55 'JetBrains Mono', monospace; white-space: pre-wrap; }
+  #readmeModal .modal-actions { align-items: center; justify-content: space-between; }
 
   /* ---- header status indicator: sized like .btn.tiny (padding includes its 1px border) ---- */
   .status-ind {
@@ -716,6 +721,17 @@
     </div>
     <div class="modal-actions">
       <button class="btn" id="aboutModalClose" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="readmeModal" role="dialog" aria-modal="true" aria-labelledby="readmeModalTitle">
+  <div class="modal">
+    <h3 id="readmeModalTitle">View README</h3>
+    <div id="readmeModalText" tabindex="0"></div>
+    <div class="modal-actions">
+      <a href="https://github.com/JDE-Projects/Simple-Network-Dashboard#readme" target="_blank" rel="noopener noreferrer">Full README on GitHub</a>
+      <button class="btn" id="readmeModalClose" type="button">Close</button>
     </div>
   </div>
 </div>
@@ -3021,6 +3037,48 @@ function checkForUpdates() {
 $('updateLabel').onclick = openUpdateDialog;
 $('updateModalClose').onclick = closeMenuDialog;
 $('aboutModalClose').onclick = closeMenuDialog;
+$('readmeModalClose').onclick = closeMenuDialog;
+
+let readmeRequest = 0;
+
+function renderReadmeText(body, text) {
+  const content = document.createDocumentFragment();
+  let offset = 0;
+  for (const match of text.matchAll(/(?<=^|[\s"'(<\[])https:\/\/[^\s<>"']+/g)) {
+    const url = match[0].replace(/[.,):;]+$/, '');
+    if (!URL.canParse(url)) continue;
+    content.append(document.createTextNode(text.slice(offset, match.index)));
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    content.append(link);
+    offset = match.index + url.length;
+  }
+  content.append(document.createTextNode(text.slice(offset)));
+  body.replaceChildren(content);
+  body.classList.add('readme-text');
+}
+
+async function openReadmeDialog() {
+  openMenuDialog('readmeModal');
+  const dialog = $('readmeModal');
+  if (menuDialog !== dialog) return;
+  const request = ++readmeRequest;
+  const isCurrent = () => request === readmeRequest && menuDialog === dialog;
+  const body = $('readmeModalText');
+  body.classList.remove('readme-text');
+  body.textContent = 'Loading…';
+  body.scrollTop = 0;
+  const result = await api('GET', '/api/readme', undefined, undefined, isCurrent);
+  if (!isCurrent()) return;
+  if (result.ok && typeof result.text === 'string') {
+    renderReadmeText(body, result.text);
+  } else {
+    body.textContent = result.error || "Couldn't read the README file.";
+  }
+}
 
 const menuDefinitions = [
   {key: 'file', label: 'File', mnemonic: 'f', build: () => [
@@ -3045,6 +3103,7 @@ const menuDefinitions = [
       items.push({separator: true});
     }
     items.push(
+      {id: 'readme', label: 'View README', action: openReadmeDialog},
       {id: 'certificate', label: 'Certificate setup', action: () => window.open('/certificate-setup', '_blank', 'noopener')},
       {id: 'check-updates', label: 'Check for updates', action: checkForUpdates},
       {separator: true},

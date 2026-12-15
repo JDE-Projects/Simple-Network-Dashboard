@@ -1146,6 +1146,30 @@ async def toggle_debug(body: DebugIn):
     return {"ok": True, "enabled": False}
 
 
+@app.get("/api/readme")
+def get_readme():
+    limit = 256 * 1024
+    error = "Couldn't read the README file."
+    status = 500
+    try:
+        with open(os.path.join(BASE_DIR, "README.txt"), "rb") as readme:
+            data = readme.read(limit + 1)
+        if len(data) <= limit:
+            return {"ok": True, "text": data.decode("utf-8")}
+        reason = "file exceeds the 256 KB size limit"
+    except FileNotFoundError:
+        status = 404
+        error = "The README file isn't installed."
+        reason = "FileNotFoundError"
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = type(exc).__name__
+
+    message = f"README READ FAILED: {reason}"
+    print(message, flush=True)
+    debug_log._debug_write(message)
+    return JSONResponse({"ok": False, "error": error}, status_code=status)
+
+
 @app.get("/api/check-update")
 async def check_update():
     try:

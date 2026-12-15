@@ -1,0 +1,8 @@
+Open the dashboard address in a browser and sign in with the dashboard password.
+Click Add Device, then enter a name, the host or IP, and the SSH username.
+Tick Node Exporter or SNMP under Stats sources to show live stats.
+Enter the device's SSH password and click Connect to open a console tab.
+Save commands you reuse in the Command Library.
+To stop certificate warnings, choose Help > Certificate setup.
+Full instructions, including SNMP setup and updating, are in the README on
+the project page below.
