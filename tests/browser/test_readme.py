@@ -45,7 +45,7 @@ def test_readme_links_only_https_and_leaves_trailing_punctuation(logged_in_page)
     expect(body).to_have_text(text)
     links = body.get_by_role("link")
     expect(links).to_have_count(2)
-    for link, url in zip(links.all(), ("https://example.com/x", "https://example.com/y")):
+    for link, url in zip(links.all(), ("https://example.com/x", "https://example.com/y"), strict=True):
         expect(link).to_have_text(url)
         expect(link).to_have_attribute("href", url)
         expect(link).to_have_attribute("target", "_blank")
