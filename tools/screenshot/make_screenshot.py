@@ -159,7 +159,8 @@ def build_setup_script(stats: dict) -> str:
         f"window.__screenshotMetrics = {json.dumps(stats)};",
         (
             "window.__restoreScreenshotMetrics = () => {"
-            "  METRICS[window.__screenshotDeviceId] = window.__screenshotMetrics;"
+            "  METRICS.set(window.__screenshotDeviceId, {node_exporter: {"
+            "    source: 'node_exporter', data: window.__screenshotMetrics}});"
             "};"
         ),
     ]
