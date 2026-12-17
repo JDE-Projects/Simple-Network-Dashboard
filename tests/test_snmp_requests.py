@@ -16,6 +16,7 @@ from pysnmp.proto.error import StatusInformation
 from pysnmp.proto.rfc1902 import Counter32, ObjectName, OctetString
 from pysnmp.proto.rfc1905 import EndOfMibView, NoSuchInstance, ReportPDU
 
+from simple_network_dashboard import debug_log
 from simple_network_dashboard import snmp_poller as poller
 
 HOST = "192.168.1.10"
@@ -474,3 +475,120 @@ def test_poller_never_enables_pysnmp_debug():
         if isinstance(node, ast.Call):
             assert getattr(node.func, "attr", None) != "setLogger"
             assert getattr(node.func, "id", None) != "setLogger"
+
+
+@pytest.fixture
+def debug_lines(monkeypatch):
+    lines = []
+    monkeypatch.setattr(debug_log, "_debug_write", lines.append)
+    return lines
+
+
+def _proof_failure(agent, *, report_index=None, indication=None, status=0, exception=None):
+    _key_exchange(agent)
+    discover = agent.get_hook
+
+    async def exchange(engine, auth, oids):
+        if not oids:
+            return await discover(engine, auth, oids)
+        if report_index is not None:
+            _observe(engine, ENGINE_ID, f"1.3.6.1.6.3.15.1.1.{report_index}.0")
+        if exception is not None:
+            raise exception
+        return _reply(indication=indication, status=status)
+
+    agent.get_hook = exchange
+
+
+@pytest.mark.parametrize(("index", "category", "name"), [
+    (3, "auth failed", "usmStatsUnknownUserNames"),
+    (5, "auth failed", "usmStatsWrongDigests"),
+    (6, "auth failed", "usmStatsDecryptionErrors"),
+    (1, "bad response", "usmStatsUnsupportedSecLevels"),
+])
+def test_login_check_logs_report_reason(agent, debug_lines, index, category, name):
+    _proof_failure(agent, report_index=index, indication=errind.wrongDigest)
+    assert asyncio.run(_create()) == category
+    assert debug_lines == [f"SNMP LOGIN CHECK {HOST}:{PORT} → {category} ({name} report)"]
+
+
+@pytest.mark.parametrize(("status", "category", "detail"), [
+    (6, "auth failed", "noAccess"),
+    (16, "auth failed", "authorizationError"),
+    (5, "bad response", "error status 5"),
+])
+def test_login_check_logs_error_status(agent, debug_lines, status, category, detail):
+    _proof_failure(agent, status=status)
+    assert asyncio.run(_create()) == category
+    assert debug_lines == [f"SNMP LOGIN CHECK {HOST}:{PORT} → {category} ({detail})"]
+
+
+def test_login_check_logs_indication_class(agent, debug_lines):
+    _proof_failure(agent, indication=errind.wrongDigest)
+    assert asyncio.run(_create()) == "auth failed"
+    assert debug_lines == [f"SNMP LOGIN CHECK {HOST}:{PORT} → auth failed (WrongDigest)"]
+
+
+def test_login_check_logs_exception_class_only(agent, debug_lines):
+    _proof_failure(agent, exception=RuntimeError(AUTH_PASSWORD))
+    assert asyncio.run(_create()) == "failed"
+    assert debug_lines == [f"SNMP LOGIN CHECK {HOST}:{PORT} → failed (RuntimeError)"]
+    assert AUTH_PASSWORD not in debug_lines[0]
+
+
+def test_login_check_logs_category_without_detail(agent, debug_lines):
+    host = "127.0.0.1"
+    result = asyncio.run(poller.create_v3_keys(
+        host, PORT, "test-user", "SHA", AUTH_PASSWORD, "AES-128", PRIV_PASSWORD,
+    ))
+    assert result == "blocked"
+    assert debug_lines == [f"SNMP LOGIN CHECK {host}:{PORT} → blocked"]
+    assert not agent.get_calls and not agent.bulk_calls
+
+
+def test_login_check_does_not_echo_invalid_host(agent, debug_lines):
+    host = "10.0.0.20\nSNMP LOGIN CHECK forged"
+    result = asyncio.run(poller.create_v3_keys(
+        host, PORT, "test-user", "SHA", AUTH_PASSWORD, "AES-128", PRIV_PASSWORD,
+    ))
+    assert result == "invalid host"
+    assert debug_lines == [f"SNMP LOGIN CHECK (invalid host):{PORT} → invalid host"]
+
+
+def test_login_check_success_logs_nothing(agent, debug_lines):
+    _key_exchange(agent)
+    assert isinstance(asyncio.run(_create()), poller.SnmpV3Keys)
+    assert not any(line.startswith("SNMP LOGIN CHECK ") for line in debug_lines)
+
+
+def test_poll_records_error_detail(agent):
+    state = poller.SnmpDeviceState()
+    _proof_failure(agent, report_index=5, indication=errind.wrongDigest)
+    assert asyncio.run(_fetch(state)) == {"error": "auth failed"}
+    assert state.last_error_detail == "usmStatsWrongDigests report"
+    agent.get_hook = None
+    assert asyncio.run(_fetch(state)) == {"hostname": "agent"}
+    assert state.last_error_detail is None
+
+
+def test_detail_logs_never_expose_credentials(agent, monkeypatch, debug_lines):
+    keys = _keys()
+    monkeypatch.setattr(poller, "make_localized_keys", lambda *_: (keys.auth_key, keys.priv_key))
+    secret_strings = (
+        AUTH_PASSWORD, PRIV_PASSWORD, keys.username,
+        keys.auth_key.decode(), keys.priv_key.decode(),
+        keys.auth_key.hex(), keys.priv_key.hex(),
+    )
+    failures = [
+        *({"report_index": index, "indication": errind.wrongDigest} for index in (3, 5, 6, 1)),
+        *({"status": status} for status in (6, 16, 5)),
+        {"indication": errind.wrongDigest},
+        {"exception": RuntimeError(" ".join((*secret_strings, repr(keys.auth_key), repr(keys.priv_key))))},
+    ]
+    for failure in failures:
+        _proof_failure(agent, **failure)
+        assert isinstance(asyncio.run(_create()), str)
+    assert len(debug_lines) == len(failures)
+    for line in debug_lines:
+        assert all(secret not in line for secret in secret_strings)
+        assert all(key not in line.encode() for key in (keys.auth_key, keys.priv_key))

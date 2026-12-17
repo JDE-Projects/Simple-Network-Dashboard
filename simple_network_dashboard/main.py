@@ -872,7 +872,8 @@ async def upsert_device(body: DeviceIn, request: Request):
                     body.host, port, login.username, login.auth_protocol, login.auth_password.get_secret_value(),
                     login.priv_protocol, login.priv_password.get_secret_value(),
                 )
-            except Exception:  # noqa: BLE001 - verification exceptions may contain credentials
+            except Exception as error:  # noqa: BLE001 - verification exceptions may contain credentials
+                snmp_poller.log_login_check_failure(body.host, port, "failed", type(error).__name__)
                 return {"ok": False, "error": _SNMP_KEY_ERROR}
             if isinstance(keys, str):
                 return {"ok": False, "error": _SNMP_KEY_ERRORS.get(keys, _SNMP_KEY_ERROR)}

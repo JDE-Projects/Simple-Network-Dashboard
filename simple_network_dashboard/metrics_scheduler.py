@@ -285,6 +285,12 @@ class MetricsScheduler:
                 del self._errors[pair]
             return
 
+        poll_state = self._snmp_states.get(pair) if source == "snmp" else None
+        # Only a detail recorded for this same failure applies; a login not
+        # saved or a scheduler-level failure leaves an older detail behind.
+        same = getattr(poll_state, "last_error", None) == error
+        detail = getattr(poll_state, "last_error_detail", None) if same else None
+        suffix = f" ({detail})" if detail else ""
         now = self._clock()
         if state is None or state["error"] != error:
             self._errors[pair] = {
@@ -293,14 +299,14 @@ class MetricsScheduler:
                 "total_count": 1,
                 "window_start": now,
             }
-            debug_log._debug_write(f"METRICS [{did}] {target} → {error}")
+            debug_log._debug_write(f"METRICS [{did}] {target} → {error}{suffix}")
             return
 
         state["window_count"] += 1
         state["total_count"] += 1
         if now - state["window_start"] >= _METRICS_ERROR_SUMMARY_SECONDS:
             debug_log._debug_write(
-                f"METRICS [{did}] {target} → still failing: {error} "
+                f"METRICS [{did}] {target} → still failing: {error}{suffix} "
                 f"(repeated {state['window_count']} times in the last 5 minutes)"
             )
             state["window_count"] = 0

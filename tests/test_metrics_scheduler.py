@@ -261,6 +261,57 @@ def test_second_viewer_gets_cache_without_new_poll():
     asyncio.run(exercise())
 
 
+def test_snmp_failure_log_includes_detail(monkeypatch):
+    lines = []
+    monkeypatch.setattr(debug_log, "_debug_write", lines.append)
+    detail = "usmStatsWrongDigests report"
+
+    async def node(*_):
+        return {"error": "timeout"}
+
+    async def snmp(state, *_):
+        state.last_error = "auth failed"
+        state.last_error_detail = detail
+        return {"error": "auth failed"}
+
+    async def exercise():
+        async with Harness(node=node, snmp=snmp).running() as h:
+            h.select(NE)
+            h.select(SNMP)
+            await h.tick()
+            assert lines == [
+                "METRICS [dev] node_exporter dev:9100 → timeout",
+                f"METRICS [dev] snmp dev:161 → auth failed ({detail})",
+            ]
+            lines.clear()
+            await h.tick(5 * 60)
+            repeat = "(repeated 2 times in the last 5 minutes)"
+            assert lines == [
+                f"METRICS [dev] node_exporter dev:9100 → still failing: timeout {repeat}",
+                f"METRICS [dev] snmp dev:161 → still failing: auth failed ({detail}) {repeat}",
+            ]
+
+    asyncio.run(exercise())
+
+
+def test_snmp_failure_log_ignores_detail_from_another_failure(monkeypatch):
+    lines = []
+    monkeypatch.setattr(debug_log, "_debug_write", lines.append)
+
+    async def snmp(state, *_):
+        state.last_error = "auth failed"
+        state.last_error_detail = "usmStatsWrongDigests report"
+        return {"error": "failed (RuntimeError)"}
+
+    async def exercise():
+        async with Harness(snmp=snmp).running() as h:
+            h.select(SNMP)
+            await h.tick()
+            assert lines == ["METRICS [dev] snmp dev:161 → failed (RuntimeError)"]
+
+    asyncio.run(exercise())
+
+
 def _check_host_change(return_to_old_host, monkeypatch):
     lines = []
     monkeypatch.setattr(debug_log, "_debug_write", lines.append)
