@@ -195,6 +195,21 @@ def test_key_creation_error_is_fixed_and_saves_nothing(
     _no_secrets(response.text, *debug_lines, capsys.readouterr().out, caplog.text)
 
 
+def test_save_logs_unexpected_check_exception(snmp_app, storage_path, monkeypatch, debug_lines):
+    async def fail(*args):
+        raise RuntimeError(BODY["auth_password"])
+
+    monkeypatch.setattr(poller, "create_v3_keys", fail)
+    start, _ = snmp_app
+    with start() as client:
+        response = _save_login(client, **CUSTOM_SETTINGS)
+        assert response.json() == {
+            "ok": False, "error": "The server could not verify the SNMP credentials.",
+        }
+    assert f"SNMP LOGIN CHECK {RECORD['host']}:{RECORD['port']} → failed (RuntimeError)" in debug_lines
+    _no_secrets(*debug_lines)
+
+
 def test_missing_login_saves_nothing(snmp_app, storage_path, key_mock):
     start, broadcast = snmp_app
     with start() as client:

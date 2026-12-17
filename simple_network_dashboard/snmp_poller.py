@@ -15,6 +15,7 @@ from pysnmp.proto import errind
 from pysnmp.proto.api import v2c
 from pysnmp.proto.error import StatusInformation
 
+from simple_network_dashboard import debug_log
 from simple_network_dashboard.config import (
     SNMP_FETCH_DEADLINE,
     SNMP_MAX_RATE_GAP_SECONDS,
@@ -74,10 +75,20 @@ _FIXED_DISK = f"{_HOST}.2.1.4"
 _DOCKER_OVERLAY = re.compile(r"/@?docker/(?:overlay2?|rootfs/overlayfs)(?:/|$)")
 _REPORT_POINT = "rfc3412.prepareDataElements:internal"
 _REPLY_POINT = "rfc3412.prepareDataElements:response"
-_UNKNOWN_ENGINE_OID = (1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0)
-_AUTH_REPORT_OIDS = {
-    (1, 3, 6, 1, 6, 3, 15, 1, 1, index, 0) for index in (3, 5, 6)
+_USM_STATS = (1, 3, 6, 1, 6, 3, 15, 1, 1)
+_REPORT_NAMES = {
+    (*_USM_STATS, 1, 0): "usmStatsUnsupportedSecLevels",
+    (*_USM_STATS, 2, 0): "usmStatsNotInTimeWindows",
+    (*_USM_STATS, 3, 0): "usmStatsUnknownUserNames",
+    (*_USM_STATS, 4, 0): "usmStatsUnknownEngineIDs",
+    (*_USM_STATS, 5, 0): "usmStatsWrongDigests",
+    (*_USM_STATS, 6, 0): "usmStatsDecryptionErrors",
 }
+_UNKNOWN_ENGINE_OID = (*_USM_STATS, 4, 0)
+_AUTH_REPORT_OIDS = {
+    (*_USM_STATS, index, 0) for index in (3, 5, 6)
+}
+_AUTH_ERROR_STATUSES = {6: "noAccess", 16: "authorizationError"}
 _AUTH_INDICATIONS = (
     errind.AuthenticationFailure, errind.DecryptionError, errind.UnknownSecurityName,
     errind.UnknownUserName, errind.WrongDigest,
@@ -123,8 +134,10 @@ class SnmpDeviceState:
         self._engine_id_changed = False
         self._saw_report = False
         self._report_error = None
+        self._report_detail = None
         self.last_good_sample = None
         self.last_error = None
+        self.last_error_detail = None
 
     @property
     def engine(self):
@@ -147,6 +160,9 @@ class SnmpDeviceState:
                         self._report_error = "auth failed"
                     elif oid != _UNKNOWN_ENGINE_OID or self._saw_report:
                         self._report_error = "bad response"
+                    if self._report_error is not None:
+                        name = _REPORT_NAMES.get(oid)
+                        self._report_detail = f"{name} report" if name else "unexpected report"
                     self._saw_report = True
 
             engine.observer.register_observer(observe, _REPORT_POINT, _REPLY_POINT)
@@ -162,6 +178,7 @@ class SnmpDeviceState:
         self._engine_id_changed = False
         self._saw_report = False
         self._report_error = None
+        self._report_detail = None
         if engine is not None:
             engine.close_dispatcher()
 
@@ -387,7 +404,12 @@ def _parse_metrics(scalars, columns, timestamp, settings_generation, previous):
 
 
 class _PollError(Exception):
-    """Carry a fixed public error category through the request helpers."""
+    """Carry a public error category and optional debug detail."""
+
+    def __init__(self, category, detail=None):
+        super().__init__(category)
+        self.category = category
+        self.detail = detail
 
 
 def _transport(address, port):
@@ -422,11 +444,16 @@ def _indication_category(indication, default):
     return default
 
 
+def _indication_error(indication, default):
+    detail = type(indication).__name__ if indication is not None else None
+    return _PollError(_indication_category(indication, default), detail)
+
+
 def _check_report(state):
     if state._engine_id_changed:
-        raise _PollError("engine id changed")
+        raise _PollError("engine id changed", "engine id changed")
     if state._report_error is not None:
-        raise _PollError(state._report_error)
+        raise _PollError(state._report_error, state._report_detail)
 
 
 async def _request(state, command, auth, transport, *arguments):
@@ -436,15 +463,18 @@ async def _request(state, command, auth, transport, *arguments):
         )
     except StatusInformation as error:
         _check_report(state)
-        raise _PollError(_indication_category(error.get("errorIndication"), "failed")) from None
+        raise _indication_error(error.get("errorIndication"), "failed") from None
     except Exception:
         _check_report(state)
         raise
     _check_report(state)
     if indication is not None:
-        raise _PollError(_indication_category(indication, "bad response"))
+        raise _indication_error(indication, "bad response")
     if status:
-        raise _PollError("auth failed" if int(status) in (6, 16) else "bad response")
+        number = int(status)
+        if number in _AUTH_ERROR_STATUSES:
+            raise _PollError("auth failed", _AUTH_ERROR_STATUSES[number])
+        raise _PollError("bad response", f"error status {number}")
     return bindings
 
 
@@ -459,7 +489,7 @@ async def _get(state, auth, transport, oids):
     for index, (oid, value) in enumerate(bindings):
         name = str(oid)
         if index >= len(oids) or name not in allowed:
-            raise _PollError("bad response")
+            raise _PollError("bad response", "unexpected binding")
         allowed.remove(name)
         if not isinstance(value, Null):
             values[name] = value
@@ -480,12 +510,12 @@ async def _walk_column(state, auth, transport, root):
             break
         for index, (oid, value) in enumerate(bindings):
             if index >= count:
-                raise _PollError("bad response")
+                raise _PollError("bad response", "unexpected binding")
             oid = tuple(oid)
             if isinstance(value, Null) or oid[:len(prefix)] != prefix:
                 return rows
             if oid <= cursor:
-                raise _PollError("bad response")
+                raise _PollError("bad response", "unexpected binding")
             cursor = oid
             rows[".".join(map(str, oid[len(prefix):]))] = value
             if len(rows) == SNMP_MAX_WALK_ROWS:
@@ -493,7 +523,8 @@ async def _walk_column(state, auth, transport, root):
     return rows
 
 
-def _poll_error(state, category):
+def _poll_error(state, category, detail=None):
+    state.last_error_detail = detail
     state.discard_engine()
     state.last_error = category
     return {"error": category}
@@ -540,9 +571,9 @@ async def fetch_snmp_metrics(state, host, port, credentials) -> dict:
         except TimeoutError:
             return _poll_error(state, "timeout")
         except _PollError as error:
-            return _poll_error(state, error.args[0])
-        except Exception:  # noqa: BLE001 - library exceptions can contain credentials
-            return _poll_error(state, "failed")
+            return _poll_error(state, error.category, error.detail)
+        except Exception as error:  # noqa: BLE001 - library exceptions can contain credentials
+            return _poll_error(state, "failed", type(error).__name__)
 
         if state._saw_report:
             # Let pysnmp finish its initial discovery exchange, then retire the
@@ -550,6 +581,7 @@ async def fetch_snmp_metrics(state, host, port, credentials) -> dict:
             state.discard_engine()
         state.last_good_sample = sample
         state.last_error = None
+        state.last_error_detail = None
         return result
 
 
@@ -574,7 +606,7 @@ async def _discover_engine_id(state, transport, username):
         if learned.done():
             return learned.result()
         indication, _, _, _ = probe.result()
-        raise _PollError(_indication_category(indication, "bad response"))
+        raise _indication_error(indication, "bad response")
     finally:
         learned.cancel()
         probe.cancel()
@@ -590,7 +622,7 @@ async def create_v3_keys(
     try:
         address, error = await _resolve_target(host, port, deadline)
         if error is not None:
-            return error
+            raise _PollError(error)
         async with asyncio.timeout_at(deadline):
             transport = _transport(address, port)
             engine_id = await _discover_engine_id(state, transport, username)
@@ -602,15 +634,25 @@ async def create_v3_keys(
             state._expected_engine_id = engine_id
             values = await _get(state, _auth_data(keys), transport, (_SYS_NAME,))
             if not _text(values.get(_SYS_NAME)):
-                return "no snmp data"
+                raise _PollError("no snmp data")
             return keys
     except TimeoutError:
-        return "timeout"
+        failure = _PollError("timeout")
     except _PollError as error:
-        return error.args[0]
+        failure = error
     except StatusInformation as error:
-        return _indication_category(error.get("errorIndication"), "failed")
-    except Exception:  # noqa: BLE001 - library exceptions can contain credentials
-        return "failed"
+        failure = _indication_error(error.get("errorIndication"), "failed")
+    except Exception as error:  # noqa: BLE001 - library exceptions can contain credentials
+        failure = _PollError("failed", type(error).__name__)
     finally:
         state.discard_engine()
+
+    log_login_check_failure(host, port, failure.category, failure.detail)
+    return failure.category
+
+
+def log_login_check_failure(host, port, category, detail=None):
+    """Write one login-check failure line; an invalid host is not echoed."""
+    shown = host if isinstance(host, str) and is_valid_host_string(host) else "(invalid host)"
+    suffix = f" ({detail})" if detail else ""
+    debug_log._debug_write(f"SNMP LOGIN CHECK {shown}:{port} → {category}{suffix}")
