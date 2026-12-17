@@ -616,9 +616,10 @@
           <div class="field">
             <label for="fSnmpProtocol">Authentication Protocol</label>
             <select id="fSnmpProtocol">
-              <option>SHA</option><option>SHA-224</option><option selected>SHA-256</option><option>SHA-384</option><option>SHA-512</option>
+              <option value="" disabled>Select a protocol</option><option>SHA</option><option>SHA-224</option><option>SHA-256</option><option>SHA-384</option><option>SHA-512</option>
             </select>
           </div>
+          <p class="hint" id="fSnmpProtocolHint">Must match the device.</p>
           <p class="hint" id="fSnmpEncryptionNote">Encryption: AES-128 (set the device's privacy protocol to AES)</p>
           <div class="field"><label for="fSnmpAuthPassword">SNMP Password</label><input type="password" id="fSnmpAuthPassword" autocomplete="new-password" /></div>
           <div id="fSnmpSamePasswordRow">
@@ -2589,7 +2590,7 @@ function resetSnmpLogin() {
   const saved = !deviceEditor.addressChanged && deviceEditor.savedLogin;
   const locked = saved && !$('fSnmpChange').checked;
   $('fSnmpUser').value = saved?.username || '';
-  $('fSnmpProtocol').value = saved?.auth_protocol || 'SHA-256';
+  $('fSnmpProtocol').value = saved?.auth_protocol || '';
   $('fSnmpSamePassword').checked = true;
   $('fSnmpAuthPassword').value = locked ? SAVED_PASSWORD_MASK : '';
   $('fSnmpPrivPassword').value = locked ? SAVED_PASSWORD_MASK : '';
@@ -2617,6 +2618,27 @@ function readSnmpLogin() {
   };
 }
 
+// The first SNMP login field that blocks saving, top to bottom, as the field
+// id and the message the editor shows; null when the login is complete.
+function snmpLoginProblem(login) {
+  const badLength = password => {
+    const length = [...password].length;
+    return length < 8 || length > 256;
+  };
+  if (!login.username) return {field: 'fSnmpUser', message: 'Enter the SNMP username.'};
+  if (!login.auth_protocol) return {field: 'fSnmpProtocol', message: 'Choose an authentication protocol that matches the device.'};
+  if (!login.auth_password) return {field: 'fSnmpAuthPassword', message: 'Enter the SNMP password.'};
+  if (badLength(login.auth_password)) return {field: 'fSnmpAuthPassword', message: 'The SNMP password must be 8 to 256 characters.'};
+  if (!login.priv_password) return {field: 'fSnmpPrivPassword', message: 'Enter the encryption password.'};
+  if (badLength(login.priv_password)) return {field: 'fSnmpPrivPassword', message: 'The encryption password must be 8 to 256 characters.'};
+  return null;
+}
+
+// Whether a save sends the typed SNMP login, which must then be complete.
+function snmpLoginEntered(mode, login) {
+  return mode.required || !!(login.username || login.auth_password || login.priv_password);
+}
+
 function validPort(port) {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
@@ -2642,12 +2664,8 @@ function deviceEditorPayload() {
   const mode = snmpLoginMode();
   if (snmpOn && !mode.locked) {
     const login = readSnmpLogin();
-    if (mode.required || login.username || login.auth_password || login.priv_password) {
-      const passwordValid = password => {
-        const length = [...password].length;
-        return length >= 8 && length <= 256;
-      };
-      if (!login.username || !passwordValid(login.auth_password) || !passwordValid(login.priv_password)) return null;
+    if (snmpLoginEntered(mode, login)) {
+      if (snmpLoginProblem(login)) return null;
       body.snmp_login = login;
     }
   }
@@ -2670,7 +2688,15 @@ function renderDeviceEditor() {
   const host = $('fHost').value.trim();
   const hostError = !host ? (editor.hostTouched ? 'Enter a host.' : '')
     : /\s/.test(host) ? 'The host cannot contain spaces.' : '';
+  // Stay quiet on a blank login, so the form does not open showing an error.
+  const login = readSnmpLogin();
+  const loginStarted = !!(login.username || login.auth_protocol || login.auth_password || login.priv_password);
+  const loginProblem = snmpOn && !mode.locked && loginStarted && snmpLoginEntered(mode, login)
+    ? snmpLoginProblem(login) : null;
   $('fHost').setAttribute('aria-invalid', !!hostError);
+  for (const field of ['fSnmpUser', 'fSnmpProtocol', 'fSnmpAuthPassword', 'fSnmpPrivPassword']) {
+    $(field).setAttribute('aria-invalid', loginProblem?.field === field);
+  }
   $('fPort').disabled = !$('fNodeExporter').checked;
   $('fSnmpSettings').hidden = !snmpOn;
   $('fSnmpRemoveNote').hidden = snmpOn || !editor.wasSnmpOn;
@@ -2685,7 +2711,7 @@ function renderDeviceEditor() {
   $('devCancel').disabled = editor.saving;
   $('devSave').disabled = editor.saving || CONFIG_READ_ONLY || !deviceEditorPayload();
   $('devSave').textContent = editor.saving ? 'Saving…' : 'Save & Close';
-  $('devErr').textContent = hostError || editor.error;
+  $('devErr').textContent = hostError || loginProblem?.message || editor.error;
 }
 
 function currentDeviceEditor(editor, id) {

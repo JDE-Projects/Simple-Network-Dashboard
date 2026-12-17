@@ -118,8 +118,9 @@ Open **Help > Check for updates** to check for a newer release. If one is availa
 2. Click **Add Device** and fill in **Name**, **Host**, and **SSH Username**.
    Under **Stats sources**, tick **Node Exporter** and set **Node Exporter Port**
    (default 9100) if needed. Tick **SNMP** to show **SNMP Port** (default 161), **SNMP Username**,
-   **Authentication Protocol**, and **SNMP Password**. **Use the same password for
-   encryption** is ticked by default. Untick it to enter a separate **Encryption
+   **Authentication Protocol**, and **SNMP Password**. **Authentication Protocol**
+   starts on **Select a protocol** and must match the device. Save stays off
+   until one is chosen. **Use the same password for encryption** is ticked by default. Untick it to enter a separate **Encryption
    Password**. Click **Save & Close**.
 3. Stats appear automatically: CPU, RAM, disk, temperature, and network rates.
 4. To manage a device via SSH, enter the password for that device and click **Connect**.

@@ -326,9 +326,12 @@ async def internal_server_error(request: Request, _error: Exception):
 
 
 @app.exception_handler(RequestValidationError)
-async def request_validation_error(request: Request, _error: RequestValidationError):
+async def request_validation_error(request: Request, error: RequestValidationError):
     """Reshape FastAPI's default validation-error body into the app's own shape."""
-    response = JSONResponse({"ok": False, "error": "The request was not valid."}, status_code=422)
+    message = "The request was not valid."
+    if any(tuple(item.get("loc", ()))[-2:] == ("snmp_login", "auth_protocol") for item in error.errors()):
+        message = "Choose an SNMP authentication protocol that matches the device."
+    response = JSONResponse({"ok": False, "error": message}, status_code=422)
     return _add_security_headers(response, request)
 
 
