@@ -243,6 +243,21 @@ def test_malformed_login_is_private(snmp_app, storage_path, key_mock, debug_line
     _no_secrets(response.text, *debug_lines, capsys.readouterr().out, caplog.text)
 
 
+@pytest.mark.parametrize("protocol", ["", "MD5", None])
+def test_missing_or_unknown_protocol_has_plain_error(snmp_app, storage_path, key_mock, protocol):
+    start, _ = snmp_app
+    login = {key: value for key, value in BODY.items() if key != "auth_protocol"}
+    if protocol is not None:
+        login["auth_protocol"] = protocol
+    with start() as client:
+        response = _save_login(client, login, **CUSTOM_SETTINGS)
+        assert response.status_code == 422
+        assert response.json() == {
+            "ok": False, "error": "Choose an SNMP authentication protocol that matches the device.",
+        }
+        assert not key_mock and not storage_path.exists()
+
+
 @pytest.mark.parametrize("storage_unavailable", [False, True])
 def test_rename_preserves_login_without_verification(snmp_app, storage_path, key_mock, storage_unavailable):
     start, _ = snmp_app

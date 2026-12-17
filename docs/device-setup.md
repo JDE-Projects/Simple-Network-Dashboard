@@ -22,7 +22,7 @@ The dashboard has these requirements:
 
 - SNMPv3 only. SNMPv1 and SNMPv2c are unsupported.
 - Authentication with SHA (SHA-1), SHA-224, SHA-256, SHA-384, or SHA-512.
-  SHA-256 is preselected in the dashboard.
+  The dashboard has no default: choose the protocol the device uses.
 - AES-128 privacy (encryption).
 
 ### Ubuntu and Raspberry Pi OS
