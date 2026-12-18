@@ -26,12 +26,20 @@ def clamp_size(cols, rows) -> tuple[int, int]:
 
 
 def build_command(raw_cmd: str, use_sudo: bool) -> tuple[str, str | None, str | None]:
-    """Build the optional all-or-nothing sudo wrapper for a command."""
+    """Build the command line sent over SSH.
+
+    Without sudo, a single-line command runs as typed in the account's
+    default shell, and a multiline script runs through bash. With sudo, the
+    whole command runs as root through `sudo bash -c`, behind an
+    all-or-nothing password check; a typed `sudo` is left as it is.
+    """
     if not use_sudo:
+        if "\n" in raw_cmd:
+            return "exec bash -c " + shlex.quote(raw_cmd), None, None
         return raw_cmd, None, None
     phrase = "SNDsudoprompt" + secrets.token_hex(16)
     mark = "SNDtermmark" + secrets.token_hex(16)
-    whole = raw_cmd if raw_cmd.startswith("sudo ") else "sudo bash -c " + shlex.quote(raw_cmd)
+    whole = "sudo bash -c " + shlex.quote(raw_cmd)
     command = (
         "set +x 2>/dev/null; sudo -S -p " + shlex.quote(phrase)
         + " -v || exit 97; printf '%s' " + shlex.quote(mark)

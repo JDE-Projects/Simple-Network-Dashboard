@@ -61,20 +61,66 @@ def test_gate_refuses_on_second_phrase_and_retains_after_mark_bytes():
     assert gate.feed(b"SNDtermmarkBafter").output == b"after"
 
 
-@pytest.mark.parametrize("raw", ["echo 'x'; echo y", "echo first\necho second", "a | b || c && d", "sudo echo 'x'; echo y"])
-def test_build_command_quotes_commands_without_sudo(raw):
+@pytest.mark.parametrize("raw", ["echo 'x'; echo y", "a | b || c && d", "sudo echo 'x'; echo y"])
+def test_build_command_leaves_single_line_commands_unchanged_without_sudo(raw):
     command, phrase, mark = build_command(raw, False)
     assert (command, phrase, mark) == (raw, None, None)
 
 
-@pytest.mark.parametrize("raw", ["echo 'x'; echo y", "echo first\necho second", "a | b || c && d"])
+@pytest.mark.parametrize("raw", ["echo first\necho second", "sudo a\nb", "bash -c '\n  echo \"x\"\n'"])
+def test_build_command_runs_multiline_scripts_through_bash_without_sudo(raw):
+    command, phrase, mark = build_command(raw, False)
+    assert (phrase, mark) == (None, None)
+    assert shlex.split(command) == ["exec", "bash", "-c", raw]
+
+
+@pytest.mark.parametrize("raw", ["echo 'x'; echo y", "echo first\necho second", "a | b || c && d",
+                                 "sudo echo 'x'; echo y", "sudo a\nb"])
 def test_sudo_wrapper_quotes_the_whole_command_as_one_unit(raw):
     command, phrase, mark = build_command(raw, True)
     assert shlex.split(shlex.split(command)[-1]) == ["sudo", "bash", "-c", raw]
-    typed = "sudo " + raw
-    command, phrase, mark = build_command(typed, True)
-    assert shlex.split(command)[-1] == typed
     assert command.startswith(f"set +x 2>/dev/null; sudo -S -p {phrase} -v || exit 97; printf '%s' {mark}; exec bash -c ")
+
+
+_needs_bash = pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None,
+                                 reason="requires a Unix bash")
+
+
+def _fake_sudo(tmp_path: Path) -> dict:
+    """A stand-in sudo that marks what it runs with SND_AS_ROOT=1."""
+    fake = tmp_path / "sudo"
+    fake.write_text("#!/bin/sh\n[ \"$1\" = -S ] && shift\n[ \"$1\" = -p ] && shift 2\n"
+                    "[ \"$1\" = -v ] && exit 0\nSND_AS_ROOT=1 exec \"$@\"\n")
+    fake.chmod(0o755)
+    return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SND_AS_ROOT": "0"}
+
+
+def _run(command: str, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, check=False)
+
+
+_SCRIPT = "echo one\n  echo \"two  spaced\"\nbash -c '\n  echo three\n'\nfalse_cmd_snd\necho \"root=$SND_AS_ROOT\""
+
+
+@_needs_bash
+@pytest.mark.parametrize("use_sudo", [False, True])
+def test_multiline_script_keeps_lines_quoting_and_reports_errors(tmp_path: Path, use_sudo):
+    env = _fake_sudo(tmp_path)
+    command, _phrase, mark = build_command(_SCRIPT, use_sudo)
+    result = _run(command, env)
+    out = result.stdout.replace(mark, "") if mark else result.stdout
+    assert out.splitlines() == ["one", "two  spaced", "three", f"root={int(use_sudo)}"]
+    assert "false_cmd_snd" in result.stderr and "not found" in result.stderr
+    assert result.returncode == 0
+    command, _phrase, _mark = build_command("echo a\nexit 3", use_sudo)
+    assert _run(command, env).returncode == 3
+
+
+@_needs_bash
+def test_ticked_command_starting_with_sudo_runs_every_part_as_root(tmp_path: Path):
+    env = _fake_sudo(tmp_path)
+    command, _phrase, mark = build_command("sudo echo \"a=$SND_AS_ROOT\"; echo \"b=$SND_AS_ROOT\"", True)
+    assert _run(command, env).stdout.replace(mark, "").splitlines() == ["a=1", "b=1"]
 
 
 def test_reader_announces_the_gate_before_reading_further_output():
