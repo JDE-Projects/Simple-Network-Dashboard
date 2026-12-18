@@ -419,7 +419,7 @@
   .checkrow input { accent-color: var(--accent); width: 14px; height: 14px; }
   .modal-actions { display: flex; gap: 9px; justify-content: flex-end; margin-top: 6px; }
   .modal-err { color: var(--red); font-size: 12px; min-height: 16px; margin-top: 3px; }
-  .cmd-preview { background: var(--bg); border: 1px solid var(--border-2); border-radius: var(--radius-sm); padding: 9px 11px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--text-dim); margin-bottom: 14px; word-break: break-all; }
+  .cmd-preview { background: var(--bg); border: 1px solid var(--border-2); border-radius: var(--radius-sm); padding: 9px 11px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--text-dim); margin-bottom: 14px; word-break: break-all; white-space: pre-wrap; max-height: 146px; overflow-y: auto; }
   .copy-list { display: flex; flex-direction: column; gap: 7px; margin-bottom: 14px; max-height: 260px; overflow-y: auto; padding: 2px; }
   .copy-item { display: flex; align-items: center; justify-content: space-between; gap: 9px; background: var(--panel-2); border: 1px solid var(--border-2); border-radius: var(--radius-sm); color: var(--text); padding: 9px 12px; cursor: pointer; text-align: left; transition: all 0.14s; }
   .copy-item:hover { border-color: var(--accent); transform: translateY(-1px); }
@@ -1379,12 +1379,14 @@ function renderCustomCmd(msgEl, entry) {
     return;
   }
   let shown = false;
+  const lineCount = entry.command.split(/\r\n?|\n/).length;
+  const hiddenLabel = entry.placeholder + (lineCount > 1 ? ` (${lineCount} lines)` : '');
   const label  = document.createElement('span');
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'reveal-toggle';
   function paint() {
-    label.textContent  = shown ? ('$ ' + entry.command + ' ') : ('$ ' + entry.placeholder + ' ');
+    label.textContent  = shown ? ('$ ' + entry.command + ' ') : ('$ ' + hiddenLabel + ' ');
     toggle.textContent = shown ? '(hide)' : '(click to reveal)';
     toggle.setAttribute('aria-expanded', String(shown));
     toggle.setAttribute('aria-label', shown ? 'Hide command' : 'Reveal command');
@@ -2184,7 +2186,7 @@ function buildCard(d) {
     <div class="ssh-actions">
       <div class="cmd-row">
         <textarea data-custom rows="1" placeholder="Custom command…" title="Enter runs · Shift+Enter adds a line"></textarea>
-        <label class="sudo-tog"><input type="checkbox" data-sudo />sudo</label>
+        <label class="sudo-tog" title="Runs the whole command as root, using your SSH password"><input type="checkbox" data-sudo />sudo</label>
       </div>
       <div class="cmd-hint">Enter runs · Shift+Enter adds a line</div>
       <div class="bottom-row">
@@ -2339,7 +2341,7 @@ function wireCard(card, d) {
     if (e) e.stopPropagation();
     const input = card.querySelector('[data-custom]');
     const sudo  = card.querySelector('[data-sudo]').checked;
-    const cmd   = input.value.trim();
+    const cmd   = input.value.replace(/\r\n?/g, '\n').trim();
     if (!cmd) return;
     ensureTab(id); setActiveTab(id);
     input.value = '';
@@ -2414,13 +2416,15 @@ function renderLibrary() {
   const grid = document.createElement('div');
   grid.className = 'cmd-grid';
   cmds.forEach((c, i) => {
+    const lines = c.command.split(/\r\n?|\n/);
+    const summary = lines[0] + (lines.length > 1 ? ` (${lines.length} lines)` : '');
     const card = document.createElement('div');
     card.className = 'cmd-card';
     card.innerHTML = `
       <div class="cc-top">
         <span class="cc-name">${esc(c.name)}</span>
       </div>
-      <div class="cc-cmd" title="${esc(c.command)}">${esc(c.command)}</div>
+      <div class="cc-cmd">${esc(summary)}</div>
       <div class="cc-foot">
         ${c.sudo    ? '<span class="cc-badge sudo">sudo</span>'    : ''}
         ${c.confirm ? '<span class="cc-badge confirm">confirm</span>' : ''}
@@ -2439,6 +2443,7 @@ function renderLibrary() {
           </button>
         </div>
       </div>`;
+    card.querySelector('.cc-cmd').title = c.command;
     card.querySelector('.edit').onclick    = ()  => openCmdEditor(d.id, i);
     card.querySelector('.copy').onclick    = ()  => openCopyPicker(d.id, i);
     card.querySelector('.del').onclick     = ()  => {
@@ -2588,7 +2593,7 @@ function closeSave() {
 $('saveSkip').onclick = closeSave;
 $('saveDo').onclick   = () => {
   if (!saveCtx) { closeSave(); return; }
-  const name = $('saveName').value.trim() || saveCtx.command.slice(0, 24);
+  const name = $('saveName').value.trim() || saveCtx.command.split('\n')[0].slice(0, 24);
   const d    = dev(saveCtx.deviceId);
   if (d) {
     if (!d.commands) d.commands = [];
