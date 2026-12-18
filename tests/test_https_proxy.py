@@ -946,6 +946,68 @@ main --yes
     assert "firewall rule may still be open" not in result.stdout
 
 
+_CADDY_REMOVAL_STUBS = r'''
+ufw() { [ "$1" = status ] && printf 'Status: inactive\n'; }
+resolve_caddy_removal_eligibility() { CADDY_REMOVAL_ELIGIBLE=true; }
+caddy_config_is_safe_to_remove() { :; }
+remove_snd_identities_if_verified() { echo snd-removed; SND_IDENTITIES_REMOVED=true; }
+'''
+
+
+def test_uninstall_keeps_snd_record_when_caddy_was_not_removed() -> None:
+    # The installation record is what shows this dashboard installed Caddy.
+    # Keeping it (and the snd account it describes) lets a rerun finish.
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+remove_dashboard_caddy() { CADDY_REMOVAL_STATUS=failed; echo "Error: purge failed"; return 1; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd-removed" not in result.stdout
+    assert "Retaining snd user and group because the Caddy removal did not finish." in result.stdout
+    assert "Simple Network Dashboard has been removed." in result.stdout
+    assert "sudo bash uninstall.sh --yes --remove-caddy" in result.stdout
+    assert "were removed." not in result.stdout
+
+
+def test_uninstall_removes_snd_and_fails_when_caddy_leftovers_remain() -> None:
+    # The package is gone, so a rerun could not recognise Caddy: the record is
+    # not kept, and the leftovers are for the administrator to remove.
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+remove_dashboard_caddy() { CADDY_REMOVAL_STATUS=incomplete; echo "Error: leftovers"; return 1; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd-removed" in result.stdout
+    assert "some of its files were left in place" in result.stdout
+    assert "Remove them by hand." in result.stdout
+    assert "uninstall.sh --yes --remove-caddy" not in result.stdout
+
+
+def test_uninstall_with_caddy_removed_exits_zero() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+remove_dashboard_caddy() { CADDY_REMOVAL_STATUS=removed; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "snd-removed" in result.stdout
+    assert "Caddy, its certificate store at /var/lib/caddy, and its caddy service account were removed." in result.stdout
+
+
 def test_uninstall_refuses_bare_dashboard_import() -> None:
     result = _run_uninstall(
         r'''

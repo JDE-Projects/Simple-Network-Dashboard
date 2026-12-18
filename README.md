@@ -202,6 +202,12 @@ owned Caddy configuration, and owned UFW rules. Shared Caddy configuration and
 its local certificate authority are preserved. Pass `--yes` for a
 non-interactive backup and uninstall.
 
+The installer and uninstaller wait up to 5 minutes when another package
+manager, such as Ubuntu's daily automatic update, is busy. If the uninstaller
+still cannot remove a Caddy the dashboard installed, it keeps the `snd`
+account and its installation record, says so, and exits with an error; run it
+again to finish removing Caddy.
+
 ## Security and privacy
 - The dashboard is protected by a single password stored only as an Argon2id
   hash. Traffic is encrypted with the locally issued HTTPS certificate.
