@@ -161,7 +161,7 @@ cat "$CALLS"
     )
 
     assert result.returncode == 0, result.stderr
-    assert "apt-get:purge -y caddy" in result.stdout
+    assert "apt-get:-o DPkg::Lock::Timeout=300 purge -y caddy" in result.stdout
     assert "apt-get:remove" not in result.stdout
     assert "autoremove" not in result.stdout
     assert "rm:-rf -- /var/lib/caddy" in result.stdout

@@ -380,7 +380,7 @@ def test_phase_two_uses_official_caddy_repository_and_https_output() -> None:
     assert "dl.cloudsmith.io/public/caddy/stable/debian.deb.txt" in installer
     assert "/usr/share/keyrings/caddy-stable-archive-keyring.gpg" in installer
     assert "/etc/apt/sources.list.d/caddy-stable.list" in installer
-    assert "apt-get install -y caddy" in installer
+    assert 'apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" install -y caddy' in installer
     assert 'echo "Open https://${HTTPS_HOST}:${HTTPS_PORT} in your browser."' in installer
     assert "reverse_proxy 127.0.0.1:${PORT}" in installer
     assert "tls internal" in installer
@@ -401,9 +401,10 @@ install_caddy_if_fresh
     )
 
     assert result.returncode == 0, result.stderr
-    assert "apt install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg" in result.stdout
+    assert "apt -o DPkg::Lock::Timeout=300 install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg" in result.stdout
     assert "stable/debian.deb.txt" in result.stdout
-    assert "apt install -y caddy" in result.stdout
+    assert "apt -o DPkg::Lock::Timeout=300 update" in result.stdout
+    assert "apt -o DPkg::Lock::Timeout=300 install -y caddy" in result.stdout
 
 
 def test_fresh_caddy_install_rejects_incompatible_post_install_state() -> None:
@@ -438,7 +439,7 @@ if install_caddy_if_fresh; then exit 10; fi
     assert result.returncode == 0, result.stderr
     assert "download-failed" in result.stdout
     assert "unexpected-gpg" not in result.stdout
-    assert "apt install -y caddy" not in result.stdout
+    assert "apt -o DPkg::Lock::Timeout=300 install -y caddy" not in result.stdout
 
 
 def test_fresh_caddy_install_replaces_stock_welcome_site() -> None:
@@ -723,7 +724,7 @@ def test_uninstall_removes_only_owned_caddy_and_ufw_integration() -> None:
     # The dashboard-owned proxy import is removed here; a dashboard-installed
     # Caddy package is purged, never plain-removed (which leaves its services
     # masked and blocks a later install).
-    assert "apt-get purge -y caddy" in uninstaller
+    assert 'apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" purge -y caddy' in uninstaller
     assert "apt-get remove" not in uninstaller
     assert 'CADDY_HOME="/var/lib/caddy"' in uninstaller
 

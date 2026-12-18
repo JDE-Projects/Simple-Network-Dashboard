@@ -17,6 +17,9 @@ CADDY_HOME="/var/lib/caddy"
 CADDY_APT_SOURCE="/etc/apt/sources.list.d/caddy-stable.list"
 CADDY_APT_KEYRING="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
 CADDY_CONFIG_DIR="/etc/caddy"
+# How long apt-get waits for another package manager (such as Ubuntu's daily
+# automatic update) to release its lock before giving up, in seconds.
+APT_LOCK_WAIT_SECONDS=300
 
 is_owned_caddy_app_config() {
     local metadata
@@ -265,7 +268,7 @@ remove_dashboard_caddy() {
     # mail spool; that one harmless notice is filtered out. apt relays package
     # script output through a pseudo-terminal, so the line ends in a carriage
     # return.
-    apt-get purge -y caddy 2>&1 \
+    apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" purge -y caddy 2>&1 \
         | { grep -v -E '^userdel: caddy mail spool \(.*\) not found[[:space:]]*$' || true; }
     purge_status=${PIPESTATUS[0]}
     if [ "$purge_status" -ne 0 ]; then

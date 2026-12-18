@@ -29,6 +29,9 @@ CADDY_APP_MARKER="# Simple Network Dashboard managed proxy v1"
 CADDY_IMPORT_COMMENT="# Simple Network Dashboard managed Caddy import"
 CADDY_GLOBAL_MARKER="# Simple Network Dashboard managed global options v1"
 HTTPS_DISABLE_REDIRECTS=false
+# How long apt-get waits for another package manager (such as Ubuntu's daily
+# automatic update) to release its lock before giving up, in seconds.
+APT_LOCK_WAIT_SECONDS=300
 CADDY_HOME="/var/lib/caddy"
 CADDY_DATA_HOME="${CADDY_HOME}/.local/share"
 CADDY_ROOT_CERT="${CADDY_DATA_HOME}/caddy/pki/authorities/local/root.crt"
@@ -396,6 +399,36 @@ preflight_https() {
     fi
 }
 
+# apt-get update ignores DPkg::Lock::Timeout: while another refresh holds the
+# package-list lock (such as Ubuntu's daily one), it fails at once. Retry while
+# a lock is the reason, up to APT_LOCK_WAIT_SECONDS. Any other failure stops at
+# once. Messages are read in the C locale so the lock error is recognised in
+# any language.
+apt_get_update_waiting() {
+    local output status waited=0
+
+    output=$(mktemp) || return 1
+    while true; do
+        LC_ALL=C apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" update 2>&1 | tee -- "$output"
+        status=${PIPESTATUS[0]}
+        if [ "$status" -eq 0 ]; then
+            rm -f -- "$output"
+            return 0
+        fi
+        if ! grep -q '^E: Could not get lock ' -- "$output" \
+            || [ "$waited" -ge "$APT_LOCK_WAIT_SECONDS" ]; then
+            rm -f -- "$output"
+            if [ "$waited" -gt 0 ]; then
+                echo "Error: the package lists could not be refreshed after waiting ${waited} seconds for another package manager."
+            fi
+            return "$status"
+        fi
+        echo "Another package manager is refreshing the package lists. Waiting for it to finish (${waited} of ${APT_LOCK_WAIT_SECONDS} seconds)..."
+        sleep 5
+        waited=$((waited + 5))
+    done
+}
+
 install_caddy_if_fresh() {
     local caddy_key caddy_list base_caddyfile
 
@@ -407,7 +440,7 @@ install_caddy_if_fresh() {
         return 1
     fi
 
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg || return 1
+    apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg || return 1
     if ! command -v curl &>/dev/null || ! command -v gpg &>/dev/null; then
         echo "Error: Caddy prerequisites did not install curl and gpg."
         return 1
@@ -421,8 +454,8 @@ install_caddy_if_fresh() {
     install -m 0644 -- "$caddy_list" /etc/apt/sources.list.d/caddy-stable.list || return 1
     chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg || return 1
     chmod o+r /etc/apt/sources.list.d/caddy-stable.list || return 1
-    apt-get update || return 1
-    apt-get install -y caddy || return 1
+    apt_get_update_waiting || return 1
+    apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" install -y caddy || return 1
 
     if ! inspect_caddy_state || [ "$CADDY_STATE" != "compatible" ]; then
         echo "Error: installed Caddy is not a compatible Caddyfile-managed systemd service."

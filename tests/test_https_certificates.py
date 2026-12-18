@@ -235,5 +235,5 @@ def test_uninstall_purges_dashboard_installed_caddy() -> None:
     assert "Caddy package and persistent CA storage" in uninstaller
     # A dashboard-installed Caddy is purged, never plain-removed, so its masked
     # services do not block a later install.
-    assert "apt-get purge -y caddy" in uninstaller
+    assert 'apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" purge -y caddy' in uninstaller
     assert "apt-get remove" not in uninstaller
