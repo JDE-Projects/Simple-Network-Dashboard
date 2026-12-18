@@ -161,7 +161,7 @@ cat "$CALLS"
     )
 
     assert result.returncode == 0, result.stderr
-    assert "apt-get:purge -y caddy" in result.stdout
+    assert "apt-get:-o DPkg::Lock::Timeout=300 purge -y caddy" in result.stdout
     assert "apt-get:remove" not in result.stdout
     assert "autoremove" not in result.stdout
     assert "rm:-rf -- /var/lib/caddy" in result.stdout
@@ -171,8 +171,10 @@ cat "$CALLS"
     assert "Caddy, its certificate store, and its caddy service account were removed." in result.stdout
 
 
-@pytest.mark.parametrize("failure", ["remove", "home"])
-def test_caddy_removal_failure_is_loud_and_never_claims_success(failure: str) -> None:
+# "failed": the package was not removed, so a rerun can still finish the job.
+# "incomplete": the package was removed but a leftover could not be deleted.
+@pytest.mark.parametrize(("failure", "status"), [("remove", "failed"), ("home", "incomplete")])
+def test_caddy_removal_failure_is_loud_and_never_claims_success(failure: str, status: str) -> None:
     result = _run_shell(
         f"""
 apt-get() {{ [ '{failure}' = remove ] && return 1; return 0; }}
@@ -197,7 +199,7 @@ printf 'status=%s\\n' "$CADDY_REMOVAL_STATUS"
     assert result.returncode == 0, result.stderr
     assert "Error: Caddy cleanup incomplete:" in result.stdout
     assert "were removed." not in result.stdout
-    assert result.stdout.endswith("status=failed\n")
+    assert result.stdout.endswith(f"status={status}\n")
 
 
 def test_caddy_purge_hides_only_the_mail_spool_notice() -> None:

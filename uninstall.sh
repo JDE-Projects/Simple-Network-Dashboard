@@ -17,6 +17,9 @@ CADDY_HOME="/var/lib/caddy"
 CADDY_APT_SOURCE="/etc/apt/sources.list.d/caddy-stable.list"
 CADDY_APT_KEYRING="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
 CADDY_CONFIG_DIR="/etc/caddy"
+# How long apt-get waits for another package manager (such as Ubuntu's daily
+# automatic update) to release its lock before giving up, in seconds.
+APT_LOCK_WAIT_SECONDS=300
 
 is_owned_caddy_app_config() {
     local metadata
@@ -265,7 +268,7 @@ remove_dashboard_caddy() {
     # mail spool; that one harmless notice is filtered out. apt relays package
     # script output through a pseudo-terminal, so the line ends in a carriage
     # return.
-    apt-get purge -y caddy 2>&1 \
+    apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT_SECONDS" purge -y caddy 2>&1 \
         | { grep -v -E '^userdel: caddy mail spool \(.*\) not found[[:space:]]*$' || true; }
     purge_status=${PIPESTATUS[0]}
     if [ "$purge_status" -ne 0 ]; then
@@ -285,6 +288,9 @@ remove_dashboard_caddy() {
     fi
 
     if [ -n "$failures" ]; then
+        # The package is gone, so a rerun has no Caddy to recognise; the error
+        # names what is left for the administrator to remove.
+        CADDY_REMOVAL_STATUS=incomplete
         echo "Error: Caddy cleanup incomplete: the Caddy package was removed, but these were left in place: ${failures}."
         return 1
     fi
@@ -754,8 +760,15 @@ if [ "$CADDY_REMOVAL_ELIGIBLE" = true ] && [ "$CADDY_INTENT" = remove ]; then
     fi
 fi
 
-# Re-check ownership at the point of account deletion, after prompts and removal.
-if ! remove_snd_identities_if_verified; then
+# A failed Caddy removal keeps the snd account and the installation record:
+# the record is what shows this dashboard installed Caddy, so running the
+# uninstaller again can finish the removal. Otherwise, re-check ownership at
+# the point of account deletion, after prompts and removal.
+SND_IDENTITIES_REMOVED=false
+if [ "$CADDY_REMOVAL_STATUS" = failed ]; then
+    RETAIN_SND_REASON="the Caddy removal did not finish"
+    echo "Retaining snd user and group because ${RETAIN_SND_REASON}."
+elif ! remove_snd_identities_if_verified; then
     echo ""
     echo "Application files were removed, but snd account cleanup was incomplete."
     exit 1
@@ -781,7 +794,14 @@ case "$CADDY_REMOVAL_STATUS" in
         fi
         ;;
     failed)
-        echo "Caddy cleanup did not finish. Some Caddy files may remain; see the error above."
+        echo "Caddy was not removed; see the error above. The snd account and the installation"
+        echo "record were kept, so the uninstaller can finish removing Caddy. If another"
+        echo "package manager was running, wait for it to finish. Then run the uninstaller again:"
+        echo "  sudo bash uninstall.sh --yes --remove-caddy"
+        ;;
+    incomplete)
+        echo "Caddy was removed, but some of its files were left in place; see the error above."
+        echo "Remove them by hand."
         ;;
 esac
 echo ""
@@ -796,7 +816,8 @@ if [ -n "$BACKUP_DIR" ]; then
     echo ""
     echo "Config backup: $BACKUP_DIR"
 fi
-if [ "$UFW_CLEANUP_FAILED" = true ]; then
+if [ "$UFW_CLEANUP_FAILED" = true ] || [ "$CADDY_REMOVAL_STATUS" = failed ] \
+    || [ "$CADDY_REMOVAL_STATUS" = incomplete ]; then
     exit 1
 fi
 }
