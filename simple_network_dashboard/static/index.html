@@ -252,15 +252,19 @@
   /* SSH-connected actions */
   .ssh-actions { display: none; margin-top: 11px; flex-direction: column; gap: 9px; }
   .card.ssh-on .ssh-actions { display: flex; }
-  .cmd-row { display: flex; gap: 7px; align-items: stretch; }
-  .cmd-row input[type=text] { flex: 1; background: var(--bg); border: 1px solid var(--border-2); border-radius: var(--radius-sm); color: var(--text); padding: 8px 11px; font-family: 'JetBrains Mono', monospace; font-size: 12px; min-width: 0; }
-  .cmd-row input[type=text]:focus { outline: none; border-color: var(--accent); }
-  .sudo-tog { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-dim); cursor: pointer; user-select: none; border: 1px solid var(--border-2); border-radius: var(--radius-sm); padding: 0 9px; white-space: nowrap; }
+  .cmd-row { display: flex; gap: 7px; align-items: flex-start; }
+  .cmd-row textarea[data-custom] { flex: 1; background: var(--bg); border: 1px solid var(--border-2); border-radius: var(--radius-sm); color: var(--text); padding: 8px 11px; font-family: 'JetBrains Mono', monospace; font-size: 12px; min-width: 0; line-height: 16px; min-height: 34px; max-height: 146px; resize: none; overflow-y: hidden; }
+  .cmd-row textarea[data-custom]:focus { outline: none; border-color: var(--accent); }
+  .sudo-tog { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-dim); cursor: pointer; user-select: none; border: 1px solid var(--border-2); border-radius: var(--radius-sm); padding: 0 9px; white-space: nowrap; height: 34px; }
   .sudo-tog input { accent-color: var(--accent); width: 13px; height: 13px; }
   .bottom-row { display: flex; gap: 7px; align-items: stretch; }
   .bottom-row [data-disconnect] { margin-left: auto; }
   .bottom-row [data-run], .bottom-row .stop-btn { min-width: 64px; justify-content: center; }
   .stop-btn { display: none; }
+
+  /* The hint's line is always reserved so the Run button never moves when focus leaves the box. */
+  .cmd-hint { color: var(--text-faint); font-size: 10.5px; white-space: normal; visibility: hidden; }
+  .cmd-row:has(textarea[data-custom]:focus) + .cmd-hint { visibility: visible; }
 
   /* ---- stats panel ---- */
   .stats-panel { grid-area: stats; }
@@ -2113,7 +2117,7 @@ function handleSSHStatus(id, state) {
 function cardRunning(card, running) {
   const stop  = card.querySelector('.stop-btn');
   const run   = card.querySelector('[data-run]');
-  const ctrls = card.querySelectorAll('.ssh-actions .btn:not(.stop-btn), .ssh-actions input');
+  const ctrls = card.querySelectorAll('.ssh-actions .btn:not(.stop-btn), .ssh-actions input, .ssh-actions textarea[data-custom]');
   ctrls.forEach(b => { b.disabled = running; });
   if (run)  run.style.display  = running ? 'none' : 'inline-flex';
   if (stop) stop.style.display = running ? 'inline-flex' : 'none';
@@ -2179,9 +2183,10 @@ function buildCard(d) {
     <div class="in-use-msg" data-inuse>In use by another session.</div>
     <div class="ssh-actions">
       <div class="cmd-row">
-        <input type="text" data-custom placeholder="Custom command…" />
+        <textarea data-custom rows="1" placeholder="Custom command…" title="Enter runs · Shift+Enter adds a line"></textarea>
         <label class="sudo-tog"><input type="checkbox" data-sudo />sudo</label>
       </div>
+      <div class="cmd-hint">Enter runs · Shift+Enter adds a line</div>
       <div class="bottom-row">
         <button class="btn tiny" data-run>Run</button>
         <button class="btn danger tiny stop-btn" data-cancel>Stop</button>
@@ -2307,6 +2312,29 @@ function wireCard(card, d) {
     }, 'Disconnect', 'Cancel');
   };
 
+  const custom = card.querySelector('[data-custom]');
+  const resizeCustom = () => {
+    if (!custom.offsetWidth) return;
+    custom.style.height = 'auto';
+    custom.style.overflowY = 'hidden';
+    custom.style.height = `${custom.scrollHeight + custom.offsetHeight - custom.clientHeight}px`;
+    custom.style.overflowY = custom.scrollHeight > custom.clientHeight ? 'auto' : 'hidden';
+  };
+  custom.addEventListener('input', resizeCustom);
+
+  // Refit wrapped lines on width changes and when the command row reappears.
+  let customWidth = 0;
+  const commandObserver = new ResizeObserver(() => {
+    if (!card.isConnected) {
+      commandObserver.disconnect();
+      return;
+    }
+    const width = custom.offsetWidth;
+    if (width && width !== customWidth) requestAnimationFrame(resizeCustom);
+    customWidth = width;
+  });
+  commandObserver.observe(custom, {box: 'border-box'});
+
   const runCustom = async e => {
     if (e) e.stopPropagation();
     const input = card.querySelector('[data-custom]');
@@ -2315,6 +2343,7 @@ function wireCard(card, d) {
     if (!cmd) return;
     ensureTab(id); setActiveTab(id);
     input.value = '';
+    resizeCustom();
     // Tag this command with a unique id and remember the typed text under that
     // tag before sending, so the echoed console line can be matched to it
     // regardless of ordering or timing. If the server refuses the command
@@ -2336,11 +2365,17 @@ function wireCard(card, d) {
       finishPendingCustomSave(pendingSave);
       if (r && r.error) addLine(id, r.error, 'err');
       input.value = cmd; // restore the typed command so it can be corrected and retried
+      resizeCustom();
       maybeOfferSave(id, cmd, sudo);
     }
   };
   card.querySelector('[data-run]').onclick = runCustom;
-  card.querySelector('[data-custom]').addEventListener('keydown', e => { if (e.key === 'Enter') runCustom(e); });
+  custom.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      runCustom(e);
+    }
+  });
 }
 
 function selectDevice(id) {
