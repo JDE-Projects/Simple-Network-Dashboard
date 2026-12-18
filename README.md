@@ -124,15 +124,36 @@ Open **Help > Check for updates** to check for a newer release. If one is availa
    Password**. Click **Save & Close**.
 3. Stats appear automatically: CPU, RAM, disk, temperature, and network rates.
 4. To manage a device via SSH, enter the password for that device and click **Connect**.
-5. Use the **Command Library** to save and reuse commands per device. All
+5. To run a one-off command, type it in the **Custom command** box on the
+   device card. **Enter** runs it. **Shift+Enter** adds a line, so you can
+   type or paste a multiline script, and its line breaks and indentation are
+   kept.
+   - A single-line command runs in the SSH account's own shell. A multiline
+     script runs through bash. As in a terminal, a failing line does not stop
+     the script, and the exit code shown is the last line's. Put `set -e` on
+     the first line to stop at the first error.
+   - Tick **sudo** to run the whole command as root, using your SSH password.
+     If the password is refused, nothing runs. With **sudo** ticked, `~` and
+     `$USER` mean root's home folder and name, including in a command you
+     typed starting with `sudo`.
+   - With **sudo** unticked, a `sudo` you type works as in a terminal. Where
+     the device asks no sudo password (the usual Raspberry Pi OS setup), it
+     just runs. Otherwise sudo asks for the password in the live terminal;
+     type it there. What you type at that prompt is hidden on screen and is
+     not written to the console export or the debug log.
+   - In the console, a command shows as **Custom Command** until you click
+     to reveal it. A multiline one adds its line count, for example
+     **Custom Command (12 lines)**.
+6. Use the **Command Library** to save and reuse commands per device. A
+   multiline command shows its first line and its line count. All
    devices and saved commands together are limited to 1 MB; a save that would
    go past it is refused with a message. If the service log reports the saved
    configuration is over the limit, remove saved commands or devices until it
    is back under.
-6. Choose **File > Restart Dashboard…** and confirm to restart the dashboard
+7. Choose **File > Restart Dashboard…** and confirm to restart the dashboard
    service. This disconnects every SSH session on every browser. The page
    reconnects on its own, and you stay signed in.
-7. Choose **File > Log Off…** and confirm to end your session on that browser.
+8. Choose **File > Log Off…** and confirm to end your session on that browser.
    Logging off disconnects your SSH sessions and clears the console output
    on screen. Use **Export** first to keep it. The current tab returns to
    sign-in, and the browser's other dashboard tabs stop receiving updates within
