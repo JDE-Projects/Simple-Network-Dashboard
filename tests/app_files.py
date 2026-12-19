@@ -14,14 +14,13 @@ ENTRY_POINTS = ("__main__.py", "auth.py")
 LOOSE_RUNTIME_FILES = ("snd-reset-password", "requirements.txt", "uninstall.sh")
 
 _FUNCTION = re.compile(r"^copy_application_files\(\) \{\n(.*?)^\}", re.MULTILINE | re.DOTALL)
-_APP_DESTINATION = "$APP_DIR/"
 _STAGING_DESTINATION = "$staged_package"
 
 
 def parse_copy_lines(installer_text: str) -> tuple[list[str], list[str]]:
     """Validate the README copy and return the loose files and package copy.
 
-    The parser accepts only ``cp`` commands with exact source names and
+    The parser accepts only ``cp`` and ``install`` commands with exact source names and
     destinations, written either plainly or as ``if ! cp ...; then``.
     Unsupported shell forms fail rather than being guessed.
     """
@@ -34,22 +33,25 @@ def parse_copy_lines(installer_text: str) -> tuple[list[str], list[str]]:
     copy_lines = []
     for line in body.splitlines():
         tokens = shlex.split(line, comments=True)
-        if tokens[:3] == ["if", "!", "cp"]:
-            assert tokens[-1] == "then" and tokens[-2].endswith(";"), f"unsupported guarded cp line: {line.strip()}"
+        if tokens[:3] in (["if", "!", "cp"], ["if", "!", "install"]):
+            assert tokens[-1] == "then" and tokens[-2].endswith(";"), f"unsupported guarded copy line: {line.strip()}"
             tokens = tokens[2:-1]
             tokens[-1] = tokens[-1].removesuffix(";")
-        if tokens and tokens[0] == "cp":
+        if tokens and tokens[0] in ("cp", "install"):
             copy_lines.append(tokens)
-    loose_line = next((line for line in copy_lines if line[-1] == _APP_DESTINATION), None)
+    loose_lines = [line for line in copy_lines if line[0] == "install"]
     package_line = next((line for line in copy_lines if line[-1] == _STAGING_DESTINATION), None)
-    assert loose_line and package_line, "copy_application_files must copy loose runtime files and the package folder"
-    assert sum(line[-1] == _APP_DESTINATION for line in copy_lines) == 1, "copy_application_files must have one loose-file copy to APP_DIR"
+    assert loose_lines and package_line, "copy_application_files must copy loose runtime files and the package folder"
+    expected_loose = [
+        ["install", "-o", "root", "-g", "root", "-m", mode, name, f"$APP_DIR/{name}"]
+        for name, mode in zip(LOOSE_RUNTIME_FILES, ("0755", "0644", "0755"), strict=True)
+    ]
+    assert loose_lines == expected_loose, "loose runtime installs must match the installed files, ownership, and modes"
     assert sum(line[-1] == _STAGING_DESTINATION for line in copy_lines) == 1, "copy_application_files must have one staged package copy"
-    assert loose_line[1:-1] == list(LOOSE_RUNTIME_FILES), "loose runtime copy line does not match the installed runtime files"
     assert package_line[1:-1] == ["-R", "--no-preserve=ownership", PACKAGE], "package copy line must use cp -R --no-preserve=ownership"
     readme_line = ["cp", "--no-preserve=ownership", "README.txt", f"{_STAGING_DESTINATION}/README.txt"]
-    assert copy_lines == [loose_line, package_line, readme_line], "expected only the loose-file, package, and staged README copies in order"
-    return loose_line[1:-1], package_line[1:-1]
+    assert copy_lines == [*loose_lines, package_line, readme_line], "expected only the loose-file, package, and staged README copies in order"
+    return [line[-2] for line in loose_lines], package_line[1:-1]
 
 
 def installer_copy_list() -> list[str]:

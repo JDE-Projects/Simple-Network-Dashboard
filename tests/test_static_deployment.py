@@ -40,7 +40,7 @@ def _run_install(body: str) -> subprocess.CompletedProcess[str]:
     if BASH is None:
         pytest.skip("Bash is required to exercise the installer copy contract")
     return subprocess.run(
-        [BASH, "--noprofile", "--norc", "-c", f"source ./install.sh\n{body}"],
+        [BASH, "--noprofile", "--norc", "-c", f"source ./install.sh\ninstall() {{ shift 4; command install \"$@\"; }}\n{body}"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -239,7 +239,7 @@ PUBLIC_ORIGIN=https://dash.lan
 DASHBOARD_WAS_ACTIVE=true
 READY_TIMEOUT_SECONDS=1
 READY_POLL_SECONDS=0
-PIP_RC=0
+export PIP_RC=0
 AUTH_RC=0
 READY_RESULTS="0"
 ROLLBACK="$APP_DIR.rollback"
@@ -263,14 +263,12 @@ mkdir() {
   command mkdir "$@"
 }
 systemctl() { printf 'systemctl %s\n' "$*" >> "$tmp/systemctl.log"; return 0; }
-sudo() {
-  shift 2
-  case "$1" in
-    */venv/bin/pip) echo pip >> "$tmp/pip.log"; return "$PIP_RC" ;;
-    *) "$@" ;;
-  esac
+python3() {
+  command mkdir -p "$3/bin" && printf new-venv > "$3/marker" || return 1
+  printf '#!/bin/bash\nexit "$PIP_RC"\n' > "$3/bin/pip"
+  printf '#!/bin/bash\nexit 0\n' > "$3/bin/python"
+  command chmod +x "$3/bin/pip" "$3/bin/python"
 }
-python3() { command mkdir -p "$3/bin" && printf new-venv > "$3/marker"; }
 initialize_authentication() { return "$AUTH_RC"; }
 install_reset_command() { cp "$APP_DIR/snd-reset-password" "$RESET_COMMAND"; }
 wait_for_dashboard_ready() {
@@ -774,15 +772,12 @@ def _serve(status: int, location: str | None = None) -> http.server.ThreadingHTT
 def test_readiness_probe_accepts_only_a_direct_200(
     tmp_path: Path, status: int, location: str | None, expected: int
 ) -> None:
-    launcher = tmp_path / "app" / "venv" / "bin" / "python"
-    launcher.parent.mkdir(parents=True)
-    launcher.write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8")
-    launcher.chmod(0o755)
     server = _serve(status, location)
     try:
         port = server.server_address[1]
         result = _run_install(
             f'APP_DIR="{tmp_path / "app"}"\n'
+            f'python3() {{ "{Path(sys.executable).as_posix()}" "$@"; }}\n'
             "READY_REQUEST_TIMEOUT_SECONDS=2\n"
             f"if dashboard_probe {port}; then echo accepted; else echo rejected; fi\n"
         )
@@ -1022,8 +1017,9 @@ def test_main_flow_restores_previous_version_when_a_step_fails() -> None:
 
     for command, error in (
         ("copy_application_files", "Error: application files could not be copied."),
-        ('sudo -u snd python3 -m venv "$APP_DIR/venv"', "Error: the Python virtual environment could not be created."),
-        ('sudo -u snd "$APP_DIR/venv/bin/pip" install', "Error: the dashboard's Python packages could not be installed."),
+        ('python3 -m venv "$APP_DIR/venv"', "Error: the Python virtual environment could not be created."),
+        ('"$APP_DIR/venv/bin/pip" install', "Error: the dashboard's Python packages could not be installed."),
+        ('"$APP_DIR/venv/bin/python" -m compileall', "Error: the dashboard's Python package could not be precompiled."),
         ("initialize_authentication", None),
         ("install_reset_command", "Error: dashboard password-reset command installation failed."),
         ("write_service_unit", "Error: the systemd service file could not be written."),

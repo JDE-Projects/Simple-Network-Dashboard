@@ -443,14 +443,15 @@ remove_snd_identities_if_verified() {
         return 0
     fi
 
-    # No -r: the account was created with --no-create-home. userdel keeps the
-    # snd group while the invoking administrator is still a member and says so;
-    # groupdel removes it next, so that one notice is filtered out.
+    # No -r: the account was created with --no-create-home. userdel removes the
+    # snd group with the user when it has no other members. While another user
+    # is still a member, userdel keeps the group and says so; groupdel removes
+    # it next, so that one notice is filtered out.
     if ! userdel snd 2> >(grep -v -F 'not removed because it has other members' >&2); then
         echo "Error: could not remove the verified snd user; the installation record was retained."
         return 1
     fi
-    if ! groupdel snd; then
+    if getent group snd >/dev/null && ! groupdel snd; then
         echo "Error: snd user was removed but the snd group remains; the installation record was retained."
         return 1
     fi
@@ -485,9 +486,13 @@ backup_private_config_file() {
     local source_file="$1"
     local backup_file="$BACKUP_DIR/${source_file##*/}"
 
+    if ! is_private_config_file "$source_file"; then
+        echo "Error: private configuration is not a regular file: $source_file"
+        return 1
+    fi
     # The subshell's restrictive umask keeps the root-created copy private
     # until ownership is transferred to the sudo user below.
-    if ! (umask 077; cp --no-dereference -- "$source_file" "$backup_file"); then
+    if ! (umask 077; runuser -u snd -- cat -- "$source_file" > "$backup_file"); then
         echo "Error: could not copy private configuration: $source_file"
         return 1
     fi

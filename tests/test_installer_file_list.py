@@ -32,20 +32,18 @@ def test_installer_copy_list_names_existing_files():
     assert not absent, f"install.sh copies files that do not exist: {absent}"
 
 
-def _installer(copy_body: str) -> str:
-    return f'copy_application_files() {{\n{copy_body}\n}}\n'
-
-
-@pytest.mark.parametrize("copy_body", [
-    '    cp snd-reset-password \\\n+        requirements.txt "$APP_DIR/"\n    cp -R --no-preserve=ownership simple_network_dashboard "$APP_DIR/"',
-    '    cp snd-reset-password $EXTRA "$APP_DIR/"\n    cp -R --no-preserve=ownership simple_network_dashboard "$APP_DIR/"',
-    '    cp snd-reset-password requirements.txt "$APP_DIR/"\n    cp -R simple_network_dashboard "$APP_DIR/"',
-    '    cp snd-reset-password requirements.txt "$APP_DIR/"\n    cp -R --no-preserve=ownership simple_network_dashboard "$OTHER/"',
-    '    cp snd-reset-password requirements.txt "$APP_DIR/"\n    cp -R --no-preserve=ownership simple_network_dashboard "$staged_package"\n    cp unexpected "$APP_DIR/"',
+@pytest.mark.parametrize("original, replacement", [
+    ('-m 0755 snd-reset-password', '-m 0755 \\\n        snd-reset-password'),
+    ('-m 0755 snd-reset-password', '-m 0755 $EXTRA'),
+    ('cp -R --no-preserve=ownership', 'cp -R'),
+    ('simple_network_dashboard "$staged_package"', 'simple_network_dashboard "$OTHER/"'),
+    ('    if [ -e README.txt ]; then', '    cp unexpected "$APP_DIR/"\n    if [ -e README.txt ]; then'),
 ])
-def test_parser_refuses_forms_it_cannot_read(copy_body):
+def test_parser_refuses_forms_it_cannot_read(original, replacement):
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert original in installer
     with pytest.raises(AssertionError):
-        parse_copy_lines(_installer(copy_body))
+        parse_copy_lines(installer.replace(original, replacement))
 
 
 @pytest.mark.parametrize("replacement", [
@@ -77,7 +75,7 @@ def test_installer_copies_readme_or_warns_when_absent(tmp_path, include_readme):
     # Exercise the real copy and swap without requiring the Linux service account.
     result = subprocess.run(
         [BASH, "--noprofile", "--norc", "-c", 'source "$1"; APP_DIR="$PWD/app"; '
-         'mkdir "$APP_DIR"; chown() { :; }; copy_application_files',
+         'mkdir "$APP_DIR"; chown() { :; }; install() { shift 4; command install "$@"; }; copy_application_files',
          "bash", (ROOT / "install.sh").as_posix()],
         cwd=tmp_path,
         capture_output=True,

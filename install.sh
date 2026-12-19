@@ -1011,8 +1011,8 @@ start_dashboard_backend() {
     fi
 }
 
-export_caddy_root_certificate() {
-    local staged_cert checksum root_metadata
+export_caddy_root_certificate() (
+    local staging_dir staged_cert checksum root_metadata data_device parent_device
 
     if ! command -v openssl &>/dev/null || ! command -v sha256sum &>/dev/null; then
         echo "Error: OpenSSL and sha256sum are required to validate and export Caddy's public root certificate."
@@ -1031,28 +1031,35 @@ export_caddy_root_certificate() {
         echo "Error: dashboard root certificate destination is unsafe: $DASHBOARD_ROOT_CERT"
         return 1
     fi
-    staged_cert=$(mktemp "${DATA_DIR}/.caddy-root-ca.XXXXXX") || return 1
+    data_device=$(stat -c '%d' "$DATA_DIR") || return 1
+    parent_device=$(stat -c '%d' "${DATA_DIR%/*}") || return 1
+    if [ "$data_device" != "$parent_device" ]; then
+        echo "Error: certificate staging and data directory must be on the same filesystem."
+        return 1
+    fi
+    # Keep the staging file inaccessible to snd until the final rename.
+    umask 077
+    staging_dir=$(mktemp -d "${DATA_DIR%/*}/.snd-cert.XXXXXX") || return 1
+    staged_cert="$staging_dir/root.crt"
+    trap 'rm -f -- "$staged_cert"; rmdir -- "$staging_dir" || exit 1' EXIT
     if ! openssl x509 -in "$CADDY_ROOT_CERT" -out "$staged_cert" \
         || ! openssl x509 -in "$staged_cert" -noout -ext basicConstraints | grep -q 'CA:TRUE' \
         || ! openssl verify -CAfile "$staged_cert" "$staged_cert"; then
         echo "Error: Caddy's root certificate could not be validated as a CA certificate."
-        rm -f -- "$staged_cert"
         return 1
     fi
     checksum=$(sha256sum "$staged_cert") || {
         echo "Error: exported Caddy root certificate checksum could not be generated."
-        rm -f -- "$staged_cert"
         return 1
     }
     checksum="${checksum%% *}"
     if ! chown snd:snd "$staged_cert" || ! chmod 600 "$staged_cert" \
         || ! mv -fT -- "$staged_cert" "$DASHBOARD_ROOT_CERT"; then
         echo "Error: Caddy root certificate could not be published safely."
-        rm -f -- "$staged_cert"
         return 1
     fi
     echo "Exported Caddy root certificate file SHA-256 checksum: $checksum"
-}
+)
 
 record_install_state() {
     local temp_state=""
@@ -1357,6 +1364,7 @@ copy_application_files() {
         echo "Error: APP_DIR is empty or unsafe. Refusing to replace application files."
         return 1
     fi
+    umask 022
 
     staged_package="$APP_DIR/.simple_network_dashboard.new"
     old_package="$APP_DIR/simple_network_dashboard"
@@ -1372,8 +1380,16 @@ copy_application_files() {
         fi
     fi
 
-    if ! cp snd-reset-password requirements.txt uninstall.sh "$APP_DIR/"; then
-        rm -rf -- "$staged_package"
+    if ! rm -f -- "$APP_DIR/snd-reset-password" "$APP_DIR/requirements.txt" "$APP_DIR/uninstall.sh"; then
+        return 1
+    fi
+    if ! install -o root -g root -m 0755 snd-reset-password "$APP_DIR/snd-reset-password"; then
+        return 1
+    fi
+    if ! install -o root -g root -m 0644 requirements.txt "$APP_DIR/requirements.txt"; then
+        return 1
+    fi
+    if ! install -o root -g root -m 0755 uninstall.sh "$APP_DIR/uninstall.sh"; then
         return 1
     fi
     if ! cp -R --no-preserve=ownership simple_network_dashboard "$staged_package"; then
@@ -1388,7 +1404,11 @@ copy_application_files() {
     else
         echo 'README.txt is not in this package; Help > View README will report it missing.'
     fi
-    if ! chown snd:snd "$staged_package" || ! chmod 2775 "$staged_package"; then
+    if ! chown -hR root:root "$staged_package" || ! chmod -R go-w "$staged_package"; then
+        rm -rf -- "$staged_package"
+        return 1
+    fi
+    if ! find -P "$staged_package" -type d -exec chmod 00755 {} +; then
         rm -rf -- "$staged_package"
         return 1
     fi
@@ -1796,7 +1816,7 @@ service_restart_count() {
 # One GET of /login on the loopback backend: no proxy, no redirects, short
 # timeout. Succeeds only on HTTP 200.
 dashboard_probe() {
-    "$APP_DIR/venv/bin/python" -I -c "$READY_PROBE_SCRIPT" \
+    python3 -I -c "$READY_PROBE_SCRIPT" \
         "http://127.0.0.1:${1}/login" "$READY_REQUEST_TIMEOUT_SECONDS"
 }
 
@@ -1994,6 +2014,7 @@ EOF
 # Every step is checked and reports its own error; any failure returns 1 so
 # the caller can restore the previous version.
 apply_new_version() {
+    umask 022
     if ! copy_application_files; then
         echo "Error: application files could not be copied."
         return 1
@@ -2002,12 +2023,27 @@ apply_new_version() {
     # Virtual environments embed absolute paths in their scripts, so the new one
     # is built at its final location. The old one only ever moves back to its
     # original path.
-    if ! sudo -u snd python3 -m venv "$APP_DIR/venv"; then
+    if ! python3 -m venv "$APP_DIR/venv"; then
         echo "Error: the Python virtual environment could not be created."
         return 1
     fi
-    if ! sudo -u snd "$APP_DIR/venv/bin/pip" install --require-hashes -r "$APP_DIR/requirements.txt" --quiet --no-cache-dir; then
+    if ! chown root:root "$APP_DIR/venv" || ! chmod 00755 "$APP_DIR/venv"; then
+        echo "Error: the Python virtual environment permissions could not be set."
+        return 1
+    fi
+    # Root builds the environment on purpose, so pip's warning about it is noise.
+    export PIP_ROOT_USER_ACTION=ignore
+    if ! "$APP_DIR/venv/bin/pip" install --require-hashes -r "$APP_DIR/requirements.txt" --quiet --no-cache-dir; then
         echo "Error: the dashboard's Python packages could not be installed."
+        return 1
+    fi
+    if ! chown -hR root:root "$APP_DIR/venv" || ! chmod -R go-w "$APP_DIR/venv" \
+        || ! find -P "$APP_DIR/venv" -type d -exec chmod 00755 {} +; then
+        echo "Error: the Python virtual environment permissions could not be set."
+        return 1
+    fi
+    if ! "$APP_DIR/venv/bin/python" -m compileall -q "$APP_DIR/simple_network_dashboard"; then
+        echo "Error: the dashboard's Python package could not be precompiled."
         return 1
     fi
 
@@ -2182,16 +2218,10 @@ if [ "$ACCOUNT_STATE" = "fresh" ]; then
     create_managed_snd_account
 fi
 
-# Add install user to snd group so they can deploy updates via scp
-if ! groups "$INSTALL_USER" | grep -qw snd; then
-    usermod -aG snd "$INSTALL_USER"
-    ADDED_TO_GROUP=true
+# Existing group membership is no longer needed for deployment.
+if groups "$INSTALL_USER" | grep -qw snd; then
+    echo "Note: $INSTALL_USER no longer needs membership in the snd group. To remove it, run: sudo gpasswd -d $INSTALL_USER snd"
 fi
-
-# Create app directory with setgid so copied files inherit the snd group
-mkdir -p "$APP_DIR/simple_network_dashboard"
-chown snd:snd "$APP_DIR" "$APP_DIR/simple_network_dashboard"
-chmod 2775 "$APP_DIR" "$APP_DIR/simple_network_dashboard"
 
 # Stop the service (handles re-runs for updates). An update stops it even when
 # it is not active, so a crash-looping service cannot restart over the files
@@ -2211,6 +2241,12 @@ elif systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
         exit 1
     fi
 fi
+
+# Application files are owned by root and readable by the service account.
+umask 022
+mkdir -p "$APP_DIR/simple_network_dashboard"
+chown root:root "$APP_DIR" "$APP_DIR/simple_network_dashboard"
+chmod 00755 "$APP_DIR" "$APP_DIR/simple_network_dashboard"
 
 # Keep private runtime state outside the replaceable application directory.
 repair_runtime_storage
@@ -2249,10 +2285,6 @@ echo "Certificate setup: https://${HTTPS_HOST}:${HTTPS_PORT}/certificate-setup"
 echo "That page has step-by-step trust instructions for Windows, Linux, and macOS."
 echo "Verify the certificate against the SHA-256 checksum printed above before importing it."
 echo "To uninstall later: sudo bash $APP_DIR/uninstall.sh"
-if [ "$ADDED_TO_GROUP" = true ]; then
-    echo ""
-    echo "Note: $INSTALL_USER was added to the snd group. Log out and back in for this to take effect."
-fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
