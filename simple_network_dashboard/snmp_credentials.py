@@ -133,6 +133,16 @@ class CredentialStore:
     def has_entry(self, device_id: str) -> bool:
         return device_id in self._entries
 
+    def filtered_payload(self, devices: list) -> str:
+        """Serialize only entries bound to the restored device targets."""
+        return json.dumps({
+            "_app": APP_NAME,
+            "devices": {
+                device["id"]: self._entries[device["id"]].record()
+                for device in devices if self.matching_keys(device) is not None
+            },
+        }, indent=2)
+
     def set(self, device_id: str, keys: SnmpV3Keys, host: str, port: int) -> bool:
         """Save one device's keys, or leave the previous file in place.
 

@@ -196,7 +196,7 @@ def _open_private_temp_file() -> tuple[str, object]:
         raise
 
 
-def _fsync_data_directory() -> None:
+def _fsync_data_directory(directory: str | None = None) -> None:
     """Persist the replacement entry after the temporary file is replaced."""
     # Windows does not force-flush this directory entry, so a crash or power loss
     # can lose the just-replaced file's directory update during local development.
@@ -204,20 +204,23 @@ def _fsync_data_directory() -> None:
         return
     fd = None
     try:
-        fd = os.open(DATA_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        fd = os.open(directory or DATA_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         os.fsync(fd)
     finally:
         if fd is not None:
             os.close(fd)
 
 
-def _write_private_payload(path: str, contents: str, on_replaced=None) -> None:
+def _write_private_payload(path: str, contents: str | bytes, on_replaced=None) -> None:
     """Durably replace one private configuration file with an exact payload."""
     temp_path = None
     try:
         temp_path, f = _open_private_temp_file()
         with f:
-            f.write(contents)
+            if isinstance(contents, bytes):
+                f.buffer.write(contents)
+            else:
+                f.write(contents)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp_path, path)

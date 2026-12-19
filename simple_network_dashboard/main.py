@@ -29,8 +29,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.background import BackgroundTask
 
-from simple_network_dashboard import APP_VERSION, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
+from simple_network_dashboard import APP_VERSION, backup, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
 from simple_network_dashboard.auth import load_auth_state, verify_password
+from simple_network_dashboard.backup import BackupError
 from simple_network_dashboard.config import (
     APP_NAME,
     AUTH_FILE,
@@ -50,6 +51,7 @@ from simple_network_dashboard.config import (
     MAX_METRICS_PORT,
     MAX_NAME_LEN,
     MAX_REQUEST_BODY_BYTES,
+    MAX_RESTORE_BODY_BYTES,
     MAX_USERNAME_LEN,
     MIN_METRICS_PORT,
     PUBLIC_ORIGIN_ENV,
@@ -190,6 +192,9 @@ async def _idle_loop():
 _boot_id = secrets.token_urlsafe(16)
 _lifespan_started_at = 0.0
 _restarting = False
+_restoring = False
+_active_writes = 0
+_writes_drained: asyncio.Event | None = None
 _shutdown_handler: Callable[[], None] | None = None
 
 
@@ -200,9 +205,14 @@ def set_shutdown_handler(handler: Callable[[], None] | None) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _snmp_store, _metrics_scheduler, _lifespan_started_at
+    global _snmp_store, _metrics_scheduler, _lifespan_started_at, _restoring
     _lifespan_started_at = time.monotonic()
-    runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
+    _restoring = not backup.recover_interrupted()
+    if _restoring:
+        runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = [], False, True
+        runtime_state._recovery_backup_contents = None
+    else:
+        runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
     _snmp_store = snmp_credentials.CredentialStore.load()
     runtime_state._storage_warning = runtime_state._recovery_mode
     if os.path.exists(DEVICES_FILE) and not os.access(DEVICES_FILE, os.W_OK):
@@ -378,13 +388,16 @@ async def limit_request_body_size(request: Request, call_next):
     soon as the running total crosses the limit, rather than buffering an
     unbounded body first.
     """
+    limit = MAX_RESTORE_BODY_BYTES if (
+        request.method == "POST" and request.url.path in {"/api/restore/check", "/api/restore/apply"}
+    ) else MAX_REQUEST_BODY_BYTES
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
             declared_length = int(content_length)
         except ValueError:
             declared_length = None
-        if declared_length is not None and declared_length > MAX_REQUEST_BODY_BYTES:
+        if declared_length is not None and declared_length > limit:
             return _add_security_headers(
                 JSONResponse({"ok": False, "error": _REQUEST_BODY_TOO_LARGE_ERROR}, status_code=413),
                 request,
@@ -393,7 +406,7 @@ async def limit_request_body_size(request: Request, call_next):
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
-        if len(body) > MAX_REQUEST_BODY_BYTES:
+        if len(body) > limit:
             return _add_security_headers(
                 JSONResponse({"ok": False, "error": _REQUEST_BODY_TOO_LARGE_ERROR}, status_code=413),
                 request,
@@ -405,15 +418,34 @@ async def limit_request_body_size(request: Request, call_next):
 
 @app.middleware("http")
 async def refuse_writes_during_restart(request: Request, call_next):
+    global _active_writes, _writes_drained
     path = request.url.path
-    # Let repeat restart requests reach the authenticated route for its 409.
-    if (_restarting and request.method in _UNSAFE_METHODS and path.startswith("/api/")
-            and (request.method, path) != ("POST", "/api/restart")):
+    # Both control routes handle their own authenticated conflict responses.
+    if (request.method not in _UNSAFE_METHODS or not path.startswith("/api/")
+            or (request.method == "POST" and path in {"/api/restart", "/api/restore/apply"})):
+        return await call_next(request)
+    if _restarting or _restoring:
+        error = "The dashboard is restarting." if _restarting else "A restore is in progress."
         return _add_security_headers(
-            JSONResponse({"ok": False, "error": "The dashboard is restarting."}, status_code=503),
+            JSONResponse({"ok": False, "error": error}, status_code=503),
             request,
         )
-    return await call_next(request)
+    # Register before yielding to auth, body parsing or a network check. The
+    # last admitted write signals that saved files can be read or replaced.
+    if not _active_writes:
+        _writes_drained = asyncio.Event()
+    _active_writes += 1
+    try:
+        return await call_next(request)
+    finally:
+        _active_writes -= 1
+        if not _active_writes:
+            _writes_drained.set()
+
+
+async def _drain_writes():
+    while _active_writes:
+        await _writes_drained.wait()
 
 
 @app.post("/api/restart")
@@ -424,6 +456,8 @@ async def restart_dashboard():
         return JSONResponse({"ok": False, "error": "Restart is not available."}, status_code=503)
     if _restarting:
         return JSONResponse({"ok": False, "error": "The dashboard is already restarting."}, status_code=409)
+    if _restoring:
+        return JSONResponse({"ok": False, "error": "A restore is in progress."}, status_code=409)
     if time.monotonic() - _lifespan_started_at < 15:
         return JSONResponse(
             {"ok": False, "error": "The dashboard just started. Try again in a few seconds."},
@@ -764,6 +798,65 @@ class DeviceIn(BaseModel):
     node_exporter: Annotated[bool, Field(strict=True)] = True
     snmp: SnmpSettingsIn = Field(default_factory=SnmpSettingsIn)
     snmp_login: SnmpLoginIn | None = Field(default=None, repr=False)
+
+
+@app.get("/api/backup")
+async def download_backup():
+    await _drain_writes()
+    if _restoring:
+        return JSONResponse({"ok": False, "error": "A restore is in progress."}, status_code=503)
+    try:
+        data = backup.download()
+    except Exception as error:  # noqa: BLE001 - never expose saved file contents in errors
+        backup._log(f"BACKUP FAILED: {type(error).__name__}")
+        return JSONResponse({"ok": False, "error": "Could not read the saved backup data."}, status_code=500)
+    filename = f"snd-backup-{data['created'][:10]}.json"
+    return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.post("/api/restore/check")
+async def check_restore(request: Request):
+    try:
+        data = backup.validate(await request.body(), DeviceIn)
+    except BackupError as error:
+        return JSONResponse({"ok": False, "error": str(error)}, status_code=400)
+    return {"ok": True, "summary": backup.summary(data)}
+
+
+@app.post("/api/restore/apply")
+async def apply_restore(request: Request):
+    global _restoring, _restarting
+    try:
+        data = backup.validate(await request.body(), DeviceIn)
+    except BackupError as error:
+        return JSONResponse({"ok": False, "error": str(error)}, status_code=400)
+    error = None
+    if _restarting:
+        error = "The dashboard is already restarting."
+    elif time.monotonic() - _lifespan_started_at < 15:
+        error = "The dashboard just started. Try again in a few seconds."
+    elif _restoring:
+        error = "A restore is in progress."
+    elif not _snmp_store.available:
+        error = snmp_credentials.STORAGE_ERROR
+    if error:
+        return JSONResponse({"ok": False, "error": error}, status_code=409)
+    _restoring = True
+    try:
+        await _drain_writes()
+        async with _snmp_store.lock:
+            if not _snmp_store.available:
+                return JSONResponse({"ok": False, "error": snmp_credentials.STORAGE_ERROR}, status_code=409)
+            if not backup.apply(data, _snmp_store):
+                return JSONResponse({"ok": False, "error": "Restore failed. Check the server logs."}, status_code=500)
+            _restarting = True
+    finally:
+        # A failed rollback leaves the marker and must keep saves blocked.
+        _restoring = os.path.exists(backup.RESTORE_MARKER_FILE)
+    handler = _shutdown_handler
+    if handler is not None and "INVOCATION_ID" in os.environ:
+        return JSONResponse({"ok": True, "restart": "automatic"}, background=BackgroundTask(handler))
+    return {"ok": True, "restart": "manual"}
 
 
 @app.get("/api/devices")

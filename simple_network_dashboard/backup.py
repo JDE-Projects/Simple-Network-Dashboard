@@ -1,0 +1,295 @@
+"""Backup validation and durable replacement of saved dashboard data."""
+
+import base64
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from simple_network_dashboard import APP_VERSION, debug_log, persistence, update_check
+from simple_network_dashboard.config import (
+    APP_NAME,
+    BACKUP_FORMAT,
+    DEVICES_FILE,
+    MAX_CONFIG_BYTES,
+    MAX_DEVICES,
+    PRE_RESTORE_DIR,
+    RESTORE_MARKER_FILE,
+    SETTINGS_FILE,
+    SNMP_CREDENTIALS_FILE,
+)
+
+_MAX_DEPTH = 12
+_FIELDS = {"_app", "_backup_format", "app_version", "created", "devices", "settings"}
+
+
+class BackupError(ValueError):
+    """A plain validation error that does not expose backup contents."""
+
+
+def _log(message: str) -> None:
+    debug_log._debug_write(message)
+    print(message, flush=True)
+
+
+def download() -> dict:
+    try:
+        saved = json.loads(Path(DEVICES_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if Path(f"{DEVICES_FILE}.bak").exists():
+            raise
+        saved = []
+    return {
+        "_app": APP_NAME,
+        "_backup_format": BACKUP_FORMAT,
+        "app_version": APP_VERSION,
+        "created": datetime.now(timezone.utc).isoformat(),
+        "devices": [persistence._device_record(d) for d in persistence._validate_devices(saved)],
+        "settings": {"auto_update_check": update_check.load_auto_update_check(SETTINGS_FILE)},
+    }
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise BackupError("Duplicate JSON key.")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(_value):
+    raise BackupError("Invalid JSON number.")
+
+
+def _check_depth(value, depth=0):
+    if isinstance(value, (dict, list)):
+        if depth >= _MAX_DEPTH:
+            raise BackupError("JSON nesting is too deep.")
+        for child in value.values() if isinstance(value, dict) else value:
+            _check_depth(child, depth + 1)
+    elif isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            raise BackupError("Invalid Unicode text in backup.") from None
+
+
+def validate(body: bytes, device_model) -> dict:
+    """Use the persistence validator and the API's device and command models."""
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object,
+                          parse_constant=_invalid_constant)
+    except UnicodeError:
+        raise BackupError("Backup is not valid UTF-8.") from None
+    except RecursionError:
+        raise BackupError("JSON nesting is too deep.") from None
+    except BackupError:
+        raise
+    except ValueError:
+        raise BackupError("Backup is not valid JSON.") from None
+    _check_depth(data)
+    if not isinstance(data, dict) or data.get("_app") != APP_NAME:
+        raise BackupError("Missing or incorrect _app marker.")
+    if type(data.get("_backup_format")) is not int or data["_backup_format"] != BACKUP_FORMAT:
+        raise BackupError("Unsupported _backup_format.")
+    version = data.get("app_version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", version):
+        raise BackupError("Malformed app_version.")
+    if update_check._version_tuple(version) > update_check._version_tuple(APP_VERSION):
+        raise BackupError("Backup app_version is newer than this dashboard.")
+    if data.keys() - _FIELDS:
+        raise BackupError("Unknown top-level field.")
+    try:
+        created = datetime.fromisoformat(data.get("created"))
+        if created.utcoffset() != timedelta(0):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise BackupError("Invalid created date. Expected a UTC ISO 8601 timestamp.") from None
+    settings = data.get("settings")
+    if (not isinstance(settings, dict) or settings.keys() != {"auto_update_check"}
+            or type(settings["auto_update_check"]) is not bool):
+        raise BackupError("Invalid settings: expected only a boolean auto_update_check.")
+    try:
+        devices = persistence._validate_devices(data)
+    except persistence.ConfigurationValidationError as error:
+        raise BackupError(str(error)) from None
+    if len(devices) > MAX_DEVICES:
+        raise BackupError("Too many devices (MAX_DEVICES).")
+    normalized = []
+    for index, device in enumerate(devices, 1):
+        if not re.fullmatch(r"dev_[0-9a-f]{12}", device["id"]):
+            raise BackupError(f"Invalid device ID at device {index}.")
+        if "snmp_login" in device:
+            raise BackupError(f"Unknown saved device field at device {index}: snmp_login.")
+        try:
+            model = device_model.model_validate(device)
+        except ValidationError as error:
+            issue = error.errors(include_input=False, include_context=False)[0]
+            if issue["type"] == "extra_forbidden":
+                raise BackupError(f"Unknown field at device {index}.") from None
+            field = ".".join(str(part) for part in issue["loc"])
+            raise BackupError(f"Invalid device {index} field {field}: {issue['msg']}.") from None
+        normalized.append(persistence._norm(model.model_dump(exclude={"snmp_login"})))
+    if len(json.dumps(normalized)) > MAX_CONFIG_BYTES:
+        raise BackupError("Device configuration exceeds MAX_CONFIG_BYTES.")
+    return {**data, "devices": normalized}
+
+
+def summary(data: dict) -> dict:
+    return {
+        "devices": len(data["devices"]),
+        "commands": sum(len(d["commands"]) for d in data["devices"]),
+        "created": data["created"],
+        "app_version": data["app_version"],
+    }
+
+
+def _paths() -> dict[str, Path]:
+    return {Path(path).name: Path(path) for path in (
+        DEVICES_FILE, f"{DEVICES_FILE}.bak", SNMP_CREDENTIALS_FILE, SETTINGS_FILE,
+    )}
+
+
+def _read_optional(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _marker(stage: str, missing: list[str], snmp_copy: bytes | None = None) -> None:
+    record = {"stage": stage, "missing": missing}
+    if snmp_copy is not None:
+        # The marker must still support rollback after the pre-restore SNMP
+        # copy has been removed. Both copies are private, and the marker goes
+        # away at the commit point.
+        record["snmp_copy"] = base64.b64encode(snmp_copy).decode("ascii")
+    persistence._write_private_payload(RESTORE_MARKER_FILE, json.dumps(record))
+
+
+def _remove_marker() -> None:
+    path = Path(RESTORE_MARKER_FILE)
+    contents = _read_optional(path)
+    if contents is None:
+        return
+    path.unlink()
+    try:
+        persistence._fsync_data_directory()
+    except OSError:
+        persistence._write_private_payload(str(path), contents)
+        raise
+
+
+def _copy_originals(originals: dict) -> None:
+    directory = Path(PRE_RESTORE_DIR)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    for name, contents in originals.items():
+        path = directory / name
+        if contents is None:
+            path.unlink(missing_ok=True)
+        else:
+            with persistence._open_private_file(str(path)) as file:
+                file.buffer.write(contents)
+                file.flush()
+                os.fsync(file.fileno())
+    persistence._fsync_data_directory(str(directory))
+
+
+def _restore_originals(originals: dict) -> None:
+    failures = []
+    for name, path in _paths().items():
+        try:
+            contents = originals[name]
+            if contents is None:
+                path.unlink(missing_ok=True)
+            else:
+                persistence._write_private_payload(str(path), contents)
+        except Exception as error:  # noqa: BLE001 - attempt every remaining rollback file
+            failures.append(error)
+    persistence._fsync_data_directory()
+    if failures:
+        raise failures[0]
+    _verify_originals(originals)
+
+
+def _verify_originals(originals: dict) -> None:
+    if any(_read_optional(path) != originals[name] for name, path in _paths().items()):
+        raise OSError("Restore verification failed")
+
+
+def _remove_snmp_copy() -> None:
+    (Path(PRE_RESTORE_DIR) / Path(SNMP_CREDENTIALS_FILE).name).unlink(missing_ok=True)
+    persistence._fsync_data_directory(PRE_RESTORE_DIR)
+
+
+def apply(data: dict, store) -> bool:
+    """Replace saved data while callers have drained writes and hold the SNMP lock."""
+    originals = None
+    live_writes_started = False
+    try:
+        originals = {name: _read_optional(path) for name, path in _paths().items()}
+        missing = [name for name, contents in originals.items() if contents is None]
+        _marker("copying", missing)
+        _copy_originals(originals)
+        _marker("ready", missing)
+        live_writes_started = True
+        contents = json.dumps({"_app": APP_NAME, "devices": data["devices"]}, indent=2)
+        persistence._write_private_payload(DEVICES_FILE, contents)
+        persistence._write_private_payload(f"{DEVICES_FILE}.bak", contents)
+        persistence._write_private_payload(SETTINGS_FILE, json.dumps(data["settings"]))
+        persistence._write_private_payload(SNMP_CREDENTIALS_FILE, store.filtered_payload(data["devices"]))
+        # Retain rollback data until the marker itself is durably removed.
+        _marker("ready", missing, originals[Path(SNMP_CREDENTIALS_FILE).name])
+        _remove_snmp_copy()
+        _remove_marker()
+    except Exception as error:  # noqa: BLE001 - every failure must trigger rollback
+        _log(f"RESTORE FAILED: {type(error).__name__}")
+        try:
+            if live_writes_started:
+                _restore_originals(originals)
+            elif originals is not None:
+                _verify_originals(originals)
+            if originals is not None:
+                _remove_marker()
+            _log("RESTORE ROLLED BACK: previous data put back")
+        except Exception as rollback_error:  # noqa: BLE001 - retain marker on any rollback failure
+            _log(f"RESTORE ROLLBACK FAILED: {type(rollback_error).__name__}")
+        return False
+    _log(f"RESTORE applied: {len(data['devices'])} devices")
+    return True
+
+
+def recover_interrupted() -> bool:
+    """Restore the verified previous files before any startup data loads."""
+    try:
+        try:
+            record = json.loads(Path(RESTORE_MARKER_FILE).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return True
+        stage = record["stage"]
+        missing = record["missing"]
+        if not isinstance(missing, list) or any(name not in _paths() for name in missing):
+            raise ValueError("Invalid restore marker")
+        if stage == "ready":
+            originals = {}
+            snmp_name = Path(SNMP_CREDENTIALS_FILE).name
+            for name in _paths():
+                if name in missing:
+                    originals[name] = None
+                elif name == snmp_name and "snmp_copy" in record:
+                    originals[name] = base64.b64decode(record["snmp_copy"], validate=True)
+                else:
+                    originals[name] = (Path(PRE_RESTORE_DIR) / name).read_bytes()
+            _restore_originals(originals)
+        elif stage != "copying":
+            raise ValueError("Invalid restore marker")
+        _remove_marker()
+        _log("RESTORE INTERRUPTED: previous data put back")
+        return True
+    except Exception as error:  # noqa: BLE001 - leave the marker and block writes on failure
+        _log(f"RESTORE INTERRUPTED RECOVERY FAILED: {type(error).__name__}")
+        return False
