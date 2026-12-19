@@ -394,6 +394,25 @@ printf 'remove=%s userdel=%s groupdel=%s record_exists=%s\\n' "$REMOVE_SND_IDENT
     assert "remove=true userdel=true groupdel=true record_exists=no" in result.stdout
 
 
+def test_safe_uninstall_accepts_group_removed_with_user() -> None:
+    result = _run_shell(
+        "uninstall.sh",
+        """
+mkdir -p "$INSTALL_STATE_DIR"
+printf 'SND_UID=999\\nSND_GID=998\\n' > "$INSTALL_STATE"
+MOCK_USER=true
+MOCK_GROUP=true
+userdel() { USERDEL_CALLED=true; MOCK_USER=false; MOCK_GROUP=false; }
+classify_uninstall_account_state
+if ! remove_snd_identities_if_verified; then exit 10; fi
+printf 'removed=%s userdel=%s groupdel=%s record_exists=%s\\n' "$SND_IDENTITIES_REMOVED" "${USERDEL_CALLED:-false}" "${GROUPDEL_CALLED:-false}" "$(test -e "$INSTALL_STATE" && echo yes || echo no)"
+""",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "removed=true userdel=true groupdel=false record_exists=no" in result.stdout
+
+
 def test_safe_uninstall_hides_only_the_group_kept_notice() -> None:
     result = _run_shell(
         "uninstall.sh",

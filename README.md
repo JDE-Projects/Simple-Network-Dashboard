@@ -40,6 +40,20 @@ During install you will be asked to set a dashboard password (15 to 128
 characters). This is the only credential the dashboard checks; it is stored
 only as a salted Argon2id hash, never in plain text. Change it later with
 `sudo snd-reset-password`.
+The password reset command refuses to run if application files are owned by
+or writable by anyone other than root. Run the latest installer if it reports
+unsafe application files.
+
+Application files in `/opt/simple-network-dashboard`,
+including the Python environment, are root-owned and read-only to the `snd`
+service account. An update replaces the whole application folder from the
+release, lists files that are not part of the release, and deletes them with
+the saved copy after success. If an update fails, the installer automatically
+puts the previous version back. Running the installer again puts back the
+previous version after an interrupted update. The installer does not add
+your user to the `snd` group.
+If an older installer added you to that group, you can remove your membership
+with `sudo gpasswd -d "$USER" snd`.
 
 Open the HTTPS address printed by the installer and sign in with that
 password. The installer configures Caddy and, when UFW is active, its HTTPS

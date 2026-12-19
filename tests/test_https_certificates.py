@@ -98,7 +98,7 @@ stat() { echo 'caddy:caddy:600'; }
 export_caddy_root_certificate > "$tmp/export-output"
 grep -Fxq 'PUBLIC ROOT ONLY' "$DASHBOARD_ROOT_CERT"
 [ ! -e "$DASHBOARD_ROOT_CERT" ] || ! grep -q 'PRIVATE KEY' "$DASHBOARD_ROOT_CERT"
-[ ! -e "$DATA_DIR/.caddy-root-ca.XXXXXX" ]
+[ -z "$(compgen -G "$tmp/.snd-cert.*")" ]
 expected=$(sha256sum "$DASHBOARD_ROOT_CERT" | awk '{print $1}')
 grep -Fqx "Exported Caddy root certificate file SHA-256 checksum: $expected" "$tmp/export-output"
 rm -rf "$tmp"

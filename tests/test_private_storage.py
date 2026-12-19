@@ -77,6 +77,7 @@ TEST_ROOT=$(mktemp -d)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 DATA_DIR="$TEST_ROOT/data"
 BACKUP_DIR="$TEST_ROOT/backup"
+runuser() {{ [ "$1 $2 $3" = '-u snd --' ] || return 1; shift 3; "$@"; }}
 {body}
 """
     return subprocess.run(
@@ -1197,7 +1198,7 @@ mkdir -p "$DATA_DIR" "$BACKUP_DIR"
 printf config > "$DATA_DIR/devices.json"
 BACKUP_OWNER=deploy
 BACKUP_GROUP=deploy
-cp() { return 1; }
+runuser() { return 1; }
 if backup_private_config; then exit 10; fi
 """
     )
@@ -1221,7 +1222,7 @@ id() {
 }
 require_root() { :; }
 create_private_backup_dir() { :; }
-cp() { return 1; }
+runuser() { return 1; }
 pwd() { printf '%s\\n' "$TEST_ROOT"; }
 date() { printf fixed; }
 systemctl() { printf systemctl > "$TEST_ROOT/removal-called"; }

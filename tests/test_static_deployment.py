@@ -40,7 +40,7 @@ def _run_install(body: str) -> subprocess.CompletedProcess[str]:
     if BASH is None:
         pytest.skip("Bash is required to exercise the installer copy contract")
     return subprocess.run(
-        [BASH, "--noprofile", "--norc", "-c", f"source ./install.sh\n{body}"],
+        [BASH, "--noprofile", "--norc", "-c", f"source ./install.sh\ninstall() {{ shift 4; command install \"$@\"; }}\n{body}"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -60,7 +60,7 @@ printf stale > "$APP_DIR/{PACKAGE}/removed_module.py"
 """
 
 
-def test_copy_keeps_legacy_layout_until_cleanup() -> None:
+def test_copy_preserves_unrelated_entries_when_called_directly() -> None:
     result = _run_install(
         f'''\
 tmp=$(mktemp -d) || exit 78
@@ -80,12 +80,6 @@ for filename in {' '.join(LEGACY_MODULES)}; do test -f "$APP_DIR/$filename"; don
 test -d "$APP_DIR/static"
 test -d "$APP_DIR/__pycache__"
 test -d "$APP_DIR/venv"
-test -f "$APP_DIR/unrelated-file"
-remove_legacy_application_files
-for filename in {' '.join(LEGACY_MODULES)}; do test ! -e "$APP_DIR/$filename"; done
-test ! -e "$APP_DIR/static"
-test ! -e "$APP_DIR/__pycache__"
-test -d "$APP_DIR/{PACKAGE}"
 test -f "$APP_DIR/unrelated-file"
 '''
     )
@@ -178,30 +172,6 @@ test -f "$APP_DIR/{PACKAGE}/__main__.py"
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("legacy_kind", ["directory", "symlink"])
-def test_legacy_cleanup_refuses_unsafe_legacy_module_path(legacy_kind: str) -> None:
-    setup = (
-        'mkdir -p "$APP_DIR/main.py"'
-        if legacy_kind == "directory"
-        else 'ln -s target "$APP_DIR/main.py" || exit 77'
-    )
-    result = _run_install(
-        f'''\
-tmp=$(mktemp -d) || exit 78
-trap 'rm -rf -- "$tmp"' EXIT
-APP_DIR="$tmp/app"
-mkdir -p "$APP_DIR"
-{setup}
-if remove_legacy_application_files; then exit 10; fi
-'''
-    )
-
-    if result.returncode == 77:
-        pytest.skip("The current Windows test account cannot create symlinks")
-    assert result.returncode == 0, result.stderr
-    assert "Error: old application module" in result.stdout
-
-
 # ---------------------------------------------------------------------------
 # Update rollback and readiness
 # ---------------------------------------------------------------------------
@@ -239,7 +209,7 @@ PUBLIC_ORIGIN=https://dash.lan
 DASHBOARD_WAS_ACTIVE=true
 READY_TIMEOUT_SECONDS=1
 READY_POLL_SECONDS=0
-PIP_RC=0
+export PIP_RC=0
 AUTH_RC=0
 READY_RESULTS="0"
 ROLLBACK="$APP_DIR.rollback"
@@ -253,8 +223,15 @@ printf old-uninstall > "$APP_DIR/uninstall.sh"
 printf old-reset > "$RESET_COMMAND"
 printf '%s' "$OLD_UNIT" > "$UNIT_DEST"
 
-chown() { :; }
-chmod() { :; }
+install() {
+  if [ -f "$ROLLBACK/restoring" ]; then
+    printf '%s\n' "$*" >> "$tmp/restore-install.log"
+  fi
+  shift 4
+  command install "$@"
+}
+chown() { printf 'chown %s\n' "$*" >> "$tmp/ownership.log"; }
+chmod() { printf 'chmod %s\n' "$*" >> "$tmp/ownership.log"; }
 mkdir() {
   printf 'mkdir %s\n' "$*" >> "$tmp/mkdir.log"
   # The requested mode is only logged: a real 0700 folder is unreadable to
@@ -263,14 +240,12 @@ mkdir() {
   command mkdir "$@"
 }
 systemctl() { printf 'systemctl %s\n' "$*" >> "$tmp/systemctl.log"; return 0; }
-sudo() {
-  shift 2
-  case "$1" in
-    */venv/bin/pip) echo pip >> "$tmp/pip.log"; return "$PIP_RC" ;;
-    *) "$@" ;;
-  esac
+python3() {
+  command mkdir -p "$3/bin" && printf new-venv > "$3/marker" || return 1
+  printf '#!/bin/bash\nexit "$PIP_RC"\n' > "$3/bin/pip"
+  printf '#!/bin/bash\nexit 0\n' > "$3/bin/python"
+  command chmod +x "$3/bin/pip" "$3/bin/python"
 }
-python3() { command mkdir -p "$3/bin" && printf new-venv > "$3/marker"; }
 initialize_authentication() { return "$AUTH_RC"; }
 install_reset_command() { cp "$APP_DIR/snd-reset-password" "$RESET_COMMAND"; }
 wait_for_dashboard_ready() {
@@ -286,7 +261,13 @@ check_not() { if "$@"; then echo "CHECK FAILED (unexpected success): $*" >&2; ex
 content_is() { [ "$(cat "$1")" = "$2" ]; }
 run_update() {
   detect_existing_installation
-  if update_application; then rc=0; else rc=$?; fi
+  if prepare_application_update && update_application; then rc=0; else rc=$?; fi
+}
+check_restored_uninstall() {
+  check test -f "$APP_DIR/uninstall.sh"
+  check test ! -L "$APP_DIR/uninstall.sh"
+  check cmp -s -- uninstall.sh "$APP_DIR/uninstall.sh"
+  check grep -Fx -- "-o root -g root -m 0755 uninstall.sh $APP_DIR/uninstall.sh" "$tmp/restore-install.log"
 }
 check_old_install_back() {
   check content_is "$APP_DIR/@PACKAGE@/old.py" old-package
@@ -296,6 +277,8 @@ check_old_install_back() {
   check content_is "$APP_DIR/snd-reset-password" old-reset
   check content_is "$RESET_COMMAND" old-reset
   check content_is "$UNIT_DEST" "$OLD_UNIT"
+  check grep -Fx "chown -hR root:root $APP_DIR" "$tmp/ownership.log"
+  check grep -Fx "chmod -R go-w $APP_DIR" "$tmp/ownership.log"
 }
 '''.replace("@PACKAGE@", PACKAGE)
 
@@ -370,38 +353,49 @@ mv -T -- "$APP_DIR/new" "$APP_DIR/installed"
     assert elapsed < 3, f"Move failure took {elapsed:.2f} seconds"
 
 
-def test_update_rollback_point_holds_package_venv_and_small_files() -> None:
+@pytest.mark.parametrize("symlink", [False, True])
+def test_update_rollback_point_holds_whole_application_and_outside_files(symlink: bool) -> None:
+    setup = r'''
+printf target > "$tmp/target"
+rm "$APP_DIR/uninstall.sh"
+ln -s "$tmp/target" "$APP_DIR/uninstall.sh" || exit 77
+[ -L "$APP_DIR/uninstall.sh" ] || exit 77
+''' if symlink else ""
     result = _run_update(
-        r'''
+        setup + r'''
+printf planted > "$APP_DIR/planted"
 detect_existing_installation
 check test "$UPDATE_ELIGIBLE" = true
 create_rollback_point
-check test -f "$ROLLBACK/complete"
-check content_is "$ROLLBACK/@PACKAGE@/old.py" old-package
-check content_is "$ROLLBACK/venv/marker" old-venv
-check test ! -e "$APP_DIR/@PACKAGE@"
-check test ! -e "$APP_DIR/venv"
-check cmp -s -- "$ROLLBACK/files/requirements" "$APP_DIR/requirements.txt"
-check cmp -s -- "$ROLLBACK/files/app-reset" "$APP_DIR/snd-reset-password"
-check cmp -s -- "$ROLLBACK/files/uninstall" "$APP_DIR/uninstall.sh"
+check test -f "$ROLLBACK/ready"
+check content_is "$ROLLBACK/app/@PACKAGE@/old.py" old-package
+check content_is "$ROLLBACK/app/venv/marker" old-venv
+check content_is "$ROLLBACK/app/planted" planted
+check test -e "$ROLLBACK/app/uninstall.sh"
+check content_is "$ROLLBACK/app/requirements.txt" old-req
+check content_is "$ROLLBACK/app/snd-reset-password" old-reset
+check test -z "$(ls -A "$APP_DIR")"
 check cmp -s -- "$ROLLBACK/files/reset-command" "$RESET_COMMAND"
 check cmp -s -- "$ROLLBACK/files/unit" "$UNIT_DEST"
+check test "$(ls "$ROLLBACK/files")" = "$(printf 'reset-command\nunit')"
 check content_is "$ROLLBACK/port" 3005
 check grep -qx 'unit present' "$ROLLBACK/manifest"
-check grep -qx 'package present' "$ROLLBACK/manifest"
+check grep -qx 'layout 2' "$ROLLBACK/manifest"
 check grep -q -- "mkdir -m 0700 -- $ROLLBACK\$" "$tmp/mkdir.log"
-'''.replace("@PACKAGE@", PACKAGE)
+'''.replace("@PACKAGE@", PACKAGE) + ('\ncheck test -L "$ROLLBACK/app/uninstall.sh"\n' if symlink else "")
     )
 
-    assert result.returncode == 0, result.stderr
+    if result.returncode == 77:
+        pytest.skip("Real symlink creation unavailable")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_rollback_point_build_failure_puts_back_moved_items() -> None:
+def test_rollback_point_build_failure_leaves_whole_application_in_place() -> None:
     result = _run_update(
         r'''
 detect_existing_installation
 mv() {
-  if [ "${@: -2:1}" = "$APP_DIR/venv" ]; then return 1; fi
+  if [ "${@: -2:1}" = "$APP_DIR" ]; then return 1; fi
   command mv "$@"
 }
 if create_rollback_point; then exit 10; fi
@@ -413,7 +407,22 @@ check test ! -e "$ROLLBACK"
     )
 
     assert result.returncode == 0, result.stderr
-    assert "could not move the Python environment" in result.stdout
+    assert "could not move the installed application" in result.stdout
+
+
+
+def test_rollback_refuses_cross_filesystem_move() -> None:
+    result = _run_update(r"""
+stat() {
+  if [ "$3" = "$APP_DIR" ]; then echo 1; else echo 2; fi
+}
+detect_existing_installation
+if create_rollback_point; then exit 10; fi
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "could not confirm the installed application and rollback folder are on the same filesystem" in result.stdout
 
 
 def test_pip_failure_restores_previous_package_and_venv() -> None:
@@ -424,7 +433,7 @@ READY_RESULTS="0 0"
 run_update
 check test "$rc" -ne 0
 check_old_install_back
-check content_is "$APP_DIR/uninstall.sh" old-uninstall
+check_restored_uninstall
 check test ! -e "$ROLLBACK"
 exit "$rc"
 '''
@@ -432,7 +441,7 @@ exit "$rc"
 
     assert result.returncode == 1, result.stderr
     assert "the dashboard's Python packages could not be installed" in result.stdout
-    assert "Previous version restored and responding." in result.stdout
+    assert "The previous version is restored and running." in result.stdout
 
 
 def test_auth_validation_failure_restores_previous_install() -> None:
@@ -448,7 +457,7 @@ exit "$rc"
     )
 
     assert result.returncode == 1, result.stderr
-    assert "Previous version restored and responding." in result.stdout
+    assert "The previous version is restored and running." in result.stdout
 
 
 def test_start_failure_restores_previous_install() -> None:
@@ -465,29 +474,25 @@ exit "$rc"
 
     assert result.returncode == 1, result.stderr
     assert "did not become ready" in result.stdout
-    assert "Previous version restored and responding." in result.stdout
+    assert "The previous version is restored and running." in result.stdout
 
 
-def test_failed_restore_keeps_rollback_folder_and_reports_it() -> None:
+def test_restored_version_not_responding_deletes_rollback_and_reports_it() -> None:
     result = _run_update(
         r'''
 PIP_RC=1
 READY_RESULTS="1"
 run_update
 check test "$rc" -ne 0
-check test -f "$ROLLBACK/complete"
+check test ! -e "$ROLLBACK"
 check_old_install_back
-echo "ROLLBACK_PATH=$ROLLBACK"
 exit "$rc"
 '''
     )
 
     assert result.returncode == 1, result.stderr
-    rollback = next(
-        line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("ROLLBACK_PATH=")
-    )
-    assert f"The saved copy was kept at: {rollback}" in result.stdout
-    assert "restored and responding" not in result.stdout
+    assert "The previous version was put back but is not responding." in result.stdout
+    assert "Next step: sudo journalctl -u simple-network-dashboard -n 50" in result.stdout
 
 
 def test_restore_recreates_original_absence_of_small_file() -> None:
@@ -497,14 +502,14 @@ rm -f -- "$APP_DIR/uninstall.sh"
 PIP_RC=1
 run_update
 check test "$rc" -ne 0
-check test ! -e "$APP_DIR/uninstall.sh"
+check_restored_uninstall
 check test ! -e "$ROLLBACK"
 exit "$rc"
 '''
     )
 
     assert result.returncode == 1, result.stderr
-    assert "Previous version restored and responding." in result.stdout
+    assert "The previous version is restored and running." in result.stdout
 
 
 def test_rollback_manifest_records_absent_small_file() -> None:
@@ -537,6 +542,142 @@ check cmp -s -- "$APP_DIR/snd-reset-password" "$RESET_COMMAND"
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_restore_replaces_reset_wrapper_with_trusted_command() -> None:
+    result = _run_update(r'''
+cp snd-reset-password "$RESET_COMMAND"
+printf '\n# Previous release\n' >> "$RESET_COMMAND"
+cp "$RESET_COMMAND" "$tmp/expected-reset"
+printf edited-wrapper > "$APP_DIR/snd-reset-password"
+stat() {
+  if [ "$2" = '%u:%g:%a' ]; then
+    echo 0:0:755
+  else
+    command stat "$@"
+  fi
+}
+PIP_RC=1
+run_update
+check test "$rc" -eq 1
+check test ! -e "$ROLLBACK"
+check cmp -s -- "$APP_DIR/snd-reset-password" "$RESET_COMMAND"
+check cmp -s -- "$tmp/expected-reset" "$RESET_COMMAND"
+check grep -Fx -- "-o root -g root -m 0755 $RESET_COMMAND $APP_DIR/snd-reset-password" "$tmp/restore-install.log"
+check verify_reset_command_destination
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version is restored and running." in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Real symlink creation requires privileges on Windows")
+def test_restore_replaces_symlinked_uninstall() -> None:
+    result = _run_update(r'''
+printf outside > "$tmp/target"
+rm -f -- "$APP_DIR/uninstall.sh"
+ln -s "$tmp/target" "$APP_DIR/uninstall.sh" || exit 77
+[ -L "$APP_DIR/uninstall.sh" ] || exit 77
+PIP_RC=1
+run_update
+check test "$rc" -eq 1
+check test ! -e "$ROLLBACK"
+check_restored_uninstall
+check content_is "$tmp/target" outside
+''')
+    if result.returncode == 77:
+        pytest.skip("Real symlink creation unavailable")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version is restored and running." in result.stdout
+
+
+def test_restore_replaces_edited_regular_uninstall() -> None:
+    result = _run_update(r'''
+printf edited-uninstall > "$APP_DIR/uninstall.sh"
+PIP_RC=1
+run_update
+check test "$rc" -eq 1
+check test ! -e "$ROLLBACK"
+check_restored_uninstall
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version is restored and running." in result.stdout
+
+
+def test_restore_leaves_wrapper_when_reset_command_was_absent() -> None:
+    result = _run_update(r'''
+rm -f -- "$RESET_COMMAND"
+printf old-wrapper > "$APP_DIR/snd-reset-password"
+READY_RESULTS="1 0"
+run_update
+check test "$rc" -eq 1
+check test ! -e "$ROLLBACK"
+check test ! -e "$RESET_COMMAND"
+check content_is "$APP_DIR/snd-reset-password" old-wrapper
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version is restored and running." in result.stdout
+
+
+@pytest.mark.parametrize("app_moved_back", [False, True], ids=["saved-app", "moved-back"])
+def test_resume_replaces_untrusted_restored_scripts(app_moved_back: bool) -> None:
+    move_back = r'''
+touch "$ROLLBACK/restoring"
+remove_checked_directory "$APP_DIR"
+mv -T "$ROLLBACK/app" "$APP_DIR"
+''' if app_moved_back else ""
+    result = _run_update(r'''
+printf edited-wrapper > "$APP_DIR/snd-reset-password"
+printf edited-uninstall > "$APP_DIR/uninstall.sh"
+run_update
+check test "$rc" -eq 0
+''' + move_back + r'''
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check test ! -e "$ROLLBACK"
+check content_is "$RESET_COMMAND" old-reset
+check cmp -s -- "$RESET_COMMAND" "$APP_DIR/snd-reset-password"
+check_restored_uninstall
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version was put back after an unfinished update." in result.stdout
+
+
+@pytest.mark.parametrize("script", ["snd-reset-password", "uninstall.sh"])
+def test_restore_script_install_failure_keeps_rollback_for_retry(script: str) -> None:
+    result = _run_update('SCRIPT=' + script + r'''
+install() {
+  if [ -f "$ROLLBACK/restoring" ] && [ "${@: -1}" = "$APP_DIR/$SCRIPT" ]; then
+    return 1
+  fi
+  shift 4
+  command install "$@"
+}
+PIP_RC=1
+run_update
+check test "$rc" -eq 1
+check test -f "$ROLLBACK/restoring"
+check test ! -e "$ROLLBACK/app"
+check_not grep -q '^systemctl start ' "$tmp/systemctl.log"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Next step: run the installer again" in result.stdout
+
+
+@pytest.mark.parametrize("script", ["snd-reset-password", "uninstall.sh"])
+def test_restore_refuses_script_directory(script: str) -> None:
+    result = _run_update('SCRIPT=' + script + r'''
+rm -f -- "$APP_DIR/$SCRIPT"
+mkdir "$APP_DIR/$SCRIPT"
+printf keep > "$APP_DIR/$SCRIPT/marker"
+PIP_RC=1
+run_update
+check test "$rc" -eq 1
+check test -f "$ROLLBACK/restoring"
+check content_is "$APP_DIR/$SCRIPT/marker" keep
+check_not grep -q '^systemctl start ' "$tmp/systemctl.log"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Next step: run the installer again" in result.stdout
 
 
 def test_restore_probes_previous_port() -> None:
@@ -585,7 +726,7 @@ check_not grep -q 'systemctl start' "$tmp/systemctl.log"
     )
 
     assert result.returncode == 0, result.stderr
-    assert "left stopped, as it was before the update" in result.stdout
+    assert "left stopped, as it was before" in result.stdout
 
 
 def test_legacy_flat_layout_update_restores_without_a_package_folder() -> None:
@@ -595,7 +736,6 @@ rm -r -- "$APP_DIR/@PACKAGE@"
 printf legacy > "$APP_DIR/main.py"
 detect_existing_installation
 check test "$UPDATE_ELIGIBLE" = true
-check test "$PACKAGE_WAS_INSTALLED" = false
 PIP_RC=1
 run_update
 check test "$rc" -ne 0
@@ -614,7 +754,7 @@ def test_leftover_rollback_folder_refuses_before_stopping_service() -> None:
         r'''
 command mkdir -p "$ROLLBACK"
 printf keep > "$ROLLBACK/saved"
-if refuse_leftover_rollback_folder; then exit 10; fi
+if resume_leftover_rollback_folder; then exit 10; fi
 check content_is "$ROLLBACK/saved" keep
 check test ! -e "$tmp/systemctl.log"
 '''
@@ -627,7 +767,7 @@ check test ! -e "$tmp/systemctl.log"
 
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     main_body = installer[installer.index("\nmain() {"):]
-    leftover = main_body.index("if ! refuse_leftover_rollback_folder; then")
+    leftover = main_body.index("if ! resume_leftover_rollback_folder; then")
     assert leftover < main_body.index("if ! preflight_https; then")
     assert leftover < main_body.index('systemctl stop "$SERVICE_NAME"')
 
@@ -635,13 +775,12 @@ check test ! -e "$tmp/systemctl.log"
 def test_low_disk_space_refuses_before_stopping_service() -> None:
     result = _run_update(
         r'''
-du() { printf '50000\t%s\n' "$3"; }
 df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 9000000 1 %s 1%% /\n' "$FREE_KB"; }
-FREE_KB=100000
-if check_disk_space_for_update; then exit 10; fi
+FREE_KB=280000
+if check_disk_space_for_update 50000; then exit 10; fi
 check test ! -e "$tmp/systemctl.log"
 FREE_KB=5000000
-check check_disk_space_for_update
+check check_disk_space_for_update 50000
 '''
     )
 
@@ -650,7 +789,7 @@ check check_disk_space_for_update
 
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     main_body = installer[installer.index("\nmain() {"):]
-    assert main_body.index("check_disk_space_for_update") < main_body.index('systemctl stop "$SERVICE_NAME"')
+    assert main_body.index("preflight_python_environment") < main_body.index('systemctl stop "$SERVICE_NAME"')
 
 
 _READINESS_STUBS = r'''
@@ -774,15 +913,12 @@ def _serve(status: int, location: str | None = None) -> http.server.ThreadingHTT
 def test_readiness_probe_accepts_only_a_direct_200(
     tmp_path: Path, status: int, location: str | None, expected: int
 ) -> None:
-    launcher = tmp_path / "app" / "venv" / "bin" / "python"
-    launcher.parent.mkdir(parents=True)
-    launcher.write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8")
-    launcher.chmod(0o755)
     server = _serve(status, location)
     try:
         port = server.server_address[1]
         result = _run_install(
             f'APP_DIR="{tmp_path / "app"}"\n'
+            f'python3() {{ "{Path(sys.executable).as_posix()}" "$@"; }}\n'
             "READY_REQUEST_TIMEOUT_SECONDS=2\n"
             f"if dashboard_probe {port}; then echo accepted; else echo rejected; fi\n"
         )
@@ -813,10 +949,10 @@ exit "$rc"
 
     assert result.returncode == 1, result.stderr
     assert "the dashboard's Python packages could not be installed" in result.stdout
-    assert "Restoring" not in result.stdout
+    assert "The update failed:" not in result.stdout
 
 
-def test_successful_update_keeps_rollback_point_and_legacy_files_after_readiness() -> None:
+def test_successful_update_keeps_saved_whole_app_after_readiness() -> None:
     result = _run_update(
         r"""
 printf legacy > "$APP_DIR/main.py"
@@ -824,12 +960,13 @@ READY_RESULTS="0"
 run_update
 check test "$rc" -eq 0
 check test -d "$ROLLBACK"
-check test -f "$ROLLBACK/complete"
+check test -f "$ROLLBACK/ready"
 check content_is "$APP_DIR/venv/marker" new-venv
 check test -f "$APP_DIR/@PACKAGE@/__main__.py"
 check grep -q -- "--port 3001" "$UNIT_DEST"
 check test "$(cat "$tmp/ready.log")" = "ready 3001"
-check test -f "$APP_DIR/main.py"
+check test -f "$ROLLBACK/app/main.py"
+check test ! -e "$APP_DIR/main.py"
 """.replace("@PACKAGE@", PACKAGE)
     )
 
@@ -862,11 +999,9 @@ configure_ufw_https() { echo ufw-configure >> "$tmp/late.log"; return "$UFW_RC";
 undo_dashboard_ufw_change() { echo ufw-undo >> "$tmp/late.log"; }
 rollback_caddy_proxy_config() { echo caddy-rollback >> "$tmp/late.log"; }
 discard_caddy_proxy_rollback() {
+  if [ -f "$ROLLBACK/landed" ]; then echo landed >> "$tmp/late.log"; fi
   if [ -e "$ROLLBACK" ]; then echo caddy-discard >> "$tmp/late.log"; else echo caddy-discard-after-rollback-point >> "$tmp/late.log"; fi
   return "$CADDY_DISCARD_RC"
-}
-remove_legacy_application_files() {
-  if [ -e "$ROLLBACK" ]; then echo legacy-removed-too-early >> "$tmp/late.log"; else echo legacy-removed >> "$tmp/late.log"; fi
 }
 """
 
@@ -904,7 +1039,15 @@ check test "$(cat "$tmp/late.log")" = "{chr(10).join(expected_log)}"
     )
 
     assert result.returncode == 0, result.stderr
-    assert "Previous version restored and responding." in result.stdout
+    assert "The previous version is restored and running." in result.stdout
+    causes = {
+        "CADDY_RC": "the dashboard proxy configuration could not be published",
+        "CERT_RC": "Caddy root certificate export failed",
+        "SNAPSHOT_RC": "the dashboard firewall rules could not be read",
+        "UFW_RC": "the dashboard firewall rules could not be configured",
+    }
+    assert "The update failed: " + causes[failing] in result.stdout
+    assert "Next step: fix the problem above and run the installer again." in result.stdout
 
 
 def test_late_step_failure_in_a_fresh_install_only_rolls_back_caddy() -> None:
@@ -934,34 +1077,65 @@ check content_is "$APP_DIR/venv/marker" new-venv
     )
 
     assert result.returncode == 0, result.stderr
-    assert "Restoring" not in result.stdout
+    assert "The update failed:" not in result.stdout
 
 
-def test_successful_update_discards_the_rollback_point_before_removing_legacy_files() -> None:
+def test_successful_update_marks_landed_and_discards_saved_whole_app() -> None:
     result = _run_update(
         _LATE_STUBS
         + _main_tail()
         + r"""
 printf legacy > "$APP_DIR/main.py"
+printf planted > "$APP_DIR/planted"
+printf planted > "$APP_DIR/simple_network_dashboard/json.py"
 run_update
 check test "$rc" -eq 0
 check test -d "$ROLLBACK"
-check test -f "$APP_DIR/main.py"
+check test -f "$ROLLBACK/app/main.py"
+check test ! -e "$APP_DIR/main.py"
 if ( main_tail ); then late_rc=0; else late_rc=$?; fi
 check test "$late_rc" -eq 0
 check test ! -e "$ROLLBACK"
+check test ! -e "$APP_DIR/planted"
+check test ! -e "$APP_DIR/simple_network_dashboard/json.py"
 check test "$(cat "$tmp/late.log")" = "caddy-write
 cert-export
 ufw-snapshot
 ufw-configure
-caddy-discard
-legacy-removed"
+landed
+caddy-discard"
 check content_is "$APP_DIR/venv/marker" new-venv
 check_not grep -q 'reset-failed' "$tmp/systemctl.log"
 """
     )
 
     assert result.returncode == 0, result.stderr
+
+
+
+def test_landed_marker_write_failure_restores_application_and_endpoint() -> None:
+    result = _run_update(
+        _LATE_STUBS + _main_tail() + r"""
+configure_ufw_https() {
+  echo ufw-configure >> "$tmp/late.log"
+  command mkdir "$ROLLBACK/landed"
+}
+run_update
+check test "$rc" -eq 0
+if (main_tail); then exit 10; else late_rc=$?; fi
+check test "$late_rc" -eq 1
+check_old_install_back
+check test ! -e "$ROLLBACK"
+check test "$(cat "$tmp/late.log")" = "caddy-write
+cert-export
+ufw-snapshot
+ufw-configure
+ufw-undo
+caddy-rollback"
+"""
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The update failed: the finished update could not be recorded." in result.stdout
 
 
 def test_cleanup_failure_after_a_working_update_exits_without_restoring() -> None:
@@ -977,7 +1151,7 @@ check test "$late_rc" -eq 1
 check content_is "$APP_DIR/venv/marker" new-venv
 check test ! -e "$ROLLBACK"
 check_not grep -q 'reset-failed' "$tmp/systemctl.log"
-check grep -qx legacy-removed "$tmp/late.log"
+check grep -qx landed "$tmp/late.log"
 """
     )
 
@@ -1012,8 +1186,8 @@ def test_main_flow_orders_publication_and_cleanup_after_the_update() -> None:
     restore = main_body.index("restore_after_failed_update", publish_call)
     caddy_discard = main_body.index("if ! discard_caddy_proxy_rollback; then")
     rollback_discard = main_body.index("if ! discard_rollback_point; then")
-    cleanup = main_body.index("if ! remove_legacy_application_files; then")
-    assert update < publish_call < restore < caddy_discard < rollback_discard < cleanup
+    landed = main_body.index('/landed"')
+    assert update < publish_call < restore < landed < caddy_discard < rollback_discard
 
 
 def test_main_flow_restores_previous_version_when_a_step_fails() -> None:
@@ -1022,8 +1196,9 @@ def test_main_flow_restores_previous_version_when_a_step_fails() -> None:
 
     for command, error in (
         ("copy_application_files", "Error: application files could not be copied."),
-        ('sudo -u snd python3 -m venv "$APP_DIR/venv"', "Error: the Python virtual environment could not be created."),
-        ('sudo -u snd "$APP_DIR/venv/bin/pip" install', "Error: the dashboard's Python packages could not be installed."),
+        ('python3 -m venv "$APP_DIR/venv"', "Error: the Python virtual environment could not be created."),
+        ('"$APP_DIR/venv/bin/pip" install', "Error: the dashboard's Python packages could not be installed."),
+        ('"$APP_DIR/venv/bin/python" -m compileall', "Error: the dashboard's Python package could not be precompiled."),
         ("initialize_authentication", None),
         ("install_reset_command", "Error: dashboard password-reset command installation failed."),
         ("write_service_unit", "Error: the systemd service file could not be written."),
@@ -1046,6 +1221,382 @@ def test_main_flow_restores_previous_version_when_a_step_fails() -> None:
     block = main_body[publish_call:main_body.index("\nfi\n", publish_call)]
     assert "restore_after_failed_update" in block
     assert "exit 1" in block
+
+
+
+# Whole-directory update and interrupted update recovery.
+
+_MAIN_PREFLIGHT_STUBS = r"""
+eval "$(declare -f main | sed 's/"$EUID" -ne 0/0 -ne 0/')"
+SUDO_USER=deploy
+parse_install_arguments() { :; }
+verify_reset_command_destination() { :; }
+preflight_https() { HTTPS_HOST=dash.lan; HTTPS_PORT=443; }
+install_caddy_if_fresh() { :; }
+verify_caddy_persistent_storage() { :; }
+select_backend_port() { :; }
+check_python_version() { :; }
+classify_account_state() { ACCOUNT_STATE=managed-update; }
+groups() { echo deploy; }
+repair_runtime_storage() { :; }
+mktemp() {
+  if [ "$*" = '-d /var/lib/.snd-update.XXXXXX' ]; then
+    command mktemp -d "$tmp/preflight.XXXXXX"
+  else
+    command mktemp "$@"
+  fi
+}
+df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 9000000 1 5000000 1%% /\n'; }
+python3() {
+  if [ "$1" = -c ]; then return 0; fi
+  command mkdir -p "$3/bin" && printf new-venv > "$3/marker" || return 1
+  local rc="$PIP_RC"
+  if [[ "$3" == "$tmp"/preflight.* ]]; then
+    rc="$PREFLIGHT_RC"
+    printf '%s\n' "$3" > "$tmp/preflight-venv"
+  fi
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %q\nexit %s\n' "$tmp/pip.log" "$rc" > "$3/bin/pip"
+  printf '#!/bin/bash\nexit 0\n' > "$3/bin/python"
+  command chmod +x "$3/bin/pip" "$3/bin/python"
+}
+PREFLIGHT_RC=0
+"""
+
+
+def test_preflight_pip_failure_leaves_running_application_untouched() -> None:
+    result = _run_update(
+        _MAIN_PREFLIGHT_STUBS + r"""
+PREFLIGHT_RC=1
+if (main); then exit 10; else rc=$?; fi
+check test "$rc" -eq 1
+check content_is "$APP_DIR/simple_network_dashboard/old.py" old-package
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -e "$ROLLBACK"
+check_not grep -q 'systemctl stop' "$tmp/systemctl.log"
+check test ! -d "$(dirname "$(cat "$tmp/preflight-venv")")"
+check grep -Fx 'install --require-hashes -r requirements.txt --quiet --no-cache-dir' "$tmp/pip.log"
+exit "$rc"
+"""
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Nothing was changed. The dashboard is still running." in result.stdout
+
+
+@pytest.mark.parametrize("later_failure", [False, True])
+def test_preflight_folder_removed_after_update(later_failure: bool) -> None:
+    result = _run_update(
+        _MAIN_PREFLIGHT_STUBS + _LATE_STUBS + f"""
+PIP_RC={int(later_failure)}
+if (main); then rc=0; else rc=$?; fi
+check test "$rc" -eq {int(later_failure)}
+check test ! -d "$(dirname "$(cat "$tmp/preflight-venv")")"
+check grep -Fx 'install --require-hashes -r requirements.txt --quiet --no-cache-dir' "$tmp/pip.log"
+check grep -Fx "install --require-hashes -r $APP_DIR/requirements.txt --quiet --no-cache-dir" "$tmp/pip.log"
+check test ! -e "$ROLLBACK"
+"""
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+def test_fresh_install_preflight_failure_cleans_temp_and_reports_stopped() -> None:
+    result = _run_update(_MAIN_PREFLIGHT_STUBS + r"""
+remove_checked_directory "$APP_DIR"
+rm "$UNIT_DEST" "$RESET_COMMAND"
+DASHBOARD_WAS_ACTIVE=false
+PREFLIGHT_RC=1
+systemctl() { if [ "$1" = stop ]; then exit 10; fi; return 1; }
+classify_account_state() { ACCOUNT_STATE=fresh; }
+create_managed_snd_account() { exit 10; }
+if (main); then exit 10; else rc=$?; fi
+check test "$rc" -eq 1
+check test ! -e "$APP_DIR"
+check test ! -e "$ROLLBACK"
+check test ! -d "$(dirname "$(cat "$tmp/preflight-venv")")"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Nothing was changed. The dashboard was not running." in result.stdout
+
+
+def test_whole_directory_rollback_accepts_untrusted_script_symlinks() -> None:
+    result = _run_update(r"""
+printf target > "$tmp/target"
+for script in uninstall.sh snd-reset-password; do
+    rm "$APP_DIR/$script"
+    ln -s "$tmp/target" "$APP_DIR/$script" || exit 77
+    [ -L "$APP_DIR/$script" ] || exit 77
+done
+create_rollback_point
+check test -L "$ROLLBACK/app/uninstall.sh"
+check test -L "$ROLLBACK/app/snd-reset-password"
+check content_is "$tmp/target" target
+""")
+    if result.returncode == 77:
+        pytest.skip("Real symlink creation unavailable")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_planted_entry_report_filters_release_and_legacy_files() -> None:
+    result = _run_update(r"""
+command mkdir -p "$APP_DIR/simple_network_dashboard/__pycache__" "$APP_DIR/static"
+rm "$APP_DIR/simple_network_dashboard/old.py"
+printf released > "$APP_DIR/simple_network_dashboard/auth.py"
+printf planted > "$APP_DIR/simple_network_dashboard/json.py"
+printf planted > "$APP_DIR/planted"
+printf cache > "$APP_DIR/simple_network_dashboard/__pycache__/cache"
+printf cache > "$APP_DIR/simple_network_dashboard/old.pyc"
+printf legacy > "$APP_DIR/main.py"
+report_old_application_entries "$APP_DIR"
+rm "$APP_DIR/planted" "$APP_DIR/simple_network_dashboard/json.py"
+check test -z "$(report_old_application_entries "$APP_DIR")"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "planted (not in this release)" in result.stdout
+    assert "simple_network_dashboard/json.py (not in this release)" in result.stdout
+    for ignored in ("auth.py", "__pycache__", ".pyc", "main.py", "static"):
+        assert ignored not in result.stdout
+
+
+def test_planted_entry_report_names_symlinks_without_following_them() -> None:
+    result = _run_update(r"""
+command mkdir -p "$tmp/outside"
+printf secret > "$tmp/outside/secret"
+ln -s "$tmp/outside" "$APP_DIR/planted-link" || exit 77
+[ -L "$APP_DIR/planted-link" ] || exit 77
+report_old_application_entries "$APP_DIR"
+""")
+    if result.returncode == 77:
+        pytest.skip("Real symlink creation unavailable")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "planted-link (symbolic link)" in result.stdout
+    assert "secret" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("override", "cause"),
+    [
+        ("copy_application_files() { return 1; }", "application files could not be copied"),
+        ("python3() { return 1; }", "the Python virtual environment could not be created"),
+        ("PIP_RC=1", "the dashboard's Python packages could not be installed"),
+        (
+            'python3() { command mkdir -p "$3/bin"; printf "#!/bin/bash\\nexit 0\\n" > "$3/bin/pip"; printf "#!/bin/bash\\nexit 1\\n" > "$3/bin/python"; command chmod +x "$3/bin/pip" "$3/bin/python"; }',
+            "the dashboard's Python package could not be precompiled",
+        ),
+        ("AUTH_RC=1", "dashboard password initialization or validation failed"),
+        ("install_reset_command() { printf new > \"$RESET_COMMAND\"; return 1; }", "dashboard password-reset command installation failed"),
+        ("write_service_unit() { printf new > \"$UNIT_DEST\"; return 1; }", "the systemd service file could not be written"),
+        ('systemctl() { if [ "$1" = start ] && [ ! -e "$tmp/start-failed" ]; then touch "$tmp/start-failed"; return 1; fi; return 0; }', "dashboard service did not start"),
+        ('READY_RESULTS="1 0"', "dashboard service did not become ready"),
+    ],
+    ids=["copy", "venv", "pip", "compile", "auth", "reset", "unit", "start", "ready"],
+)
+def test_failed_update_step_restores_whole_locked_application(override: str, cause: str) -> None:
+    result = _run_update(override + r"""
+printf planted > "$APP_DIR/planted"
+run_update
+check test "$rc" -eq 1
+check_old_install_back
+check content_is "$APP_DIR/planted" planted
+check test ! -e "$ROLLBACK"
+exit "$rc"
+""")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "The update failed: " + cause in result.stdout
+    assert "Next step: fix the problem above and run the installer again." in result.stdout
+
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ownership and permissions")
+def test_rollback_locks_restored_files_before_service_starts() -> None:
+    result = _run_update(r"""
+chmod() { command chmod "$@"; }
+chown() {
+  if [ "$EUID" -eq 0 ]; then command chown "$@"; fi
+}
+command chmod 2777 "$APP_DIR" "$APP_DIR/venv"
+command chmod 0666 "$APP_DIR/requirements.txt"
+systemctl() {
+  if [ "$1" = start ]; then
+    check test "$(stat -c %a "$APP_DIR")" = 755
+    check test "$(stat -c %a "$APP_DIR/venv")" = 755
+    check test "$(stat -c %a "$APP_DIR/requirements.txt")" = 644
+    if [ "$EUID" -eq 0 ]; then
+      check test -z "$(find -P "$APP_DIR" ! -uid 0 -o ! -gid 0)"
+    fi
+    echo locked-before-start
+  fi
+}
+PIP_RC=1
+run_update
+check test "$rc" -eq 1
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "locked-before-start" in result.stdout
+
+
+def test_restore_move_failure_keeps_saved_application_for_retry() -> None:
+    result = _run_update(r"""
+PIP_RC=1
+mv() {
+  if [ "${@: -2:1}" = "$ROLLBACK/app" ]; then return 1; fi
+  command mv "$@"
+}
+run_update
+check test "$rc" -eq 1
+check test -f "$ROLLBACK/restoring"
+check content_is "$ROLLBACK/app/venv/marker" old-venv
+unset -f mv
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Next step: run the installer again (sudo bash install.sh)." in result.stdout
+
+
+
+def test_update_over_partial_install_with_no_service_restores_stray_file() -> None:
+    result = _run_update(r"""
+remove_checked_directory "$APP_DIR"
+command mkdir "$APP_DIR"
+printf planted > "$APP_DIR/stray"
+rm "$UNIT_DEST" "$RESET_COMMAND"
+DASHBOARD_WAS_ACTIVE=false
+PIP_RC=1
+systemctl() {
+  case "$1" in
+    is-active|stop) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+run_update
+check test "$rc" -eq 1
+check content_is "$APP_DIR/stray" planted
+check test ! -e "$APP_DIR/venv"
+check test ! -e "$UNIT_DEST"
+check test ! -e "$RESET_COMMAND"
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version is restored; the service was left stopped, as it was before." in result.stdout
+
+
+def test_resume_landed_discards_saved_copy_and_continues() -> None:
+    result = _run_update(r"""
+run_update
+check test "$rc" -eq 0
+touch "$ROLLBACK/landed"
+resume_leftover_rollback_folder
+check test ! -e "$ROLLBACK"
+check content_is "$APP_DIR/venv/marker" new-venv
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Removed the saved copy left by a finished update." in result.stdout
+
+
+def test_resume_ready_before_move_discards_saved_copy_and_continues() -> None:
+    result = _run_update(r"""
+create_rollback_point
+rmdir "$APP_DIR"
+mv -T "$ROLLBACK/app" "$APP_DIR"
+resume_leftover_rollback_folder
+check test ! -e "$ROLLBACK"
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -e "$tmp/systemctl.log"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_resume_app_present_restores_and_exits_without_updating() -> None:
+    result = _run_update(_MAIN_PREFLIGHT_STUBS + r"""
+run_update
+check test "$rc" -eq 0
+verify_reset_command_destination() { exit 10; }
+preflight_https() { exit 10; }
+if (main; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+check test "$(cat "$tmp/ready.log")" = "ready 3001
+ready 3005"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version was put back after an unfinished update. Run the installer again to update." in result.stdout
+
+
+
+def test_resume_app_present_with_restoring_marker_retries_move() -> None:
+    result = _run_update(r"""
+run_update
+check test "$rc" -eq 0
+touch "$ROLLBACK/restoring"
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_resume_restoring_after_app_moved_back_finishes_recovery() -> None:
+    result = _run_update(r"""
+run_update
+check test "$rc" -eq 0
+touch "$ROLLBACK/restoring"
+remove_checked_directory "$APP_DIR"
+mv -T "$ROLLBACK/app" "$APP_DIR"
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_resume_incomplete_layout_two_before_ready_discards_and_continues() -> None:
+    result = _run_update(r"""
+command mkdir "$ROLLBACK"
+printf 'layout 2\n' > "$ROLLBACK/manifest"
+resume_leftover_rollback_folder
+check test ! -e "$ROLLBACK"
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -e "$tmp/systemctl.log"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+def test_resume_unknown_marker_state_refuses_untouched() -> None:
+    result = _run_update(r"""
+command mkdir -p "$ROLLBACK/restoring"
+printf 'layout 2\n' > "$ROLLBACK/manifest"
+if resume_leftover_rollback_folder; then exit 10; fi
+check test -d "$ROLLBACK/restoring"
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -e "$tmp/systemctl.log"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "cannot determine the recovery state" in result.stdout
+    assert "Next step: inspect it with ls -la" in result.stdout
+
+
+def test_resume_symlink_rollback_path_refuses_untouched() -> None:
+    result = _run_update(r"""
+command mkdir "$tmp/outside"
+printf keep > "$tmp/outside/marker"
+ln -s "$tmp/outside" "$ROLLBACK" || exit 77
+[ -L "$ROLLBACK" ] || exit 77
+if resume_leftover_rollback_folder; then exit 10; fi
+check test -L "$ROLLBACK"
+check content_is "$tmp/outside/marker" keep
+check test ! -e "$tmp/systemctl.log"
+""")
+    if result.returncode == 77:
+        pytest.skip("Real symlink creation unavailable")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Next step: inspect it with ls -la" in result.stdout
 
 
 # ---------------------------------------------------------------------------

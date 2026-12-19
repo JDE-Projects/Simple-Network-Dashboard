@@ -61,16 +61,14 @@ def test_runtime_lock_contains_all_direct_dependencies() -> None:
 def test_installer_requires_hashes_for_runtime_lock() -> None:
     install_script = (ROOT / "install.sh").read_text(encoding="utf-8")
     expected = (
-        'sudo -u snd "$APP_DIR/venv/bin/pip" install --require-hashes '
+        '"$APP_DIR/venv/bin/pip" install --require-hashes '
         '-r "$APP_DIR/requirements.txt" --quiet'
     )
 
     assert expected in install_script
 
 
-def test_installer_skips_pip_cache_for_service_account() -> None:
-    # The snd account has no usable home folder, so a pip cache would only
-    # produce a "cache has been disabled" warning mid-install.
+def test_installer_skips_pip_cache() -> None:
     install_script = (ROOT / "install.sh").read_text(encoding="utf-8")
     pip_lines = [
         line for line in install_script.splitlines()
