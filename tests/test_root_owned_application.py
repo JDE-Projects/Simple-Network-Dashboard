@@ -27,12 +27,13 @@ UNIT_DEST="$1/unit"
 SUDO_USER=deploy
 parse_install_arguments() { :; }
 verify_reset_command_destination() { :; }
-refuse_leftover_rollback_folder() { :; }
+resume_leftover_rollback_folder() { :; }
 preflight_https() { HTTPS_HOST=dash.lan; HTTPS_PORT=443; }
 install_caddy_if_fresh() { :; }
 verify_caddy_persistent_storage() { :; }
 select_backend_port() { :; }
 check_python_version() { :; }
+preflight_python_environment() { :; }
 python3() { :; }
 classify_account_state() { ACCOUNT_STATE=fresh; }
 detect_existing_installation() { UPDATE_ELIGIBLE=false; }
@@ -47,7 +48,6 @@ update_application() { echo "umask $(umask)"; }
 publish_dashboard_endpoint() { :; }
 discard_caddy_proxy_rollback() { :; }
 discard_rollback_point() { :; }
-remove_legacy_application_files() { :; }
 main
 ''')
     assert result.returncode == 0, result.stderr
@@ -288,3 +288,42 @@ test ! -e "$BACKUP_DIR/devices.json"
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
     assert "unexpected-read" not in result.stdout
+
+
+@pytest.mark.parametrize("witness", ["snd", "symlink", "missing", "root", "writable", "unowned-command"])
+def test_installer_reset_witness_requires_trustworthy_metadata(tmp_path, witness):
+    app = tmp_path / "app"
+    app.mkdir()
+    outside = tmp_path / "reset"
+    outside.write_bytes((ROOT / "snd-reset-password").read_bytes())
+    wrapper = app / "snd-reset-password"
+    if witness == "symlink":
+        target = tmp_path / "target"
+        target.write_text("modified", encoding="utf-8")
+        make_symlink(wrapper, target)
+    elif witness != "missing":
+        wrapper.write_text("modified", encoding="utf-8")
+    result = run_shell(tmp_path, r"""
+source ./install.sh
+APP_DIR="$1/app"
+RESET_COMMAND="$1/reset"
+WITNESS=""" + witness + r"""
+stat() {
+    if [ "$3" = "$RESET_COMMAND" ]; then
+        if [ "$WITNESS" = unowned-command ]; then echo 1000:1000:755; else echo 0:0:755; fi
+    elif [ "$WITNESS" = snd ]; then
+        echo 1000:1000:755
+    elif [ "$WITNESS" = writable ]; then
+        echo 0:0:775
+    else
+        echo 0:0:755
+    fi
+}
+verify_reset_command_destination
+""")
+    if witness in {"root", "unowned-command"}:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Refusing to replace" in result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "was not used to verify" in result.stdout

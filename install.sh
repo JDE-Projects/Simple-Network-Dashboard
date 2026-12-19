@@ -46,17 +46,11 @@ CADDY_ROLLBACK_APP_CONFIG=""
 CADDY_ROLLBACK_HAD_APP_CONFIG=false
 DASHBOARD_WAS_ACTIVE=false
 DASHBOARD_INSTALLED_CADDY=false
-# An update is rolled back only when an application and its venv are already
-# installed. These are set by detect_existing_installation and
-# create_rollback_point.
+# Any non-empty application directory is saved before replacement.
 UPDATE_ELIGIBLE=false
-PACKAGE_WAS_INSTALLED=false
 ROLLBACK_ACTIVE=false
-ROLLBACK_PACKAGE_MOVED=false
-ROLLBACK_VENV_MOVED=false
-# Free space required beyond the size of the current venv, in KiB (200 MiB).
-# The old venv is moved by rename, so the extra space covers the new venv (about
-# the old venv's size) plus the new package, pip's temporary files and logs.
+FAILURE_CAUSE=""
+# Extra space beyond the two new environments, in KiB (200 MiB).
 DISK_MARGIN_KB=204800
 # Readiness check timings, in seconds. Tests shrink them.
 READY_TIMEOUT_SECONDS=30
@@ -1002,6 +996,7 @@ select_backend_port() {
 
 start_dashboard_backend() {
     if ! systemctl start "$SERVICE_NAME"; then
+        FAILURE_CAUSE="dashboard service did not start on its loopback backend"
         echo "Error: dashboard service did not start on its loopback backend; HTTPS proxy was not published."
         return 1
     fi
@@ -1434,36 +1429,43 @@ copy_application_files() {
     fi
 }
 
-remove_legacy_application_files() {
-    local legacy_file legacy_path
+report_old_application_entries() (
+    local app="$1" path relative reported=false
+    set -o pipefail
 
-    for legacy_file in auth.py config.py debug_log.py delivery_queue.py host_keys.py main.py metrics_poller.py persistence.py runtime_state.py session_manager.py ssh_manager.py ssh_session.py terminal_control.py terminal_history.py terminal_run.py update_check.py ws_manager.py; do
-        legacy_path="$APP_DIR/$legacy_file"
-        if [ -e "$legacy_path" ] || [ -L "$legacy_path" ]; then
-            if [ ! -f "$legacy_path" ] || [ -L "$legacy_path" ]; then
-                echo "Error: old application module $legacy_path is not a regular file."
-                return 1
-            fi
-            if ! rm -- "$legacy_path"; then
-                echo "Error: could not remove old application module $legacy_path."
-                return 1
-            fi
+    find -P "$app" -mindepth 1 -path "$app/venv" -type d -prune -o -print0 |
+    while IFS= read -r -d '' path; do
+        relative=${path#"$app/"}
+        if [ ! -L "$path" ]; then
+            case "$relative" in
+                simple_network_dashboard|venv|requirements.txt|snd-reset-password|uninstall.sh|static|__pycache__) continue ;;
+                auth.py|config.py|debug_log.py|delivery_queue.py|host_keys.py|main.py|metrics_poller.py|persistence.py|runtime_state.py|session_manager.py|ssh_manager.py|ssh_session.py|terminal_control.py|terminal_history.py|terminal_run.py|update_check.py|ws_manager.py) continue ;;
+                */*)
+                    case "$relative" in
+                        simple_network_dashboard/*)
+                            case "$relative" in */__pycache__/*|*.pyc) continue ;; esac
+                            [ ! -d "$path" ] || continue
+                            [ -e "$relative" ] && continue
+                            if [ "$relative" = simple_network_dashboard/README.txt ] && [ -f README.txt ]; then
+                                continue
+                            fi
+                            ;;
+                        *) continue ;;
+                    esac
+                    ;;
+            esac
+        fi
+        if [ "$reported" = false ]; then
+            echo "These files in the old installation are not part of this release and will be deleted with the saved copy:"
+            reported=true
+        fi
+        if [ -L "$path" ]; then
+            printf '  %q (symbolic link)\n' "$relative"
+        else
+            printf '  %q (not in this release)\n' "$relative"
         fi
     done
-
-    for legacy_path in "$APP_DIR/static" "$APP_DIR/__pycache__"; do
-        if [ -e "$legacy_path" ] || [ -L "$legacy_path" ]; then
-            if [ ! -d "$legacy_path" ] || [ -L "$legacy_path" ]; then
-                echo "Error: old application path $legacy_path is not a directory."
-                return 1
-            fi
-            if ! rm -rf -- "$legacy_path"; then
-                echo "Error: could not remove old application path $legacy_path."
-                return 1
-            fi
-        fi
-    done
-}
+)
 
 is_owned_reset_command() {
     local metadata
@@ -1474,20 +1476,28 @@ is_owned_reset_command() {
     [ "$(sed -n '2p' "$RESET_COMMAND")" = "$RESET_COMMAND_MARKER" ]
 }
 
-is_verified_deployed_reset_command() {
-    is_owned_reset_command \
-        && [ -f "$APP_DIR/snd-reset-password" ] \
-        && [ ! -L "$APP_DIR/snd-reset-password" ] \
-        && cmp -s -- "$RESET_COMMAND" "$APP_DIR/snd-reset-password"
-}
-
 verify_reset_command_destination() {
-    if { [ -e "$RESET_COMMAND" ] || [ -L "$RESET_COMMAND" ]; } \
-        && ! is_verified_deployed_reset_command; then
-        echo "Error: existing $RESET_COMMAND is not the dashboard-owned root command."
-        echo "Refusing to replace it without a matching deployed dashboard wrapper."
-        return 1
+    local witness="$APP_DIR/snd-reset-password" metadata
+
+    if [ ! -e "$RESET_COMMAND" ] && [ ! -L "$RESET_COMMAND" ]; then
+        return 0
     fi
+    if is_owned_reset_command; then
+        if [ -f "$witness" ] && [ ! -L "$witness" ] \
+            && metadata=$(stat -c '%u:%g:%a' "$witness") \
+            && [[ "$metadata" =~ ^0:0:([0-7]+)$ ]] \
+            && (( (8#${BASH_REMATCH[1]} & 022) == 0 )); then
+            if cmp -s -- "$RESET_COMMAND" "$witness"; then
+                return 0
+            fi
+        else
+            echo "Note: $witness was not used to verify $RESET_COMMAND, because the service account could change it."
+            return 0
+        fi
+    fi
+    echo "Error: existing $RESET_COMMAND is not the dashboard-owned root command."
+    echo "Refusing to replace it without a matching deployed dashboard wrapper."
+    return 1
 }
 
 install_reset_command() {
@@ -1502,8 +1512,7 @@ rollback_dir_path() {
     printf '%s\n' "${APP_DIR}.rollback"
 }
 
-# Delete one exact directory: it must sit directly under APP_DIR (or be the
-# rollback folder) and must be a real directory, never a symlink.
+# Delete only an application or rollback directory, never a symlink.
 remove_checked_directory() {
     local path="$1" rollback_dir
 
@@ -1513,7 +1522,7 @@ remove_checked_directory() {
     fi
     rollback_dir=$(rollback_dir_path)
     case "$path" in
-        "$APP_DIR"/?*|"$rollback_dir") ;;
+        "$APP_DIR"|"$rollback_dir") ;;
         *)
             echo "Error: refusing to delete unexpected path $path."
             return 1
@@ -1559,7 +1568,7 @@ print_rollback_restore_help() {
 
 # Runs before anything is changed. A folder left by an unfinished update holds
 # the only copy of the previous version, so it is never overwritten or deleted.
-refuse_leftover_rollback_folder() {
+refuse_legacy_rollback_folder() {
     local rollback_dir
 
     rollback_dir=$(rollback_dir_path)
@@ -1579,53 +1588,145 @@ refuse_leftover_rollback_folder() {
     return 1
 }
 
-check_disk_space_for_update() {
-    local venv_kb free_kb needed_kb
+resume_leftover_rollback_folder() {
+    local rollback_dir marker
+    rollback_dir=$(rollback_dir_path)
+    if [ ! -e "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
+        return 0
+    fi
+    if [ -L "$rollback_dir" ] || [ ! -d "$rollback_dir" ]; then
+        echo "Error: $rollback_dir is not a real directory."
+        echo "Next step: inspect it with ls -la -- \"$rollback_dir\" and remove it."
+        return 1
+    fi
+    if [ -L "$rollback_dir/manifest" ] || [ ! -f "$rollback_dir/manifest" ] \
+        || ! grep -qx 'layout 2' "$rollback_dir/manifest" 2>/dev/null; then
+        refuse_legacy_rollback_folder
+        return 1
+    fi
+    for marker in ready restoring landed; do
+        if [ -L "$rollback_dir/$marker" ] || { [ -e "$rollback_dir/$marker" ] && [ ! -f "$rollback_dir/$marker" ]; }; then
+            echo "Error: cannot determine the recovery state at $rollback_dir."
+            echo "Next step: inspect it with ls -la -- \"$rollback_dir\"."
+            return 1
+        fi
+    done
+    if [ -f "$rollback_dir/landed" ]; then
+        remove_checked_directory "$rollback_dir" || return 1
+        echo "Removed the saved copy left by a finished update."
+        return 0
+    fi
+    if [ -L "$rollback_dir/app" ] || { [ -e "$rollback_dir/app" ] && [ ! -d "$rollback_dir/app" ]; }; then
+        echo "Error: the saved application at $rollback_dir/app is unsafe."
+        echo "Next step: inspect it with ls -la -- \"$rollback_dir\"."
+        return 1
+    fi
+    if [ -d "$rollback_dir/app" ] || [ -f "$rollback_dir/restoring" ]; then
+        if [ ! -d "$rollback_dir/app" ] && { [ ! -d "$APP_DIR" ] || [ -L "$APP_DIR" ]; }; then
+            echo "Error: cannot determine the recovery state at $rollback_dir."
+            echo "Next step: inspect it with ls -la -- \"$rollback_dir\"."
+            return 1
+        fi
+        DASHBOARD_WAS_ACTIVE=false
+        if systemctl is-enabled --quiet "$SERVICE_NAME"; then
+            DASHBOARD_WAS_ACTIVE=true
+        fi
+        if restore_previous_installation; then
+            echo "The previous version was put back after an unfinished update. Run the installer again to update."
+            exit 0
+        fi
+        exit 1
+    fi
+    if [ -d "$APP_DIR" ] && [ ! -L "$APP_DIR" ]; then
+        remove_checked_directory "$rollback_dir"
+        return
+    fi
+    echo "Error: cannot determine the recovery state at $rollback_dir."
+    echo "Next step: inspect it with ls -la -- \"$rollback_dir\"."
+    return 1
+}
 
-    if ! venv_kb=$(du -sk -- "$APP_DIR/venv" | awk 'NR == 1 { print $1 }') \
-        || [[ ! "$venv_kb" =~ ^[0-9]+$ ]]; then
-        echo "Error: could not measure the size of $APP_DIR/venv. Nothing was changed."
+report_preflight_failure() {
+    echo "Error: $1."
+    if [ "$DASHBOARD_WAS_ACTIVE" = true ]; then
+        echo "Nothing was changed. The dashboard is still running."
+    else
+        echo "Nothing was changed. The dashboard was not running."
+    fi
+}
+
+check_disk_space_for_update() {
+    local venv_kb="$1" free_kb needed_kb filesystem="$APP_DIR"
+    if [[ ! "$venv_kb" =~ ^[0-9]+$ ]]; then
+        report_preflight_failure "could not measure the Python environment"
         return 1
     fi
-    if ! free_kb=$(df -Pk -- "$APP_DIR" | awk 'NR == 2 { print $4 }') \
+    if [ ! -d "$filesystem" ]; then
+        filesystem=${APP_DIR%/*}
+    fi
+    if ! free_kb=$(df -Pk -- "$filesystem" | awk 'NR == 2 { print $4 }') \
         || [[ ! "$free_kb" =~ ^[0-9]+$ ]]; then
-        echo "Error: could not read the free disk space for $APP_DIR. Nothing was changed."
+        report_preflight_failure "could not read the free disk space for $APP_DIR"
         return 1
     fi
-    needed_kb=$((venv_kb + DISK_MARGIN_KB))
+    needed_kb=$((2 * venv_kb + DISK_MARGIN_KB))
     if [ "$free_kb" -lt "$needed_kb" ]; then
-        echo "Error: not enough free disk space to update safely."
-        echo "The filesystem holding $APP_DIR has $((free_kb / 1024)) MB free; $((needed_kb / 1024)) MB is needed."
-        echo "Free some space and run the installer again. Nothing was changed."
+        report_preflight_failure "not enough free disk space to update safely. $((free_kb / 1024)) MB free, $((needed_kb / 1024)) MB needed"
         return 1
     fi
 }
 
-detect_existing_installation() {
-    local legacy_file has_application=false
-
-    UPDATE_ELIGIBLE=false
-    PACKAGE_WAS_INSTALLED=false
-    if [ -d "$APP_DIR/simple_network_dashboard" ] && [ ! -L "$APP_DIR/simple_network_dashboard" ]; then
-        PACKAGE_WAS_INSTALLED=true
-        has_application=true
-    else
-        for legacy_file in main.py ws_manager.py; do
-            if [ -f "$APP_DIR/$legacy_file" ] && [ ! -L "$APP_DIR/$legacy_file" ]; then
-                has_application=true
-            fi
-        done
+preflight_python_environment() (
+    local staging_dir venv_kb
+    set -o pipefail
+    staging_dir=$(mktemp -d /var/lib/.snd-update.XXXXXX) || {
+        report_preflight_failure "could not create the temporary Python environment folder"
+        return 1
+    }
+    trap 'if ! rm -rf -- "$staging_dir"; then echo "Error: could not remove the temporary Python environment."; exit 1; fi' EXIT
+    trap 'report_preflight_failure "the Python package preflight was interrupted"; exit 1' HUP INT TERM
+    if ! chown root:root "$staging_dir" || ! chmod 00700 "$staging_dir"; then
+        report_preflight_failure "could not secure the temporary Python environment folder"
+        return 1
     fi
-    if [ "$has_application" = true ] && [ -d "$APP_DIR/venv" ] && [ ! -L "$APP_DIR/venv" ]; then
-        UPDATE_ELIGIBLE=true
+    if ! python3 -m venv "$staging_dir/venv"; then
+        report_preflight_failure "the temporary Python environment could not be created"
+        return 1
+    fi
+    export PIP_ROOT_USER_ACTION=ignore
+    if ! "$staging_dir/venv/bin/pip" install --require-hashes -r requirements.txt --quiet --no-cache-dir; then
+        report_preflight_failure "the dashboard's Python packages could not be installed in the temporary environment"
+        return 1
+    fi
+    if ! venv_kb=$(du -sk -- "$staging_dir/venv" | awk 'NR == 1 { print $1 }'); then
+        report_preflight_failure "could not measure the temporary Python environment"
+        return 1
+    fi
+    if ! rm -rf -- "$staging_dir"; then
+        report_preflight_failure "could not remove the temporary Python environment"
+        return 1
+    fi
+    trap - EXIT
+    check_disk_space_for_update "$venv_kb"
+)
+
+detect_existing_installation() {
+    UPDATE_ELIGIBLE=false
+    if [ -L "$APP_DIR" ] || { [ -e "$APP_DIR" ] && [ ! -d "$APP_DIR" ]; }; then
+        echo "Error: $APP_DIR is not a real directory."
+        return 1
+    fi
+    local entry
+    if [ -d "$APP_DIR" ]; then
+        entry=$(find -P "$APP_DIR" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+        if [ -n "$entry" ]; then
+            UPDATE_ELIGIBLE=true
+        fi
     fi
 }
 
 rollback_small_file_path() {
     case "$1" in
-        requirements) printf '%s\n' "$APP_DIR/requirements.txt" ;;
-        app-reset) printf '%s\n' "$APP_DIR/snd-reset-password" ;;
-        uninstall) printf '%s\n' "$APP_DIR/uninstall.sh" ;;
         reset-command) printf '%s\n' "$RESET_COMMAND" ;;
         unit) printf '%s\n' "$UNIT_DEST" ;;
         *) return 1 ;;
@@ -1644,44 +1745,19 @@ read_unit_backend_port() {
     printf '%s\n' "${port:-3000}"
 }
 
-# Put back whatever a half-built rollback point already took, then delete the
-# folder only if everything went back. Always returns 1.
+# Before the directory move the saved copies can simply be discarded.
 abandon_rollback_point_build() {
-    local rollback_dir="$1" put_back_failed=false
-
-    if [ "$ROLLBACK_VENV_MOVED" = true ]; then
-        if mv -T -- "$rollback_dir/venv" "$APP_DIR/venv"; then
-            ROLLBACK_VENV_MOVED=false
-        else
-            put_back_failed=true
-        fi
-    fi
-    if [ "$ROLLBACK_PACKAGE_MOVED" = true ]; then
-        if mv -T -- "$rollback_dir/simple_network_dashboard" "$APP_DIR/simple_network_dashboard"; then
-            ROLLBACK_PACKAGE_MOVED=false
-        else
-            put_back_failed=true
-        fi
-    fi
-    if [ "$put_back_failed" = true ]; then
-        echo "Error: the saved copy could not be put back completely. The old files are in:"
-        echo "  $rollback_dir"
-        print_rollback_restore_help "$rollback_dir"
-        return 1
-    fi
+    local rollback_dir="$1"
     if ! remove_checked_directory "$rollback_dir"; then
         echo "Error: could not remove the unfinished rollback folder $rollback_dir."
-        echo "The installed files are in place. Remove the folder once you have checked them."
     fi
     return 1
 }
 
 create_rollback_point() {
-    local rollback_dir key source_path port
+    local rollback_dir key source_path port app_device rollback_device
 
     ROLLBACK_ACTIVE=false
-    ROLLBACK_PACKAGE_MOVED=false
-    ROLLBACK_VENV_MOVED=false
     if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
         echo "Error: APP_DIR is empty or unsafe. Refusing to build a rollback point."
         return 1
@@ -1695,15 +1771,23 @@ create_rollback_point() {
         echo "Error: could not create the rollback folder $rollback_dir. Nothing was changed."
         return 1
     fi
-    if ! chown root:root -- "$rollback_dir" || ! chmod 0700 -- "$rollback_dir" \
+    if ! chown root:root -- "$rollback_dir" || ! chmod 00700 -- "$rollback_dir" \
         || ! mkdir -m 0700 -- "$rollback_dir/files"; then
         echo "Error: could not secure the rollback folder $rollback_dir."
         abandon_rollback_point_build "$rollback_dir"
         return 1
     fi
 
+    if ! app_device=$(stat -c %d "$APP_DIR") \
+        || ! rollback_device=$(stat -c %d "$rollback_dir") \
+        || [ "$app_device" != "$rollback_device" ]; then
+        echo "Error: could not confirm the installed application and rollback folder are on the same filesystem. Nothing was changed."
+        abandon_rollback_point_build "$rollback_dir"
+        return 1
+    fi
+
     : > "$rollback_dir/manifest" || { abandon_rollback_point_build "$rollback_dir"; return 1; }
-    for key in requirements app-reset uninstall reset-command unit; do
+    for key in reset-command unit; do
         source_path=$(rollback_small_file_path "$key") || { abandon_rollback_point_build "$rollback_dir"; return 1; }
         if [ -L "$source_path" ] || { [ -e "$source_path" ] && [ ! -f "$source_path" ]; }; then
             echo "Error: $source_path is not a regular file. Nothing was changed."
@@ -1730,34 +1814,27 @@ create_rollback_point() {
         abandon_rollback_point_build "$rollback_dir"
         return 1
     fi
-    if ! printf 'package %s\n' "$([ "$PACKAGE_WAS_INSTALLED" = true ] && echo present || echo absent)" \
-        >> "$rollback_dir/manifest"; then
-        echo "Error: could not write the rollback manifest. Nothing was changed."
-        abandon_rollback_point_build "$rollback_dir"
-        return 1
-    fi
-
-    if [ "$PACKAGE_WAS_INSTALLED" = true ]; then
-        if ! mv -T -- "$APP_DIR/simple_network_dashboard" "$rollback_dir/simple_network_dashboard"; then
-            echo "Error: could not move the installed application into the rollback folder."
-            abandon_rollback_point_build "$rollback_dir"
-            return 1
-        fi
-        ROLLBACK_PACKAGE_MOVED=true
-    fi
-    if ! mv -T -- "$APP_DIR/venv" "$rollback_dir/venv"; then
-        echo "Error: could not move the Python environment into the rollback folder."
-        abandon_rollback_point_build "$rollback_dir"
-        return 1
-    fi
-    ROLLBACK_VENV_MOVED=true
-
-    if ! : > "$rollback_dir/complete"; then
+    if ! printf 'layout 2\n' >> "$rollback_dir/manifest" || ! touch "$rollback_dir/ready"; then
         echo "Error: could not finish the rollback point."
         abandon_rollback_point_build "$rollback_dir"
         return 1
     fi
+    if ! mv -T -- "$APP_DIR" "$rollback_dir/app"; then
+        echo "Error: could not move the installed application into the rollback folder."
+        abandon_rollback_point_build "$rollback_dir"
+        return 1
+    fi
     ROLLBACK_ACTIVE=true
+    if ! mkdir -m 00755 -- "$APP_DIR" || ! chown root:root "$APP_DIR" || ! chmod 00755 "$APP_DIR"; then
+        FAILURE_CAUSE="the new application directory could not be created"
+        echo "Error: $FAILURE_CAUSE."
+        return 1
+    fi
+    if ! report_old_application_entries "$rollback_dir/app"; then
+        FAILURE_CAUSE="the old application entries could not be listed"
+        echo "Error: $FAILURE_CAUSE."
+        return 1
+    fi
 }
 
 discard_rollback_point() {
@@ -1769,7 +1846,7 @@ discard_rollback_point() {
     rollback_dir=$(rollback_dir_path)
     if ! remove_checked_directory "$rollback_dir"; then
         echo "Error: could not remove the rollback folder $rollback_dir."
-        echo "Remove it yourself once you have confirmed the dashboard works, or the next update will refuse to run."
+        echo "Next step: run the installer again to finish handling the saved copy."
         return 1
     fi
     ROLLBACK_ACTIVE=false
@@ -1862,81 +1939,98 @@ wait_for_dashboard_ready() {
     fi
 }
 
-# Update failures only: put the saved package, environment and small files
-# back, then confirm the old version answers on its old port.
-restore_previous_installation() {
-    local rollback_dir old_port key
-
-    rollback_dir=$(rollback_dir_path)
-    echo "The update failed. Restoring the previous version."
-    if [ ! -f "$rollback_dir/complete" ]; then
-        echo "Error: the rollback point at $rollback_dir is not complete, so it cannot be used automatically."
-        print_rollback_restore_help "$rollback_dir"
-        return 1
-    fi
-    ROLLBACK_ACTIVE=true
-
-    if ! systemctl stop "$SERVICE_NAME"; then
-        echo "Error: could not stop the dashboard service, so the previous version was not put back."
-        echo "The previous version's saved files are in: $rollback_dir"
-        print_rollback_restore_help "$rollback_dir"
-        return 1
-    fi
-    if ! remove_checked_directory "$APP_DIR/simple_network_dashboard" \
-        || ! remove_checked_directory "$APP_DIR/venv"; then
-        echo "Error: could not remove the half-installed new version."
-        echo "The previous version's saved files are in: $rollback_dir"
-        print_rollback_restore_help "$rollback_dir"
-        return 1
-    fi
-    if [ "$(awk '$1 == "package" { print $2; exit }' "$rollback_dir/manifest")" = present ]; then
-        if ! mv -T -- "$rollback_dir/simple_network_dashboard" "$APP_DIR/simple_network_dashboard"; then
-            echo "Error: could not move the previous application back."
-            echo "The previous version's saved files are in: $rollback_dir"
-            print_rollback_restore_help "$rollback_dir"
+# A restoring marker makes a retry safe even after the saved app moves back.
+finish_rollback_recovery() {
+    local rollback_dir="$1" key reset_command_state
+    touch "$rollback_dir/restoring" || return 1
+    if [ -e "$UNIT_DEST" ] || systemctl is-active --quiet "$SERVICE_NAME"; then
+        if ! systemctl stop "$SERVICE_NAME"; then
+            echo "Error: could not stop the dashboard service."
             return 1
         fi
     fi
-    if ! mv -T -- "$rollback_dir/venv" "$APP_DIR/venv"; then
-        echo "Error: could not move the previous Python environment back."
-        echo "The previous version's saved files are in: $rollback_dir"
-        print_rollback_restore_help "$rollback_dir"
+    if [ -d "$rollback_dir/app" ] && [ ! -L "$rollback_dir/app" ]; then
+        if ! remove_checked_directory "$APP_DIR"; then
+            echo "Error: could not remove the half-installed new version."
+            return 1
+        fi
+        if ! mv -T -- "$rollback_dir/app" "$APP_DIR"; then
+            echo "Error: could not move the previous application back."
+            return 1
+        fi
+    fi
+    if [ ! -d "$APP_DIR" ] || [ -L "$APP_DIR" ]; then
         return 1
     fi
-    # The reset command copies are restored back to back so the two always
-    # match, as the uninstaller and the next update require.
-    for key in requirements uninstall app-reset reset-command unit; do
+    for key in reset-command unit; do
         if ! restore_rollback_small_file "$rollback_dir" "$key"; then
             echo "Error: could not restore $(rollback_small_file_path "$key")."
-            echo "The previous version's saved files are in: $rollback_dir"
-            print_rollback_restore_help "$rollback_dir"
             return 1
         fi
     done
-    if ! systemctl daemon-reload; then
-        echo "Error: systemd could not reload the restored service definition."
-        echo "The previous version's saved files are in: $rollback_dir"
-        print_rollback_restore_help "$rollback_dir"
+    # The restored copy is locked to root, so files the service account could have replaced must come from a trusted source.
+    reset_command_state=$(awk '$1 == "reset-command" { print $2; exit }' "$rollback_dir/manifest") || return 1
+    if [ "$reset_command_state" = present ]; then
+        if ! rm -f -- "$APP_DIR/snd-reset-password" \
+            || ! install -o root -g root -m 0755 "$RESET_COMMAND" "$APP_DIR/snd-reset-password"; then
+            echo "Error: could not restore $APP_DIR/snd-reset-password."
+            return 1
+        fi
+    fi
+    if ! rm -f -- "$APP_DIR/uninstall.sh" \
+        || ! install -o root -g root -m 0755 uninstall.sh "$APP_DIR/uninstall.sh"; then
+        echo "Error: could not restore $APP_DIR/uninstall.sh."
         return 1
     fi
-    # A crash loop leaves the unit in a failed state that blocks a new start.
+    if ! chown -hR root:root "$APP_DIR" || ! chmod -R go-w "$APP_DIR" \
+        || ! find -P "$APP_DIR" -type d -exec chmod 00755 {} +; then
+        echo "Error: could not lock the restored application files."
+        return 1
+    fi
+    if ! systemctl daemon-reload; then
+        echo "Error: systemd could not reload the restored service definition."
+        return 1
+    fi
     systemctl reset-failed "$SERVICE_NAME" || true
+}
 
+restore_previous_installation() {
+    local rollback_dir old_port responding=true
+    rollback_dir=$(rollback_dir_path)
+    ROLLBACK_ACTIVE=true
+    if ! finish_rollback_recovery "$rollback_dir"; then
+        if [ -n "$FAILURE_CAUSE" ]; then
+            echo "The update failed: $FAILURE_CAUSE."
+        fi
+        echo "The previous version's saved files are in: $rollback_dir"
+        echo "Next step: run the installer again (sudo bash install.sh). It will finish putting the previous version back."
+        return 1
+    fi
     if [ "$DASHBOARD_WAS_ACTIVE" = true ]; then
         old_port=$(tr -d '[:space:]' < "$rollback_dir/port") || old_port=""
         if ! systemctl start "$SERVICE_NAME" || ! wait_for_dashboard_ready "$old_port"; then
-            echo "Error: the previous files were put back, but the dashboard is not responding."
-            echo "The saved copy was kept at: $rollback_dir"
-            echo "Check: sudo systemctl status $SERVICE_NAME and sudo journalctl -u $SERVICE_NAME -n 50"
-            return 1
+            responding=false
         fi
-        echo "Previous version restored and responding."
-    else
-        echo "The previous files were put back. The service was left stopped, as it was before the update."
     fi
-    # The previous version is back; a folder that cannot be deleted is reported
-    # by discard_rollback_point and does not change that.
-    discard_rollback_point || true
+    if ! discard_rollback_point; then
+        return 1
+    fi
+    if [ -n "$FAILURE_CAUSE" ]; then
+        echo "The update failed: $FAILURE_CAUSE."
+    fi
+    if [ "$responding" = false ]; then
+        echo "The previous version was put back but is not responding."
+        echo "Next step: sudo journalctl -u $SERVICE_NAME -n 50"
+        return 1
+    fi
+    if [ -n "$FAILURE_CAUSE" ]; then
+        if [ "$DASHBOARD_WAS_ACTIVE" = true ]; then
+            echo "The previous version is restored and running."
+        else
+            echo "The previous version is restored; the service was left stopped, as it was before."
+        fi
+        echo "Next step: fix the problem above and run the installer again."
+    fi
 }
 
 # Called when an update step fails. Fresh installs have no rollback point and
@@ -1951,6 +2045,7 @@ restore_after_failed_update() {
 initialize_authentication() {
     if [ -e "$AUTH_FILE" ]; then
         if ! (cd "$APP_DIR" && "$APP_DIR/venv/bin/python" -m simple_network_dashboard.auth validate --auth-file "$AUTH_FILE"); then
+            FAILURE_CAUSE="existing authentication state is malformed or unsafe"
             echo "Error: existing authentication state is malformed or unsafe. It was not changed."
             echo "Inspect $AUTH_FILE and restore a valid state before re-running the installer."
             return 1
@@ -1960,6 +2055,7 @@ initialize_authentication() {
     fi
 
     if ! (cd "$APP_DIR" && "$APP_DIR/venv/bin/python" -m simple_network_dashboard.auth initialize --auth-file "$AUTH_FILE"); then
+        FAILURE_CAUSE="dashboard password initialization did not complete"
         echo "Error: dashboard password initialization did not complete. See the error above before continuing."
         return 1
     fi
@@ -2016,6 +2112,7 @@ EOF
 apply_new_version() {
     umask 022
     if ! copy_application_files; then
+        FAILURE_CAUSE="application files could not be copied"
         echo "Error: application files could not be copied."
         return 1
     fi
@@ -2024,32 +2121,39 @@ apply_new_version() {
     # is built at its final location. The old one only ever moves back to its
     # original path.
     if ! python3 -m venv "$APP_DIR/venv"; then
+        FAILURE_CAUSE="the Python virtual environment could not be created"
         echo "Error: the Python virtual environment could not be created."
         return 1
     fi
     if ! chown root:root "$APP_DIR/venv" || ! chmod 00755 "$APP_DIR/venv"; then
+        FAILURE_CAUSE="the Python virtual environment permissions could not be set"
         echo "Error: the Python virtual environment permissions could not be set."
         return 1
     fi
     # Root builds the environment on purpose, so pip's warning about it is noise.
     export PIP_ROOT_USER_ACTION=ignore
     if ! "$APP_DIR/venv/bin/pip" install --require-hashes -r "$APP_DIR/requirements.txt" --quiet --no-cache-dir; then
+        FAILURE_CAUSE="the dashboard's Python packages could not be installed"
         echo "Error: the dashboard's Python packages could not be installed."
         return 1
     fi
     if ! chown -hR root:root "$APP_DIR/venv" || ! chmod -R go-w "$APP_DIR/venv" \
         || ! find -P "$APP_DIR/venv" -type d -exec chmod 00755 {} +; then
+        FAILURE_CAUSE="the Python virtual environment permissions could not be set"
         echo "Error: the Python virtual environment permissions could not be set."
         return 1
     fi
     if ! "$APP_DIR/venv/bin/python" -m compileall -q "$APP_DIR/simple_network_dashboard"; then
+        FAILURE_CAUSE="the dashboard's Python package could not be precompiled"
         echo "Error: the dashboard's Python package could not be precompiled."
         return 1
     fi
 
+    FAILURE_CAUSE="dashboard password initialization or validation failed"
     if ! initialize_authentication; then
         return 1
     fi
+    FAILURE_CAUSE="dashboard password-reset command installation failed"
     if ! install_reset_command; then
         echo "Error: dashboard password-reset command installation failed."
         return 1
@@ -2057,30 +2161,39 @@ apply_new_version() {
 
     # Create systemd service file
     if ! write_service_unit; then
+        FAILURE_CAUSE="the systemd service file could not be written"
         echo "Error: the systemd service file could not be written."
         return 1
     fi
     if ! systemctl daemon-reload; then
+        FAILURE_CAUSE="systemd could not reload the service definition"
         echo "Error: systemd could not reload the service definition."
         return 1
     fi
     if ! systemctl enable "$SERVICE_NAME" --quiet; then
+        FAILURE_CAUSE="the dashboard service could not be enabled"
         echo "Error: the dashboard service could not be enabled."
         return 1
     fi
+    FAILURE_CAUSE="dashboard service did not become ready on its loopback backend"
     if ! start_dashboard_backend; then
         return 1
     fi
+    FAILURE_CAUSE=""
 }
 
-# Updates save the old package, environment and small files before anything is
+# Updates save the entire old application and the two outside files before anything is
 # replaced, so a failed update can put the working version back. The saved copy
 # is kept until main() has published the dashboard and the update has fully
 # landed. Returns 1 on any failure, after restoring the previous version when
 # there is one.
-update_application() {
+prepare_application_update() {
     if [ "$UPDATE_ELIGIBLE" = true ]; then
         if ! create_rollback_point; then
+            if [ "$ROLLBACK_ACTIVE" = true ]; then
+                restore_after_failed_update || true
+                return 1
+            fi
             echo "Error: the rollback point could not be built, so the update was not started."
             if [ "$DASHBOARD_WAS_ACTIVE" = true ]; then
                 if systemctl start "$SERVICE_NAME"; then
@@ -2092,7 +2205,9 @@ update_application() {
             return 1
         fi
     fi
+}
 
+update_application() {
     if ! apply_new_version; then
         restore_after_failed_update || true
         return 1
@@ -2104,9 +2219,11 @@ update_application() {
 # step changed. The caller restores the previous version.
 publish_dashboard_endpoint() {
     if ! write_caddy_proxy_config; then
+        FAILURE_CAUSE="the dashboard proxy configuration could not be published"
         return 1
     fi
     if ! export_caddy_root_certificate; then
+        FAILURE_CAUSE="Caddy root certificate export failed"
         echo "Error: Caddy root certificate export failed; restoring the dashboard proxy configuration before firewall changes."
         if ! rollback_caddy_proxy_config; then
             echo "Error: Caddy rollback after certificate export failure was incomplete."
@@ -2114,12 +2231,14 @@ publish_dashboard_endpoint() {
         return 1
     fi
     if ! snapshot_dashboard_ufw_ports; then
+        FAILURE_CAUSE="the dashboard firewall rules could not be read"
         if ! rollback_caddy_proxy_config; then
             echo "Error: Caddy rollback after the firewall read failure was incomplete."
         fi
         return 1
     fi
     if ! configure_ufw_https; then
+        FAILURE_CAUSE="the dashboard firewall rules could not be configured"
         undo_dashboard_ufw_change || true
         if ! rollback_caddy_proxy_config; then
             echo "Error: Caddy rollback after firewall failure was incomplete."
@@ -2146,11 +2265,10 @@ fi
 if ! parse_install_arguments "$@"; then
     exit 1
 fi
-if ! verify_reset_command_destination; then
+if ! resume_leftover_rollback_folder; then
     exit 1
 fi
-# A folder left by an unfinished update is the only copy of the old version.
-if ! refuse_leftover_rollback_folder; then
+if ! verify_reset_command_destination; then
     exit 1
 fi
 
@@ -2163,20 +2281,6 @@ PUBLIC_ORIGIN="https://${HTTPS_HOST,,}"
 if [ "$HTTPS_PORT" -ne 443 ]; then
     PUBLIC_ORIGIN="${PUBLIC_ORIGIN}:${HTTPS_PORT}"
 fi
-if ! install_caddy_if_fresh; then
-    exit 1
-fi
-if ! verify_caddy_persistent_storage; then
-    exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# Pick a port
-# ---------------------------------------------------------------------------
-if ! select_backend_port; then
-    exit 1
-fi
-
 echo "Installing Simple Network Dashboard..."
 
 # Check Python 3
@@ -2202,8 +2306,27 @@ fi
 
 # Decide from what is actually installed whether this is an update that can be
 # rolled back, before anything below creates files in the application folder.
-detect_existing_installation
-if [ "$UPDATE_ELIGIBLE" = true ] && ! check_disk_space_for_update; then
+if ! detect_existing_installation; then
+    exit 1
+fi
+if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    DASHBOARD_WAS_ACTIVE=true
+fi
+if ! preflight_python_environment; then
+    exit 1
+fi
+
+if ! install_caddy_if_fresh; then
+    exit 1
+fi
+if ! verify_caddy_persistent_storage; then
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Pick a port
+# ---------------------------------------------------------------------------
+if ! select_backend_port; then
     exit 1
 fi
 
@@ -2226,7 +2349,7 @@ fi
 # Stop the service (handles re-runs for updates). An update stops it even when
 # it is not active, so a crash-looping service cannot restart over the files
 # being moved. The stop must succeed before any file is touched.
-if [ "$UPDATE_ELIGIBLE" = true ] && [ -e "$UNIT_DEST" ]; then
+if [ -e "$UNIT_DEST" ]; then
     if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
         DASHBOARD_WAS_ACTIVE=true
     fi
@@ -2242,14 +2365,21 @@ elif systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
     fi
 fi
 
-# Application files are owned by root and readable by the service account.
+# Migrate legacy runtime files before moving the entire application folder.
 umask 022
-mkdir -p "$APP_DIR/simple_network_dashboard"
-chown root:root "$APP_DIR" "$APP_DIR/simple_network_dashboard"
-chmod 00755 "$APP_DIR" "$APP_DIR/simple_network_dashboard"
-
-# Keep private runtime state outside the replaceable application directory.
 repair_runtime_storage
+
+if ! prepare_application_update; then
+    exit 1
+fi
+if ! mkdir -p "$APP_DIR/simple_network_dashboard" \
+    || ! chown root:root "$APP_DIR" "$APP_DIR/simple_network_dashboard" \
+    || ! chmod 00755 "$APP_DIR" "$APP_DIR/simple_network_dashboard"; then
+    FAILURE_CAUSE="the application directory permissions could not be set"
+    echo "Error: $FAILURE_CAUSE."
+    restore_after_failed_update || true
+    exit 1
+fi
 
 if ! update_application; then
     exit 1
@@ -2258,20 +2388,22 @@ if ! publish_dashboard_endpoint; then
     restore_after_failed_update || true
     exit 1
 fi
-# The new version is fully working. The saved copy and the old flat layout go
-# last, in this order, because a restored old version runs from them. Leftover
-# Caddy temporary files do not block the rest, since a leftover saved copy
-# would make the next update refuse to run.
+# The new version is fully working. Mark it before deleting the saved copy.
+if [ "$ROLLBACK_ACTIVE" = true ]; then
+    if ! : > "$(rollback_dir_path)/landed"; then
+        FAILURE_CAUSE="the finished update could not be recorded"
+        undo_dashboard_ufw_change || true
+        rollback_caddy_proxy_config || true
+        restore_after_failed_update || true
+        exit 1
+    fi
+fi
 cleanup_failed=false
 if ! discard_caddy_proxy_rollback; then
     echo "Error: could not remove temporary Caddy rollback files."
     cleanup_failed=true
 fi
 if ! discard_rollback_point; then
-    exit 1
-fi
-if ! remove_legacy_application_files; then
-    echo "Error: legacy application cleanup failed."
     exit 1
 fi
 if [ "$cleanup_failed" = true ]; then

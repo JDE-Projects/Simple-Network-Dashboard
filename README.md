@@ -44,9 +44,14 @@ The password reset command refuses to run if application files are owned by
 or writable by anyone other than root. Run the latest installer if it reports
 unsafe application files.
 
-On a fresh install, application files in `/opt/simple-network-dashboard`,
+Application files in `/opt/simple-network-dashboard`,
 including the Python environment, are root-owned and read-only to the `snd`
-service account. The installer does not add your user to the `snd` group.
+service account. An update replaces the whole application folder from the
+release, lists files that are not part of the release, and deletes them with
+the saved copy after success. If an update fails, the installer automatically
+puts the previous version back. Running the installer again puts back the
+previous version after an interrupted update. The installer does not add
+your user to the `snd` group.
 If an older installer added you to that group, you can remove your membership
 with `sudo gpasswd -d "$USER" snd`.
 
