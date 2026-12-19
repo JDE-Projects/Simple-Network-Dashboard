@@ -522,6 +522,225 @@ def test_validation_happens_before_caddy_configuration_publication() -> None:
     assert validation < publication < reload
 
 
+_CADDY_PUBLICATION_SETUP = r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+CADDY_APP_CONFIG="$tmp/simple-network-dashboard.caddy"
+CADDY_IMPORT_LINE="import $CADDY_APP_CONFIG"
+CADDY_BINARY=caddy
+HTTPS_HOST=dashboard.lan
+HTTPS_BIND=10.0.0.4
+HTTPS_PORT=443
+PORT=3000
+printf ':80 { respond "shared" }\n' > "$CADDY_CONFIG_PATH"
+caddy() { :; }
+systemctl() { :; }
+'''
+
+
+def test_proxy_publication_never_installs_over_caddyfile() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+install() {
+    printf '%s\n' "${@: -1}" >> "$tmp/install-destinations"
+    [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1
+    command install "$@"
+}
+write_caddy_proxy_config
+grep -Fxq "$CADDY_IMPORT_LINE" "$CADDY_CONFIG_PATH"
+grep -Fxq "$CADDY_APP_CONFIG" "$tmp/install-destinations"
+if grep -Fxq "$CADDY_CONFIG_PATH" "$tmp/install-destinations"; then exit 10; fi
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_proxy_failed_publication_and_caddyfile_restore_keeps_backups() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+cp "$CADDY_CONFIG_PATH" "$tmp/original-caddy"
+cp() {
+    [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1
+    command cp "$@"
+}
+if write_caddy_proxy_config > "$tmp/output"; then exit 10; fi
+cat "$tmp/output"
+backups=("$tmp"/.simple-network-dashboard-Caddyfile-backup.*)
+cmp "${backups[0]}" "$tmp/original-caddy"
+grep -Fq "kept at: ${backups[0]}" "$tmp/output"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "previous Caddyfile could not be restored" in result.stdout
+    assert "kept at" in result.stdout
+
+
+def test_proxy_failed_reload_and_app_restore_keeps_backups() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+printf '%s\nlocalhost { respond "dashboard" }\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+cp "$CADDY_CONFIG_PATH" "$tmp/original-caddy"
+cp "$CADDY_APP_CONFIG" "$tmp/original-app"
+stat() {
+    if [ "${@: -1}" = "$CADDY_APP_CONFIG" ]; then
+        printf '0:0:644\n'
+    else
+        command stat "$@"
+    fi
+}
+systemctl() { [ "$1" = is-active ]; }
+install() {
+    if [ "${@: -1}" = "$CADDY_APP_CONFIG" ] && [[ "${@: -2:1}" == */.simple-network-dashboard-proxy-backup.* ]]; then
+        return 1
+    fi
+    command install "$@"
+}
+if write_caddy_proxy_config > "$tmp/output"; then exit 10; fi
+cat "$tmp/output"
+caddy_backups=("$tmp"/.simple-network-dashboard-Caddyfile-backup.*)
+app_backups=("$tmp"/.simple-network-dashboard-proxy-backup.*)
+cmp "${caddy_backups[0]}" "$tmp/original-caddy"
+cmp "${app_backups[0]}" "$tmp/original-app"
+grep -Fxq "Caddy backup files were kept at: ${caddy_backups[0]} and ${app_backups[0]}" "$tmp/output"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Caddy reload failed" in result.stdout
+    assert "previous dashboard proxy config could not be restored" in result.stdout
+    assert "kept at" in result.stdout
+
+
+def test_proxy_failed_reload_with_successful_restore_removes_backups() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+cp "$CADDY_CONFIG_PATH" "$tmp/original-caddy"
+systemctl() { [ "$1" = is-active ]; }
+if write_caddy_proxy_config; then exit 10; fi
+cmp "$CADDY_CONFIG_PATH" "$tmp/original-caddy"
+[ ! -e "$CADDY_APP_CONFIG" ]
+shopt -s nullglob
+backups=("$tmp"/.simple-network-dashboard-*backup*)
+[ "${#backups[@]}" -eq 0 ]
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Caddy reload failed" in result.stdout
+    assert "rollback reload of Caddy also failed" in result.stdout
+    assert "kept at" not in result.stdout
+
+
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+@pytest.mark.parametrize("kind", ["symlink", "missing"])
+def test_publish_caddyfile_refuses_unsafe_destination(script: str, kind: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    setup = (
+        'MSYS=winsymlinks:nativestrict ln -s "$tmp/target" "$CADDY_CONFIG_PATH" || exit 77\n'
+        '[ -L "$CADDY_CONFIG_PATH" ] || exit 77\n'
+        if kind == "symlink"
+        else ''
+    )
+    check = (
+        '[ -L "$CADDY_CONFIG_PATH" ]'
+        if kind == "symlink"
+        else '[ ! -e "$CADDY_CONFIG_PATH" ] && [ ! -L "$CADDY_CONFIG_PATH" ]'
+    )
+    result = run(
+        r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+printf 'original\n' > "$tmp/target"
+cp "$tmp/target" "$tmp/original"
+printf 'replacement\n' > "$tmp/source"
+'''
+        + setup
+        + r'''
+if output=$(publish_caddyfile "$tmp/source" 2>&1); then exit 10; fi
+printf '%s\n' "$output"
+[[ "$output" == *"$CADDY_CONFIG_PATH"* ]]
+cmp "$tmp/target" "$tmp/original"
+'''
+        + check
+    )
+
+    if result.returncode == 77 and os.name == "nt":
+        pytest.skip("The current Windows test account cannot create symlinks")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error:" in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux file modes are required")
+def test_proxy_publication_preserves_restricted_caddyfile_mode() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+chmod 0640 "$CADDY_CONFIG_PATH"
+write_caddy_proxy_config
+grep -Fxq "$CADDY_IMPORT_LINE" "$CADDY_CONFIG_PATH"
+[ "$(stat -c %a "$CADDY_CONFIG_PATH")" = 640 ]
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux file modes are required")
+def test_failed_proxy_publication_restore_preserves_restricted_caddyfile_mode() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+chmod 0640 "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/original"
+cp() {
+    command cp "$@" || return 1
+    if [ "${@: -1}" = "$CADDY_CONFIG_PATH" ] && [[ "${@: -2:1}" == */.simple-network-dashboard-Caddyfile.* ]]; then
+        return 1
+    fi
+}
+if write_caddy_proxy_config; then exit 10; fi
+cmp "$CADDY_CONFIG_PATH" "$tmp/original"
+[ ! -e "$CADDY_APP_CONFIG" ]
+[ "$(stat -c %a "$CADDY_CONFIG_PATH")" = 640 ]
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "publication failed" in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux file modes are required")
+def test_proxy_rollback_preserves_restricted_caddyfile_mode() -> None:
+    result = _run_install(
+        _CADDY_PUBLICATION_SETUP
+        + r'''
+chmod 0640 "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/original"
+CADDY_ROLLBACK_CADDYFILE="$tmp/backup-caddy"
+CADDY_ROLLBACK_APP_CONFIG="$tmp/backup-app"
+CADDY_ROLLBACK_HAD_APP_CONFIG=false
+cp "$CADDY_CONFIG_PATH" "$CADDY_ROLLBACK_CADDYFILE"
+: > "$CADDY_ROLLBACK_APP_CONFIG"
+printf '%s\n' "$CADDY_IMPORT_LINE" >> "$CADDY_CONFIG_PATH"
+printf '%s\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+rollback_caddy_proxy_config
+cmp "$CADDY_CONFIG_PATH" "$tmp/original"
+[ ! -e "$CADDY_APP_CONFIG" ]
+[ "$(stat -c %a "$CADDY_CONFIG_PATH")" = 640 ]
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_backend_must_start_before_proxy_and_firewall_are_attempted() -> None:
     result = _run_install(
         r'''
@@ -564,7 +783,14 @@ publish_count=0
 install() {{
     publish_count=$((publish_count + 1))
     if [ "$publish_count" -eq {failed_publication} ]; then return 1; fi
-    cp "${{@: -2:1}}" "${{@: -1}}"
+    command cp "${{@: -2:1}}" "${{@: -1}}"
+}}
+cp() {{
+    if [ "${{@: -1}}" = "$CADDY_CONFIG_PATH" ]; then
+        publish_count=$((publish_count + 1))
+        if [ "$publish_count" -eq {failed_publication} ]; then return 1; fi
+    fi
+    command cp "$@"
 }}
 if write_caddy_proxy_config; then exit 10; fi
 cmp "$CADDY_CONFIG_PATH" "$tmp/original"
@@ -698,11 +924,12 @@ HTTPS_PORT=443
 PORT=3000
 printf ':80 { respond "shared" }\n' > "$CADDY_CONFIG_PATH"
 caddy() { :; }
-publish_count=0
 install() {
-    publish_count=$((publish_count + 1))
-    [ "$publish_count" -eq 1 ] && command cp "${@: -2:1}" "${@: -1}" && return 0
-    return 1
+    command cp "${@: -2:1}" "${@: -1}"
+}
+cp() {
+    [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1
+    command cp "$@"
 }
 if write_caddy_proxy_config; then exit 10; fi
 rm -rf "$tmp"
@@ -793,8 +1020,8 @@ rm -rf "$tmp"
 
 @pytest.mark.parametrize("failure", ["publish", "reload"])
 def test_uninstall_failure_restores_owned_proxy(failure: str) -> None:
-    install_override = (
-        'install() { return 1; }'
+    failure_override = (
+        'cp() { [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1; command cp "$@"; }'
         if failure == "publish"
         else 'systemctl() { reload_count=$((reload_count + 1)); [ "$reload_count" -gt 1 ]; }'
     )
@@ -812,7 +1039,7 @@ stat() {{ printf '0:0:644\n'; }}
 caddy() {{ :; }}
 inspect_caddy_for_cleanup() {{ CADDY_BINARY=caddy; }}
 reload_count=0
-{install_override}
+{failure_override}
 if remove_dashboard_caddy_integration; then exit 10; fi
 cmp "$CADDY_CONFIG_PATH" "$tmp/original-caddy"
 cmp "$CADDY_APP_CONFIG" "$tmp/original-app"

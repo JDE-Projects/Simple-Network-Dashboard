@@ -68,8 +68,18 @@ inspect_caddy_for_cleanup() {
     CADDY_BINARY=$(command -v caddy)
 }
 
+# Copy in place to keep the administrator's ownership and permissions.
+publish_caddyfile() {
+    if [ ! -f "$CADDY_CONFIG_PATH" ] || [ -L "$CADDY_CONFIG_PATH" ]; then
+        echo "Error: Caddyfile path is not a regular file: $CADDY_CONFIG_PATH"
+        return 1
+    fi
+    cp -T -- "$1" "$CADDY_CONFIG_PATH"
+}
+
 remove_dashboard_caddy_integration() {
     local config_dir staged_caddyfile backup_caddyfile backup_app_config had_app_config=false import_counts import_count managed_import_count validate_output
+    local restore_failed=false
 
     if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ]; } && ! is_owned_caddy_app_config; then
         echo "Error: dashboard Caddy proxy config is not a root-owned marked regular file; refusing to remove it."
@@ -123,21 +133,51 @@ remove_dashboard_caddy_integration() {
         had_app_config=true
     fi
     if { [ "$had_app_config" = true ] && ! mv -- "$CADDY_APP_CONFIG" "$backup_app_config"; } \
-        || ! install -m 0644 -- "$staged_caddyfile" "$CADDY_CONFIG_PATH"; then
+        || ! publish_caddyfile "$staged_caddyfile"; then
         echo "Error: Caddy cleanup publication failed; restoring the dashboard proxy configuration."
-        install -m 0644 -- "$backup_caddyfile" "$CADDY_CONFIG_PATH" || echo "Error: previous Caddyfile could not be restored."
+        publish_caddyfile "$backup_caddyfile" || {
+            echo "Error: previous Caddyfile could not be restored."
+            restore_failed=true
+        }
         if [ "$had_app_config" = true ] && [ -f "$backup_app_config" ]; then
-            mv -- "$backup_app_config" "$CADDY_APP_CONFIG" || echo "Error: dashboard proxy config could not be restored."
+            mv -- "$backup_app_config" "$CADDY_APP_CONFIG" || {
+                echo "Error: dashboard proxy config could not be restored."
+                restore_failed=true
+            }
+        fi
+        if [ "$restore_failed" = true ]; then
+            if [ "$had_app_config" = true ] && [ -f "$backup_app_config" ]; then
+                trap 'rm -f -- "$staged_caddyfile"' RETURN
+                echo "Caddy backup files were kept at: $backup_caddyfile and $backup_app_config"
+            else
+                trap 'rm -f -- "$staged_caddyfile" "$backup_app_config"' RETURN
+                echo "Caddy backup files were kept at: $backup_caddyfile"
+            fi
         fi
         return 1
     fi
     if ! systemctl reload caddy; then
         echo "Error: Caddy reload failed; restoring the dashboard proxy configuration."
-        install -m 0644 -- "$backup_caddyfile" "$CADDY_CONFIG_PATH" || echo "Error: previous Caddyfile could not be restored."
+        publish_caddyfile "$backup_caddyfile" || {
+            echo "Error: previous Caddyfile could not be restored."
+            restore_failed=true
+        }
         if [ "$had_app_config" = true ] && [ -f "$backup_app_config" ]; then
-            mv -- "$backup_app_config" "$CADDY_APP_CONFIG" || echo "Error: dashboard proxy config could not be restored."
+            mv -- "$backup_app_config" "$CADDY_APP_CONFIG" || {
+                echo "Error: dashboard proxy config could not be restored."
+                restore_failed=true
+            }
         fi
         systemctl reload caddy || echo "Error: rollback reload of Caddy also failed."
+        if [ "$restore_failed" = true ]; then
+            if [ "$had_app_config" = true ] && [ -f "$backup_app_config" ]; then
+                trap 'rm -f -- "$staged_caddyfile"' RETURN
+                echo "Caddy backup files were kept at: $backup_caddyfile and $backup_app_config"
+            else
+                trap 'rm -f -- "$staged_caddyfile" "$backup_app_config"' RETURN
+                echo "Caddy backup files were kept at: $backup_caddyfile"
+            fi
+        fi
         return 1
     fi
     rm -f -- "$backup_app_config"
