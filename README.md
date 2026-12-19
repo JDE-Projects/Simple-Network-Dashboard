@@ -159,6 +159,38 @@ Open **Help > Check for updates** to check for a newer release. If one is availa
    sign-in, and the browser's other dashboard tabs stop receiving updates within
    about ten seconds.
 
+## Backup and restore
+
+Choose **File > Backup & Restore…**. The window has a **Backup** tab and a
+**Restore** tab.
+
+- **Download backup** saves one file, `snd-backup-YYYY-MM-DD.json`, holding
+  every device, its saved commands, and the dashboard settings.
+- A backup never holds the dashboard password, SNMP logins, or approved SSH
+  host keys. After restoring onto a new server, re-enter each device's SNMP
+  login and approve each device's SSH key when you first connect.
+- The backup file holds device hostnames, usernames, and command text. Keep it
+  private. Only restore a backup you made yourself: its saved commands can run
+  with sudo.
+- On the **Restore** tab, **Choose backup file…** checks the file and shows how
+  many devices and saved commands it holds, the date it was made, and the
+  dashboard version that made it. A file that fails any check is refused as a
+  whole with the reason, and nothing changes. A backup made by a newer
+  dashboard version is refused.
+- **Restore…** asks you to confirm, then replaces all devices, saved commands,
+  and settings. SNMP logins are kept only for devices that match the backup
+  (same device, host, and port). The others are deleted. Your password and
+  approved SSH host keys stay as they are.
+- The dashboard then restarts on its own, closing every open SSH session, and
+  the page reconnects. Running without the system service (a local test run),
+  it asks you to restart it by hand, and changes cannot be saved until you do.
+- Before writing, the dashboard copies the previous `devices.json`,
+  `devices.json.bak`, and `settings.json` into the `pre-restore` folder in
+  `/var/lib/simple-network-dashboard`. Each restore replaces that copy. If a
+  restore fails, the dashboard puts the previous data back and shows an
+  error. If the dashboard stops partway through a restore, it puts the
+  previous data back the next time it starts and says so in its log.
+
 ## SNMP logins and polling
 
 - The device must be online when you add or re-enter its SNMP login. The
