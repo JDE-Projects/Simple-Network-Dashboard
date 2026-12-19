@@ -1693,8 +1693,7 @@ preflight_python_environment() (
         report_preflight_failure "the temporary Python environment could not be created"
         return 1
     fi
-    export PIP_ROOT_USER_ACTION=ignore
-    if ! "$staging_dir/venv/bin/pip" install --require-hashes -r requirements.txt --quiet --no-cache-dir; then
+    if ! PIP_ROOT_USER_ACTION=ignore "$staging_dir/venv/bin/pip" install --require-hashes -r requirements.txt --quiet --no-cache-dir; then
         report_preflight_failure "the dashboard's Python packages could not be installed in the temporary environment"
         return 1
     fi
