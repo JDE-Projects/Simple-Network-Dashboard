@@ -1,0 +1,482 @@
+"""Authenticated backup download, validation, restore, and crash recovery."""
+
+import asyncio
+import base64
+import copy
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from simple_network_dashboard import (
+    APP_VERSION,
+    backup,
+    main,
+    persistence,
+    runtime_state,
+)
+from simple_network_dashboard.config import (
+    APP_NAME,
+    BACKUP_FORMAT,
+    MAX_COMMAND_LEN,
+    MAX_CONFIG_BYTES,
+    MAX_DEVICES,
+    MAX_NAME_LEN,
+    MAX_REQUEST_BODY_BYTES,
+    MAX_RESTORE_BODY_BYTES,
+)
+from tests import test_snmp_settings
+from tests.app_files import app_modules
+from tests.test_device_commands import _csrf_headers
+from tests.test_snmp_settings import (
+    COMMAND,
+    CUSTOM_SETTINGS,
+    DEVICE,
+    KEYS,
+    LOGIN,
+    post_device,
+)
+
+snmp_app = test_snmp_settings.snmp_app
+
+
+def _device(number=1, **fields):
+    return persistence._device_record({**DEVICE, "id": f"dev_{number:012x}", "commands": [COMMAND], **fields})
+
+
+def _backup(devices=None, enabled=False):
+    return {
+        "_app": APP_NAME, "_backup_format": BACKUP_FORMAT, "app_version": APP_VERSION,
+        "created": "2026-12-18T12:00:00+00:00", "devices": [_device()] if devices is None else devices,
+        "settings": {"auto_update_check": enabled},
+    }
+
+
+def _write(path, obj):
+    path.write_bytes(json.dumps(obj).encode())
+
+
+def _saved(devices):
+    return {"_app": APP_NAME, "devices": devices}
+
+
+def _snapshot(directory):
+    return {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+
+def _restore(client, action, data):
+    body = data if isinstance(data, bytes) else json.dumps(data).encode()
+    return client.post(f"/api/restore/{action}", content=body, headers=_csrf_headers(client))
+
+
+@pytest.fixture
+def storage(snmp_app, tmp_path, monkeypatch):
+    for name, filename in (
+        ("DEVICES_FILE", "devices.json"), ("SETTINGS_FILE", "settings.json"),
+        ("SNMP_CREDENTIALS_FILE", "snmp-credentials.json"),
+        ("RESTORE_MARKER_FILE", "restore-in-progress"), ("PRE_RESTORE_DIR", "pre-restore"),
+    ):
+        monkeypatch.setattr(backup, name, str(tmp_path / filename))
+    monkeypatch.setattr(main, "SETTINGS_FILE", backup.SETTINGS_FILE)
+    monkeypatch.setattr(main, "_restarting", False)
+    monkeypatch.setattr(main, "_restoring", False)
+    monkeypatch.setattr(main, "_shutdown_handler", None)
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    (tmp_path / "known_hosts").write_bytes(b"test host key")
+    (tmp_path / "caddy-root-ca.crt").write_bytes(b"test certificate")
+    return tmp_path
+
+
+@pytest.fixture
+def client(storage, snmp_app, monkeypatch):
+    start, _ = snmp_app
+    with start() as signed_in:
+        monkeypatch.setattr(main, "_lifespan_started_at", time.monotonic() - 60)
+        yield signed_in
+
+
+def test_backup_download(storage, client):
+    saved = post_device(client, commands=[COMMAND]).json()["devices"]
+    _write(storage / "settings.json", {"auto_update_check": False})
+    _write(storage / "snmp-credentials.json", {"private": "secret SNMP material"})
+    response = client.get("/api/backup")
+    assert response.status_code == 200
+    data = response.json()
+    expected = {**_backup(saved), "created": data["created"]}
+    assert data == expected
+    assert datetime.fromisoformat(data["created"]).utcoffset() == timezone.utc.utcoffset(None)
+    assert response.headers["content-disposition"] == f'attachment; filename="snd-backup-{data["created"][:10]}.json"'
+    assert response.headers["cache-control"] == "no-store"
+    assert "backup.py" in app_modules()
+    print("GET /api/backup", response.status_code, response.json())
+
+
+def test_backup_round_trip(client):
+    assert post_device(client, commands=[COMMAND]).json()["ok"]
+    downloaded = client.get("/api/backup")
+    response = _restore(client, "check", downloaded.content)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "summary": {
+        "devices": 1, "commands": 1, "created": downloaded.json()["created"], "app_version": APP_VERSION,
+    }}
+    print("POST /api/restore/check", response.status_code, response.json())
+
+
+def test_check_changes_nothing(client, storage):
+    before = _snapshot(storage)
+    assert _restore(client, "check", _backup()).status_code == 200
+    assert _snapshot(storage) == before
+
+
+def _bad_input(case):
+    data = _backup()
+    device = data["devices"][0]
+    if case == "utf8":
+        return b"\xff"
+    if case == "duplicate_key":
+        return json.dumps(data).replace('"_app":', '"_app": "duplicate", "_app":', 1).encode()
+    if case == "depth":
+        return b"[" * 40 + b"0" + b"]" * 40
+    if case == "app":
+        data["_app"] = "Other app"
+    elif case == "format":
+        data["_backup_format"] = True
+    elif case == "newer":
+        data["app_version"] = "999.0.0"
+    elif case == "malformed":
+        data["app_version"] = "1.bad.0"
+    elif case == "top_field":
+        data["unexpected"] = True
+    elif case == "setting":
+        data["settings"]["auto_update_check"] = "false"
+    elif case == "id":
+        device["id"] = "dev_ABCDEF123456"
+    elif case == "duplicate_id":
+        data["devices"].append(copy.deepcopy(device))
+    elif case == "device_count":
+        data["devices"] = [_device(i) for i in range(MAX_DEVICES + 1)]
+    elif case == "name_length":
+        device["name"] = "x" * (MAX_NAME_LEN + 1)
+    elif case == "device_field":
+        device["unexpected"] = True
+    elif case == "config_size":
+        commands = [{**COMMAND, "command": "x" * MAX_COMMAND_LEN}] * 140
+        data["devices"] = [_device(1, commands=commands), _device(2, commands=commands)]
+        assert len(json.dumps(data["devices"])) > MAX_CONFIG_BYTES
+    elif case == "snmp_login":
+        device["snmp_login"] = LOGIN
+    elif case == "command_field":
+        device["commands"][0]["extra"] = True
+    elif case == "settings_field":
+        data["settings"]["extra"] = False
+    elif case == "created":
+        data["created"] = "yesterday"
+    elif case == "unicode":
+        data["created"] = "2026-12-18\ud80012:00:00+00:00"
+    return data
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("utf8", "UTF-8"), ("duplicate_key", "Duplicate JSON key"), ("depth", "nesting"),
+    ("app", "_app"), ("format", "_backup_format"), ("newer", "newer"),
+    ("malformed", "app_version"), ("top_field", "top-level field"),
+    ("setting", "auto_update_check"), ("id", "device ID"), ("duplicate_id", "duplicated"),
+    ("device_count", "MAX_DEVICES"), ("name_length", "name"), ("device_field", "Unknown field"),
+    ("config_size", "MAX_CONFIG_BYTES"), ("snmp_login", "snmp_login"),
+    ("command_field", "Unknown field"), ("settings_field", "auto_update_check"), ("created", "created"),
+    ("unicode", "Unicode"),
+])
+def test_rejects_each_bad_input(client, storage, case, reason):
+    before = _snapshot(storage)
+    data = _bad_input(case)
+    for action in ("check", "apply"):
+        response = _restore(client, action, data)
+        assert response.status_code == 400
+        assert response.json()["ok"] is False
+        assert reason in response.json()["error"]
+        assert _snapshot(storage) == before
+
+
+def test_body_limits(client):
+    body = json.dumps(_backup()).encode()
+    mid = body.ljust(MAX_REQUEST_BODY_BYTES + 1, b" ")
+    assert len(mid) < MAX_RESTORE_BODY_BYTES
+    assert _restore(client, "check", mid).status_code == 200
+    assert _restore(client, "check", body.ljust(MAX_RESTORE_BODY_BYTES + 1, b" ")).status_code == 413
+    assert _restore(client, "apply", body.ljust(MAX_RESTORE_BODY_BYTES + 1, b" ")).status_code == 413
+    assert client.post("/api/devices", content=mid, headers=_csrf_headers(client)).status_code == 413
+
+
+def test_apply_replaces_data(client, storage):
+    assert post_device(client).json()["ok"]
+    before = _snapshot(storage)
+    data = _backup([_device(4), _device(5)])
+    response = _restore(client, "apply", data)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "restart": "manual"}
+    assert json.loads((storage / "devices.json").read_bytes()) == _saved(data["devices"])
+    assert (storage / "devices.json.bak").read_bytes() == (storage / "devices.json").read_bytes()
+    assert json.loads((storage / "settings.json").read_bytes()) == data["settings"]
+    for name in ("auth.json", "known_hosts", "sessions.json", "caddy-root-ca.crt"):
+        assert (storage / name).read_bytes() == before[Path(name)]
+    for name in ("devices.json", "devices.json.bak"):
+        assert (storage / "pre-restore" / name).read_bytes() == before[Path(name)]
+    assert not (storage / "restore-in-progress").exists()
+    print("POST /api/restore/apply", response.status_code, response.json())
+
+
+def test_apply_filters_snmp(client, storage, monkeypatch):
+    async def keys(*args):
+        return KEYS
+
+    monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
+    devices = [post_device(client, **CUSTOM_SETTINGS, snmp_login=LOGIN).json()["devices"][-1]
+               for _ in range(4)]
+    original = json.loads((storage / "snmp-credentials.json").read_bytes())["devices"]
+    matching, removed, changed_host, changed_port = devices
+    changed_host = {**changed_host, "host": "192.0.2.2"}
+    changed_port = {**changed_port, "snmp": {"enabled": True, "port": 161}}
+    assert _restore(client, "apply", _backup([matching, changed_host, changed_port])).status_code == 200
+    actual = json.loads((storage / "snmp-credentials.json").read_bytes())["devices"]
+    assert actual == {matching["id"]: original[matching["id"]]}
+    assert removed["id"] not in actual
+    assert not (storage / "pre-restore" / "snmp-credentials.json").exists()
+
+
+@pytest.mark.parametrize("refusal, reason", [
+    ("restarting", "already restarting"), ("recent", "just started"),
+    ("restoring", "restore is in progress"), ("snmp", "SNMP login file"),
+])
+def test_apply_refusals(client, storage, monkeypatch, refusal, reason):
+    if refusal == "restarting":
+        monkeypatch.setattr(main, "_restarting", True)
+    elif refusal == "recent":
+        monkeypatch.setattr(main, "_lifespan_started_at", time.monotonic())
+    elif refusal == "restoring":
+        monkeypatch.setattr(main, "_restoring", True)
+    else:
+        main._snmp_store.available = False
+    before = _snapshot(storage)
+    response = _restore(client, "apply", _backup())
+    assert response.status_code == 409
+    assert reason in response.json()["error"]
+    assert _snapshot(storage) == before
+
+
+def test_apply_in_recovery_mode(client, storage):
+    runtime_state._recovery_mode = True
+    (storage / "devices.json").write_bytes(b"\xff\x00invalid")
+    assert _restore(client, "apply", _backup()).status_code == 200
+    assert json.loads((storage / "devices.json").read_bytes()) == _saved(_backup()["devices"])
+    assert (storage / "pre-restore" / "devices.json").read_bytes() == b"\xff\x00invalid"
+
+
+def test_apply_waits_for_inflight_snmp_save(client, storage, monkeypatch):
+    async def exercise():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def keys(*args):
+            assert main._snmp_store.lock.locked()
+            entered.set()
+            await release.wait()
+            return KEYS
+
+        monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
+        save = asyncio.create_task(asyncio.to_thread(post_device, client, **CUSTOM_SETTINGS, snmp_login=LOGIN))
+        await asyncio.wait_for(entered.wait(), 5)
+        apply = asyncio.create_task(asyncio.to_thread(_restore, client, "apply", _backup()))
+        try:
+            async with asyncio.timeout(5):
+                while not main._restoring:
+                    await asyncio.sleep(0.01)
+            assert not apply.done()
+            assert not (storage / "restore-in-progress").exists()
+            late = await asyncio.to_thread(post_device, client, name="Late write")
+            assert late.status_code == 503
+            repeat = await asyncio.to_thread(_restore, client, "apply", _backup())
+            assert repeat.status_code == 409
+        finally:
+            release.set()
+        saved = await save
+        assert saved.json()["ok"]
+        assert (await apply).status_code == 200
+        copied = json.loads((storage / "pre-restore" / "devices.json").read_bytes())
+        assert copied == _saved(saved.json()["devices"])
+        assert json.loads((storage / "devices.json").read_bytes()) == _saved(_backup()["devices"])
+
+    client.portal.call(exercise)
+
+
+def test_backup_waits_for_inflight_save(client, monkeypatch):
+    async def exercise():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def keys(*args):
+            entered.set()
+            await release.wait()
+            return KEYS
+
+        monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
+        save = asyncio.create_task(asyncio.to_thread(post_device, client, **CUSTOM_SETTINGS, snmp_login=LOGIN))
+        await asyncio.wait_for(entered.wait(), 5)
+        draining = asyncio.Event()
+        original_drain = main._drain_writes
+
+        async def observe_drain():
+            draining.set()
+            await original_drain()
+
+        monkeypatch.setattr(main, "_drain_writes", observe_drain)
+        download = asyncio.create_task(asyncio.to_thread(client.get, "/api/backup"))
+        try:
+            await asyncio.wait_for(draining.wait(), 5)
+            assert not download.done()
+        finally:
+            release.set()
+        saved = await save
+        assert saved.json()["ok"]
+        response = await download
+        assert response.status_code == 200
+        assert response.json()["devices"] == saved.json()["devices"]
+
+    client.portal.call(exercise)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_apply_rollback(client, storage, monkeypatch, capsys, missing):
+    assert post_device(client, commands=[COMMAND]).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": True})
+    _write(storage / "snmp-credentials.json", {"_app": APP_NAME, "devices": {}})
+    if missing:
+        (storage / "devices.json.bak").unlink()
+        (storage / "settings.json").unlink()
+    before = _snapshot(storage)
+    actual_write = persistence._write_private_payload
+    failed = False
+
+    def fail_once(path, contents, *args, **kwargs):
+        nonlocal failed
+        if path == backup.SNMP_CREDENTIALS_FILE and not failed:
+            failed = True
+            raise OSError("test write failure")
+        return actual_write(path, contents, *args, **kwargs)
+
+    messages = []
+    monkeypatch.setattr(persistence, "_write_private_payload", fail_once)
+    monkeypatch.setattr(main.debug_log, "_debug_write", messages.append)
+    response = _restore(client, "apply", _backup())
+    assert response.status_code == 500
+    assert "Restore failed" in response.json()["error"]
+    assert {key: value for key, value in _snapshot(storage).items() if len(key.parts) == 1} == before
+    assert not main._restoring and not main._restarting
+    assert any("RESTORE FAILED" in line for line in messages)
+    assert "RESTORE ROLLED BACK" in capsys.readouterr().out
+
+
+def test_failed_rollback_keeps_marker_and_blocks_backup_and_writes(client, storage, monkeypatch):
+    assert post_device(client).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": True})
+    before = _snapshot(storage)
+    actual_write = persistence._write_private_payload
+
+    def fail_writes(path, contents, *args, **kwargs):
+        if path == backup.SNMP_CREDENTIALS_FILE or (path == backup.DEVICES_FILE and isinstance(contents, bytes)):
+            raise OSError("test write failure")
+        return actual_write(path, contents, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "_write_private_payload", fail_writes)
+    assert _restore(client, "apply", _backup()).status_code == 500
+    assert (storage / "restore-in-progress").exists()
+    assert (storage / "devices.json.bak").read_bytes() == before[Path("devices.json.bak")]
+    assert (storage / "settings.json").read_bytes() == before[Path("settings.json")]
+    assert post_device(client).status_code == 503
+    assert client.get("/api/backup").status_code == 503
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_startup_recovery(storage, snmp_app, monkeypatch, capsys, failed):
+    previous = storage / "pre-restore"
+    previous.mkdir()
+    original = _saved([_device(7)])
+    _write(previous / "devices.json", original)
+    _write(previous / "devices.json.bak", original)
+    _write(previous / "snmp-credentials.json", {"_app": APP_NAME, "devices": {}})
+    _write(storage / "devices.json", _saved([_device(8)]))
+    _write(storage / "settings.json", {"auto_update_check": False})
+    marker = storage / "restore-in-progress"
+    _write(marker, {"stage": "ready", "missing": ["settings.json"]})
+    if failed:
+        (previous / "devices.json.bak").unlink()
+    messages = []
+    monkeypatch.setattr(main.debug_log, "_debug_write", messages.append)
+    if failed:
+        # Startup's recovery failure blocks login as well as writes. Enter the
+        # lifespan directly so the failure can be inspected without login.
+        async def run():
+            async with main.lifespan(main.app):
+                assert main._restoring
+                assert marker.exists()
+                assert json.loads((storage / "devices.json").read_bytes()) == _saved([_device(8)])
+        asyncio.run(run())
+        assert any("RECOVERY FAILED" in line for line in messages)
+    else:
+        start, _ = snmp_app
+        with start() as signed_in:
+            assert signed_in.get("/api/devices").json() == original["devices"]
+            assert (storage / "devices.json.bak").read_bytes() == (previous / "devices.json.bak").read_bytes()
+            assert (storage / "snmp-credentials.json").read_bytes() == (previous / "snmp-credentials.json").read_bytes()
+            assert not (storage / "settings.json").exists()
+            assert not marker.exists()
+        assert "RESTORE INTERRUPTED: previous data put back" in messages
+        assert "RESTORE INTERRUPTED: previous data put back" in capsys.readouterr().out
+
+
+def test_startup_recovery_during_copy(storage, snmp_app):
+    original = _saved([_device(7)])
+    _write(storage / "devices.json", original)
+    previous = storage / "pre-restore"
+    previous.mkdir()
+    (previous / "devices.json").write_bytes(b"partial copy")
+    _write(storage / "restore-in-progress", {"stage": "copying", "missing": []})
+    start, _ = snmp_app
+    with start() as signed_in:
+        assert signed_in.get("/api/devices").json() == original["devices"]
+        assert not (storage / "restore-in-progress").exists()
+
+
+def test_startup_recovery_after_snmp_copy_removed(storage, snmp_app):
+    previous = storage / "pre-restore"
+    previous.mkdir()
+    _write(previous / "devices.json", _saved([_device(1)]))
+    _write(previous / "devices.json.bak", _saved([_device(1)]))
+    snmp = json.dumps({"_app": APP_NAME, "devices": {}}, indent=2).encode()
+    _write(storage / "restore-in-progress", {
+        "stage": "ready", "missing": ["settings.json"],
+        "snmp_copy": base64.b64encode(snmp).decode("ascii"),
+    })
+    (storage / "snmp-credentials.json").write_bytes(b"new contents")
+    start, _ = snmp_app
+    with start() as signed_in:
+        assert signed_in.get("/api/devices").json() == [_device(1)]
+        assert (storage / "snmp-credentials.json").read_bytes() == snmp
+        assert not (storage / "restore-in-progress").exists()
+
+
+@pytest.mark.parametrize("automatic, handler_set", [(True, True), (False, True), (True, False)])
+def test_restart_automatic_and_manual(client, monkeypatch, automatic, handler_set):
+    calls = []
+    if automatic:
+        monkeypatch.setenv("INVOCATION_ID", "test-systemd")
+    if handler_set:
+        main.set_shutdown_handler(lambda: calls.append("shutdown"))
+    response = _restore(client, "apply", _backup())
+    assert response.status_code == 200
+    available = automatic and handler_set
+    assert response.json() == {"ok": True, "restart": "automatic" if available else "manual"}
+    assert calls == (["shutdown"] if available else [])
+    assert main._restarting
+    assert post_device(client).status_code == 503

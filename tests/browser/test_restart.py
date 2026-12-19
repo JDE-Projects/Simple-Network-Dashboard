@@ -83,7 +83,7 @@ def test_file_menu_order(restart_page):
     page, _ = restart_page
     page.locator("#menu-file").click()
     menu = page.get_by_role("menu", name="File", exact=True)
-    expect(menu.locator(":scope > *")).to_have_text(["Restart Dashboard…", "", "Log Off…"])
+    expect(menu.locator(":scope > *")).to_have_text(["Backup & Restore…", "", "Restart Dashboard…", "", "Log Off…"])
     expect(menu.locator(":scope > :nth-child(2)")).to_have_attribute("role", "separator")
 
 
