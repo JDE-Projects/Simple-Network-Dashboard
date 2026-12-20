@@ -15,7 +15,21 @@ tests/test_output_draining.py."""
 
 import asyncio
 
-from simple_network_dashboard import ssh_manager
+from fastapi.testclient import TestClient
+
+from simple_network_dashboard import main, ssh_manager
+
+
+def test_restore_does_not_bypass_auth_or_csrf(monkeypatch):
+    monkeypatch.setattr(main, "_restoring", True)
+    client = TestClient(main.app, base_url="https://testserver")
+    assert client.get("/login").status_code == 200
+    response = client.post("/api/auth/login", json={"password": "a" * 15, "remembered": False})
+    assert response.status_code == 403
+    assert response.json() == {"detail": "CSRF validation failed."}
+    response = client.post("/api/auth/logout", headers={"X-CSRF-Token": client.cookies[main.CSRF_COOKIE_NAME]})
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Authentication required."}
 
 
 class _FakeChannel:
