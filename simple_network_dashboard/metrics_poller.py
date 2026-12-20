@@ -439,7 +439,9 @@ async def fetch_metrics(host: str, port: int = 9100, prev: Optional[dict] = None
     host_part = f"[{ip}]" if ipaddress.ip_address(ip).version == 6 else ip
     url = f"http://{host_part}:{port}/metrics"
     async def _fetch() -> dict:
-        async with httpx2.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+        # trust_env=False: a proxy set in the service environment must never
+        # see the device addresses, so requests always go straight to the device.
+        async with httpx2.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
             async with client.stream("GET", url) as resp:
                 resp.raise_for_status()
                 content_length = resp.headers.get("Content-Length")
