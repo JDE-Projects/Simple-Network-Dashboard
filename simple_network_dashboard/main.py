@@ -10,6 +10,7 @@ import copy
 import hmac
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -59,6 +60,7 @@ from simple_network_dashboard.config import (
     SESSIONS_FILE,
     SETTINGS_FILE,
     SNMP_DEFAULT_PORT,
+    WRITE_DRAIN_TIMEOUT_SECONDS,
     WS_POLICY_VIOLATION_CODE,
     WS_RELEASE_GRACE_SECONDS,
     WS_REVALIDATE_SECONDS,
@@ -154,6 +156,7 @@ _RECOVERY_READ_ONLY_ERROR = (
 _DEVICE_LIMIT_ERROR = "The device limit of 250 has been reached."
 _UNKNOWN_DEVICE_ERROR = "That device does not exist."
 _REQUEST_BODY_TOO_LARGE_ERROR = "Request body is too large."
+_WRITE_DRAIN_TIMEOUT_ERROR = "Other changes are still saving. Try again in a moment."
 
 
 # ---------------------------------------------------------------------------
@@ -346,32 +349,47 @@ async def request_validation_error(request: Request, error: RequestValidationErr
 
 
 @app.middleware("http")
-async def protect_http_requests(request: Request, call_next):
-    """Enforce browser-session and double-submit CSRF rules for HTTP only."""
+async def refuse_writes_during_restart(request: Request, call_next):
+    global _active_writes, _writes_drained
     path = request.url.path
-    is_public = _is_public_path(path)
+    method = request.method
+    # Revalidate after the upload, before admitting a protected change request.
+    if (method in _UNSAFE_METHODS and not _is_public_path(path)
+            and not await _current_session_is_valid(request)):
+        return _add_security_headers(
+            JSONResponse({"detail": "Authentication required."}, status_code=401), request,
+        )
 
-    if path == "/api/auth/login":
-        if request.method in _UNSAFE_METHODS and not _csrf_is_valid(request):
-            return _add_security_headers(JSONResponse({"detail": "CSRF validation failed."}, status_code=403), request)
-    elif not is_public:
-        if not await _current_session_is_valid(request):
-            if path.startswith("/api/"):
-                return _add_security_headers(JSONResponse({"detail": "Authentication required."}, status_code=401), request)
-            response = Response(status_code=307, headers={"Location": "/login"})
-            return _add_security_headers(response, request)
-        if request.method in _UNSAFE_METHODS and not _csrf_is_valid(request):
-            return _add_security_headers(JSONResponse({"detail": "CSRF validation failed."}, status_code=403), request)
+    # Both control routes handle their own authenticated conflict responses.
+    if (method not in _UNSAFE_METHODS or not path.startswith("/api/")
+            or (method == "POST" and path in {"/api/restart", "/api/restore/apply"})):
+        return await call_next(request)
+    if _restarting or _restoring:
+        error = "The dashboard is restarting." if _restarting else "A restore is in progress."
+        return _add_security_headers(
+            JSONResponse({"ok": False, "error": error}, status_code=503),
+            request,
+        )
 
-    response = await call_next(request)
-    needs_csrf_cookie = (
-        request.method == "GET"
-        and not request.cookies.get(CSRF_COOKIE_NAME)
-        and (path == "/login" or not is_public)
+    saves_configuration = (
+        (method == "POST" and path in {"/api/devices", "/api/settings/auto-update-check", "/api/retry-recovery"})
+        or (method == "DELETE" and re.fullmatch(r"/api/devices/[^/]+", path))
+        or (method == "PUT" and re.fullmatch(r"/api/devices/[^/]+/commands", path))
     )
-    if needs_csrf_cookie:
-        _set_csrf_cookie(response, secrets.token_urlsafe(32))
-    return _add_security_headers(response, request)
+    if not saves_configuration:
+        return await call_next(request)
+
+    # The last admitted configuration write signals that saved files can be
+    # read or replaced.
+    if not _active_writes:
+        _writes_drained = asyncio.Event()
+    _active_writes += 1
+    try:
+        return await call_next(request)
+    finally:
+        _active_writes -= 1
+        if not _active_writes:
+            _writes_drained.set()
 
 
 @app.middleware("http")
@@ -417,30 +435,33 @@ async def limit_request_body_size(request: Request, call_next):
 
 
 @app.middleware("http")
-async def refuse_writes_during_restart(request: Request, call_next):
-    global _active_writes, _writes_drained
+async def protect_http_requests(request: Request, call_next):
+    """Enforce browser-session and double-submit CSRF rules for HTTP only."""
     path = request.url.path
-    # Both control routes handle their own authenticated conflict responses.
-    if (request.method not in _UNSAFE_METHODS or not path.startswith("/api/")
-            or (request.method == "POST" and path in {"/api/restart", "/api/restore/apply"})):
-        return await call_next(request)
-    if _restarting or _restoring:
-        error = "The dashboard is restarting." if _restarting else "A restore is in progress."
-        return _add_security_headers(
-            JSONResponse({"ok": False, "error": error}, status_code=503),
-            request,
-        )
-    # Register before yielding to auth, body parsing or a network check. The
-    # last admitted write signals that saved files can be read or replaced.
-    if not _active_writes:
-        _writes_drained = asyncio.Event()
-    _active_writes += 1
-    try:
-        return await call_next(request)
-    finally:
-        _active_writes -= 1
-        if not _active_writes:
-            _writes_drained.set()
+    is_public = _is_public_path(path)
+
+    if path == "/api/auth/login":
+        if request.method in _UNSAFE_METHODS and not _csrf_is_valid(request):
+            return _add_security_headers(JSONResponse({"detail": "CSRF validation failed."}, status_code=403), request)
+    elif not is_public:
+        if not await _current_session_is_valid(request):
+            if path.startswith("/api/"):
+                return _add_security_headers(JSONResponse({"detail": "Authentication required."}, status_code=401), request)
+            response = Response(status_code=307, headers={"Location": "/login"})
+            return _add_security_headers(response, request)
+        if request.method in _UNSAFE_METHODS and not _csrf_is_valid(request):
+            return _add_security_headers(JSONResponse({"detail": "CSRF validation failed."}, status_code=403), request)
+
+    response = await call_next(request)
+    needs_csrf_cookie = (
+        request.method == "GET"
+        and not request.cookies.get(CSRF_COOKIE_NAME)
+        and (path == "/login" or not is_public)
+        and response.status_code not in {401, 413}
+    )
+    if needs_csrf_cookie:
+        _set_csrf_cookie(response, secrets.token_urlsafe(32))
+    return _add_security_headers(response, request)
 
 
 async def _drain_writes():
@@ -802,7 +823,12 @@ class DeviceIn(BaseModel):
 
 @app.get("/api/backup")
 async def download_backup():
-    await _drain_writes()
+    try:
+        async with asyncio.timeout(WRITE_DRAIN_TIMEOUT_SECONDS):
+            await _drain_writes()
+    except TimeoutError:
+        backup._log("BACKUP WAIT TIMED OUT")
+        return JSONResponse({"ok": False, "error": _WRITE_DRAIN_TIMEOUT_ERROR}, status_code=503)
     if _restoring:
         return JSONResponse({"ok": False, "error": "A restore is in progress."}, status_code=503)
     try:
@@ -843,7 +869,12 @@ async def apply_restore(request: Request):
         return JSONResponse({"ok": False, "error": error}, status_code=409)
     _restoring = True
     try:
-        await _drain_writes()
+        try:
+            async with asyncio.timeout(WRITE_DRAIN_TIMEOUT_SECONDS):
+                await _drain_writes()
+        except TimeoutError:
+            backup._log("RESTORE WAIT TIMED OUT")
+            return JSONResponse({"ok": False, "error": _WRITE_DRAIN_TIMEOUT_ERROR}, status_code=503)
         async with _snmp_store.lock:
             if not _snmp_store.available:
                 return JSONResponse({"ok": False, "error": snmp_credentials.STORAGE_ERROR}, status_code=409)

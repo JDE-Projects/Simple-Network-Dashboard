@@ -5,6 +5,7 @@ import base64
 import copy
 import json
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -342,6 +343,228 @@ def test_backup_waits_for_inflight_save(client, monkeypatch):
         response = await download
         assert response.status_code == 200
         assert response.json()["devices"] == saved.json()["devices"]
+
+    client.portal.call(exercise)
+
+
+@asynccontextmanager
+async def _held_device_upload(client, authenticated):
+    body = json.dumps(DEVICE).encode()
+    headers = [(b"host", b"testserver"), (b"content-type", b"application/json")]
+    if authenticated:
+        request = client.build_request("POST", "/api/devices", headers=_csrf_headers(client))
+        headers.extend((key.lower(), value) for key, value in request.headers.raw
+                       if key.lower() in {b"cookie", b"x-csrf-token"})
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "POST", "scheme": "https",
+        "path": "/api/devices", "root_path": "", "query_string": b"",
+        "headers": headers, "client": ("127.0.0.1", 12345), "server": ("testserver", 443),
+    }
+    held = asyncio.Event()
+    release = asyncio.Event()
+    reads = 0
+    messages = []
+
+    async def receive():
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {"type": "http.request", "body": body[:1], "more_body": True}
+        if reads == 2:
+            held.set()
+            await release.wait()
+            return {"type": "http.request", "body": body[1:], "more_body": False}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        messages.append(message)
+
+    async def run():
+        await main.app(scope, receive, send)
+        return messages[0]
+
+    task = asyncio.create_task(run())
+    try:
+        yield task, held, release
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_unauthenticated_held_body_does_not_block_backup(client):
+    async def exercise():
+        async with _held_device_upload(client, False) as (upload, held, _release):
+            assert (await asyncio.wait_for(upload, 5))["status"] == 401
+            assert not held.is_set()
+            assert main._active_writes == 0
+            response = await asyncio.wait_for(asyncio.to_thread(client.get, "/api/backup"), 5)
+            assert response.status_code == 200
+
+    client.portal.call(exercise)
+
+
+def test_unauthenticated_held_body_does_not_block_restore(client):
+    async def exercise():
+        async with _held_device_upload(client, False) as (upload, held, _release):
+            assert (await asyncio.wait_for(upload, 5))["status"] == 401
+            assert not held.is_set()
+            assert main._active_writes == 0
+            response = await asyncio.wait_for(asyncio.to_thread(_restore, client, "apply", _backup()), 5)
+            assert response.status_code == 200
+
+    client.portal.call(exercise)
+
+
+def test_authenticated_write_not_counted_until_body_arrives(client, storage):
+    async def exercise():
+        async with _held_device_upload(client, True) as (upload, held, release):
+            await asyncio.wait_for(held.wait(), 5)
+            assert main._active_writes == 0
+            response = await asyncio.wait_for(asyncio.to_thread(client.get, "/api/backup"), 5)
+            assert response.status_code == 200
+            assert response.json()["devices"] == []
+            release.set()
+            assert (await asyncio.wait_for(upload, 5))["status"] == 200
+            assert main._active_writes == 0
+            assert json.loads((storage / "devices.json").read_bytes())["devices"][0]["name"] == DEVICE["name"]
+
+    client.portal.call(exercise)
+
+
+def test_session_revoked_during_upload_is_refused(client, storage):
+    assert post_device(client).status_code == 200
+    before = (storage / "devices.json").read_bytes()
+
+    async def exercise():
+        async with _held_device_upload(client, True) as (upload, held, release):
+            await asyncio.wait_for(held.wait(), 5)
+            assert main._active_writes == 0
+            await asyncio.to_thread(main._session_store.revoke, client.cookies.get(main.SESSION_COOKIE_NAME))
+            release.set()
+            response = await asyncio.wait_for(upload, 5)
+            assert response["status"] == 401
+            assert b"content-security-policy" in dict(response["headers"])
+            assert main._active_writes == 0
+            assert (storage / "devices.json").read_bytes() == before
+
+    client.portal.call(exercise)
+
+
+def test_ssh_connect_does_not_block_restore(client, monkeypatch):
+    device, = post_device(client).json()["devices"]
+
+    async def exercise():
+        from threading import Event
+
+        entered = Event()
+        release = Event()
+
+        def connect(*args):
+            entered.set()
+            assert release.wait(10)
+            return {"ok": True}
+
+        monkeypatch.setattr(main.ssh_mgr, "connect", connect)
+        connecting = asyncio.create_task(asyncio.to_thread(
+            client.post, "/api/ssh/connect", json={"device_id": device["id"], "password": "test"},
+            headers=_csrf_headers(client),
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert main._active_writes == 0
+            response = await asyncio.wait_for(asyncio.to_thread(_restore, client, "apply", _backup()), 5)
+            assert response.status_code == 200
+            assert not connecting.done()
+        finally:
+            release.set()
+            assert (await connecting).status_code == 200
+
+    client.portal.call(exercise)
+
+
+def test_refusal_still_covers_uncounted_routes(client, monkeypatch):
+    monkeypatch.setattr(main, "_restoring", True)
+    for path, body in (("/api/ssh/connect", {"device_id": "test", "password": "test"}),
+                       ("/api/debug", {"enabled": False})):
+        response = client.post(path, json=body, headers=_csrf_headers(client))
+        assert response.status_code == 503
+        assert response.json() == {"ok": False, "error": "A restore is in progress."}
+        assert "content-security-policy" in response.headers
+
+
+@asynccontextmanager
+async def _held_save(client, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def keys(*args):
+        entered.set()
+        await release.wait()
+        return KEYS
+
+    monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
+    save = asyncio.create_task(asyncio.to_thread(post_device, client, **CUSTOM_SETTINGS, snmp_login=LOGIN))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        yield save, release
+    finally:
+        release.set()
+        assert (await save).json()["ok"]
+
+
+def test_backup_times_out_on_stuck_save(client, storage, monkeypatch, capsys):
+    assert post_device(client).status_code == 200
+    before = _snapshot(storage)
+    monkeypatch.setattr(main, "WRITE_DRAIN_TIMEOUT_SECONDS", 0.2, raising=False)
+    reads = []
+    original_download = backup.download
+
+    def download():
+        reads.append(True)
+        return original_download()
+
+    monkeypatch.setattr(backup, "download", download)
+
+    async def exercise():
+        async with _held_save(client, monkeypatch):
+            response = await asyncio.wait_for(asyncio.to_thread(client.get, "/api/backup"), 5)
+            assert response.status_code == 503
+            assert response.json() == {"ok": False, "error": "Other changes are still saving. Try again in a moment."}
+            assert capsys.readouterr().out.splitlines().count("BACKUP WAIT TIMED OUT") == 1
+            assert not reads
+            assert _snapshot(storage) == before
+            assert main._active_writes == 1
+
+    client.portal.call(exercise)
+
+
+def test_restore_times_out_then_succeeds_after_late_save(client, storage, monkeypatch, capsys):
+    assert post_device(client).status_code == 200
+    before = _snapshot(storage)
+    data = client.get("/api/backup").json()
+    monkeypatch.setattr(main, "WRITE_DRAIN_TIMEOUT_SECONDS", 0.2, raising=False)
+
+    async def exercise():
+        async with _held_save(client, monkeypatch) as (save, release):
+            response = await asyncio.wait_for(asyncio.to_thread(_restore, client, "apply", data), 5)
+            assert response.status_code == 503
+            assert response.json() == {"ok": False, "error": "Other changes are still saving. Try again in a moment."}
+            assert capsys.readouterr().out.splitlines().count("RESTORE WAIT TIMED OUT") == 1
+            assert _snapshot(storage) == before
+            assert not main._restoring
+            assert main._active_writes == 1
+            accepted = await asyncio.to_thread(client.post, "/api/settings/auto-update-check",
+                                               json={"enabled": False}, headers=_csrf_headers(client))
+            assert accepted.status_code == 200
+            assert main._active_writes == 1
+            release.set()
+            assert (await save).status_code == 200
+            assert len(json.loads((storage / "devices.json").read_bytes())["devices"]) == 2
+            assert main._active_writes == 0
+            assert (await asyncio.to_thread(_restore, client, "apply", data)).status_code == 200
+            assert json.loads((storage / "devices.json").read_bytes()) == _saved(data["devices"])
 
     client.portal.call(exercise)
 

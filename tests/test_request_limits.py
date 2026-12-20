@@ -107,6 +107,25 @@ def test_oversized_body_is_rejected(tmp_path: Path, monkeypatch) -> None:
     assert response.json()["ok"] is False
 
 
+def test_oversized_unauthenticated_request_gets_401() -> None:
+    client = TestClient(main.app, base_url="https://testserver")
+    response = client.post("/api/devices", content=b"x" * (main.MAX_REQUEST_BODY_BYTES + 1))
+
+    assert response.status_code == 401
+    assert "content-security-policy" in response.headers
+
+
+def test_body_limit_rejection_sets_no_new_csrf_cookie(tmp_path: Path, monkeypatch) -> None:
+    client = _authenticated_client(tmp_path, monkeypatch)
+    client.cookies.delete(main.CSRF_COOKIE_NAME)
+
+    response = client.request("GET", "/api/devices", content=b"x" * (main.MAX_REQUEST_BODY_BYTES + 1))
+
+    assert response.status_code == 413
+    assert not any(main.CSRF_COOKIE_NAME in cookie for cookie in response.headers.get_list("set-cookie"))
+    assert "content-security-policy" in response.headers
+
+
 def test_normal_valid_request_still_succeeds(tmp_path: Path, monkeypatch) -> None:
     client = _authenticated_client(tmp_path, monkeypatch)
     _stub_storage(monkeypatch, [])
