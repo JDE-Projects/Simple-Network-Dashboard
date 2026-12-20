@@ -85,20 +85,30 @@ class _Session:
     def connect(self):
         c = paramiko.SSHClient()
         try:
-            c.load_host_keys(host_keys.KNOWN_HOSTS_FILE)
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            raise KnownHostsUnreadable() from e
-        c.set_missing_host_key_policy(_TofuPolicy())
-        c.connect(
-            hostname=self.device["host"],
-            username=self.device["username"],
-            password=self.password,
-            timeout=12,
-            allow_agent=False,
-            look_for_keys=False,
-        )
+            try:
+                c.load_host_keys(host_keys.KNOWN_HOSTS_FILE)
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                raise KnownHostsUnreadable() from e
+            c.set_missing_host_key_policy(_TofuPolicy())
+            c.connect(
+                hostname=self.device["host"],
+                username=self.device["username"],
+                password=self.password,
+                timeout=12,
+                allow_agent=False,
+                look_for_keys=False,
+            )
+        except BaseException:
+            # The session never holds a client that failed to connect, so close
+            # it here: paramiko's own cleanup of an unreferenced client is not
+            # reliable. A close failure must not hide the connect error.
+            try:
+                c.close()
+            except Exception:
+                pass
+            raise
         self.client = c
         try:
             t = c.get_transport()
