@@ -387,3 +387,239 @@ cat "$CALLS"
     assert "rm:-rf -- /var/lib/caddy" not in result.stdout
     assert "rm:-f -- /etc/apt/sources.list.d/caddy-stable.list /usr/share/keyrings/caddy-stable-archive-keyring.gpg" in result.stdout
     assert "status=removed\n" in result.stdout
+
+
+_GLOBAL_BLOCK_SETUP = r'''
+CADDY_CONFIG_PATH="$TEST_ROOT/Caddyfile"
+CADDY_APP_CONFIG="$TEST_ROOT/simple-network-dashboard.caddy"
+CADDY_IMPORT_LINE="import $CADDY_APP_CONFIG"
+GLOBAL_MARKER="# Simple Network Dashboard managed global options v1"
+printf '%s\n{\n    auto_https disable_redirects\n}\n\n' "$GLOBAL_MARKER" > "$CADDY_CONFIG_PATH"
+add_dashboard_import() {
+    printf '%s\n%s\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE" >> "$CADDY_CONFIG_PATH"
+    printf '%s\nlocalhost { respond "dashboard" }\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+}
+stat() { printf '0:0:644\n'; }
+caddy() { echo validate >> "$TEST_ROOT/calls"; }
+inspect_caddy_for_cleanup() { CADDY_BINARY=caddy; }
+active=true
+systemctl() {
+    echo "$*" >> "$TEST_ROOT/calls"
+    case "$1" in
+        is-active) [ "$active" = true ] ;;
+        reload) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+CADDY_REMOVAL_ELIGIBLE=true
+CADDY_INTENT=remove
+'''
+
+
+def test_dashboard_only_global_block_removed() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+add_dashboard_import
+active=false
+remove_dashboard_caddy_integration
+[ ! -s "$CADDY_CONFIG_PATH" ]
+[ ! -e "$CADDY_APP_CONFIG" ]
+caddy_config_is_safe_to_remove
+printf 'validate\nreload caddy\n' > "$TEST_ROOT/expected-calls"
+cmp "$TEST_ROOT/calls" "$TEST_ROOT/expected-calls"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_shared_global_block_kept() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+printf 'example.test { respond "shared" }\n' >> "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+add_dashboard_import
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$CADDY_APP_CONFIG" ]
+if caddy_config_is_safe_to_remove; then exit 10; fi
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("Caddy's global options block added by the dashboard was kept because other Caddy configuration remains.") == 1
+    assert "Caddy was kept because other sites still use it." in result.stdout
+
+
+@pytest.mark.parametrize("block", [
+    r'{\n    auto_https disable_redirects\n    debug\n}\n\n',
+    r'{\n    # extra comment\n    auto_https disable_redirects\n}\n\n',
+    r'{\n    auto_https disable_redirects\n',
+    r'\n{\n    auto_https disable_redirects\n}\n\n',
+    r'{\n    auto_https disable_redirects\n}\r\n\n',
+])
+def test_changed_global_block_kept(block: str) -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + f'''
+printf '%s\\n%b' "$GLOBAL_MARKER" '{block}' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+add_dashboard_import
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$CADDY_APP_CONFIG" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("Caddy's global options block added by the dashboard was kept because it has been changed.") == 1
+
+
+def test_unmarked_global_block_kept() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+printf '{\n    auto_https disable_redirects\n}\n\n' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+add_dashboard_import
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$CADDY_APP_CONFIG" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("managed_import", [True, False])
+def test_crlf_global_block_kept(managed_import: bool) -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+printf '%s\r\n{\r\n    auto_https disable_redirects\r\n}\r\n\r\n' "$GLOBAL_MARKER" > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+''' + ('add_dashboard_import\n' if managed_import else '') + r'''
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$CADDY_APP_CONFIG" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "was kept because it has been changed." in result.stdout
+
+
+def test_global_block_after_managed_import_kept() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+: > "$CADDY_CONFIG_PATH"
+add_dashboard_import
+cat "$TEST_ROOT/expected" >> "$CADDY_CONFIG_PATH"
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$CADDY_APP_CONFIG" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "was kept because it has been changed." in result.stdout
+
+
+def test_shared_leftover_global_block_returns_without_changes() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+printf 'example.test { respond "shared" }' >> "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$TEST_ROOT/calls" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "was kept because other Caddy configuration remains." in result.stdout
+
+
+def test_global_block_removed_preserving_admin_comments() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+printf '# Admin comment\n%s\n{\n\t auto_https disable_redirects \t\n  }\t\n\n\n# After block\n' "$GLOBAL_MARKER" > "$CADDY_CONFIG_PATH"
+printf '# Admin comment\n\n# After block\n' > "$TEST_ROOT/expected"
+add_dashboard_import
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+caddy_config_is_safe_to_remove
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_leftover_global_block_removed(active: bool) -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + f'''
+active={str(active).lower()}
+remove_dashboard_caddy_integration
+[ ! -s "$CADDY_CONFIG_PATH" ]
+cat "$TEST_ROOT/calls"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == ["validate", "is-active --quiet caddy"] + (
+        ["reload caddy"] if active else []
+    )
+
+
+def test_no_integration_returns_without_changes() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+printf '# Administrator comment without final newline' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+[ ! -e "$TEST_ROOT/calls" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("failure", ["validate", "publish", "reload"])
+def test_global_block_cleanup_failure_restores_both_files(failure: str) -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + f'''
+add_dashboard_import
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
+cp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
+failure={failure}
+reload_count=0
+caddy() {{
+    # The staged file must already have had the global block removed.
+    if [ -s "$3" ]; then echo unexpected-staged-content >&2; return 1; fi
+    [ "$failure" != validate ]
+}}
+cp() {{
+    if [ "$failure" = publish ] && [ "${{@: -1}}" = "$CADDY_CONFIG_PATH" ] \\
+        && [[ "${{@: -2:1}}" != *-backup.* ]]; then
+        # Simulate a failed publication after a partial write.
+        printf 'partial' > "$CADDY_CONFIG_PATH"
+        return 1
+    fi
+    command cp "$@"
+}}
+systemctl() {{
+    [ "$1" = reload ] || return 1
+    reload_count=$((reload_count + 1))
+    [ "$failure" != reload ] || [ "$reload_count" -gt 1 ]
+}}
+if remove_dashboard_caddy_integration; then exit 10; fi
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
+cmp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "unexpected-staged-content" not in result.stdout + result.stderr
+    assert {
+        "validate": "remaining Caddy configuration is invalid",
+        "publish": "Caddy cleanup publication failed",
+        "reload": "Caddy reload failed",
+    }[failure] in result.stdout
+
+
+def test_global_block_cleanup_can_be_repeated() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+add_dashboard_import
+remove_dashboard_caddy_integration
+[ ! -s "$CADDY_CONFIG_PATH" ]
+[ ! -e "$CADDY_APP_CONFIG" ]
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+cp "$TEST_ROOT/calls" "$TEST_ROOT/expected-calls"
+remove_dashboard_caddy_integration
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+cmp "$TEST_ROOT/calls" "$TEST_ROOT/expected-calls"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_leftover_global_block_removed_without_caddy_removal_eligibility() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+unset CADDY_INSTALL_STATE_READ_SUCCEEDED RECORDED_DASHBOARD_INSTALLED_CADDY
+parse_uninstall_flags --yes --remove-caddy
+resolve_caddy_removal_eligibility
+resolve_caddy_removal_intent
+remove_dashboard_caddy_integration
+[ ! -s "$CADDY_CONFIG_PATH" ]
+[ "$CADDY_REMOVAL_ELIGIBLE" = false ]
+[ "$CADDY_INTENT" = keep ]
+if caddy_config_is_safe_to_remove; then exit 10; fi
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no record that this dashboard installed it" in result.stdout

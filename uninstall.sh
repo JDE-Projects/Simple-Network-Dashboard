@@ -13,6 +13,7 @@ CADDY_IMPORT_LINE="import ${CADDY_APP_CONFIG}"
 UFW_COMMENT="Simple Network Dashboard HTTPS"
 CADDY_APP_MARKER="# Simple Network Dashboard managed proxy v1"
 CADDY_IMPORT_COMMENT="# Simple Network Dashboard managed Caddy import"
+CADDY_GLOBAL_MARKER="# Simple Network Dashboard managed global options v1"
 CADDY_HOME="/var/lib/caddy"
 CADDY_APT_SOURCE="/etc/apt/sources.list.d/caddy-stable.list"
 CADDY_APT_KEYRING="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
@@ -31,11 +32,37 @@ is_owned_caddy_app_config() {
 }
 
 count_caddy_imports() {
-    awk -v comment="$CADDY_IMPORT_COMMENT" -v import_line="$CADDY_IMPORT_LINE" '
+    awk -v comment="$CADDY_IMPORT_COMMENT" -v import_line="$CADDY_IMPORT_LINE" -v BINMODE=3 '
         $0 == import_line { total++ }
         previous == comment && $0 == import_line { managed++ }
         { previous=$0 }
         END { printf "%d %d\n", total + 0, managed + 0 }
+    ' "$1"
+}
+
+# Return the marker line number when the original four-line block is the
+# only configuration. Binary mode preserves CRLF on Windows too.
+dashboard_caddy_global_block() {
+    awk -v marker="$CADDY_GLOBAL_MARKER" -v BINMODE=3 '
+        {
+            line=$0
+            gsub(/^[ \t]+|[ \t\r]+$/, "", line)
+            if (line == marker) marked++
+        }
+        !first_content && $0 !~ /^[[:space:]]*($|#)/ {
+            first_content=NR
+            if ($0 == "{" && previous == marker) start=NR-1
+        }
+        start && NR == start+2 { option_ok=($0 ~ /^[ \t]*auto_https disable_redirects[ \t]*$/) }
+        start && NR == start+3 { closing_ok=($0 ~ /^[ \t]*}[ \t]*$/) }
+        start && NR > start+3 && $0 !~ /^[[:space:]]*($|#)/ { other_content=1 }
+        { previous=$0 }
+        END {
+            if (!marked) print "absent"
+            else if (marked != 1 || !start || !option_ok || !closing_ok) print "changed"
+            else if (other_content) print "shared"
+            else print start
+        }
     ' "$1"
 }
 
@@ -79,7 +106,7 @@ publish_caddyfile() {
 
 remove_dashboard_caddy_integration() {
     local config_dir staged_caddyfile backup_caddyfile backup_app_config had_app_config=false import_counts import_count managed_import_count validate_output
-    local restore_failed=false
+    local restore_failed=false leftover_only=false global_block block_end
 
     if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ]; } && ! is_owned_caddy_app_config; then
         echo "Error: dashboard Caddy proxy config is not a root-owned marked regular file; refusing to remove it."
@@ -97,8 +124,20 @@ remove_dashboard_caddy_integration() {
         echo "Error: Caddyfile contains an unowned dashboard import; refusing cleanup."
         return 1
     fi
+    global_block=$(dashboard_caddy_global_block "$CADDY_CONFIG_PATH") || return 1
     if [ "$managed_import_count" -eq 0 ] && [ ! -e "$CADDY_APP_CONFIG" ]; then
-        return 0
+        leftover_only=true
+        case "$global_block" in
+            absent) return 0 ;;
+            changed)
+                echo "Caddy's global options block added by the dashboard was kept because it has been changed."
+                return 0
+                ;;
+            shared)
+                echo "Caddy's global options block added by the dashboard was kept because other Caddy configuration remains."
+                return 0
+                ;;
+        esac
     fi
 
     config_dir=$(dirname "$CADDY_CONFIG_PATH")
@@ -112,13 +151,33 @@ remove_dashboard_caddy_integration() {
         return 1
     }
     trap 'rm -f -- "$staged_caddyfile" "$backup_caddyfile" "$backup_app_config"' RETURN
-    awk -v comment="$CADDY_IMPORT_COMMENT" -v import_line="$CADDY_IMPORT_LINE" '
+    awk -v comment="$CADDY_IMPORT_COMMENT" -v import_line="$CADDY_IMPORT_LINE" -v BINMODE=3 '
         $0 == comment { pending=1; next }
         pending && $0 == import_line { pending=0; next }
         pending { print comment; pending=0 }
         $0 != import_line { print }
         END { if (pending) print comment }
     ' "$CADDY_CONFIG_PATH" > "$staged_caddyfile" || return 1
+    if [ "$global_block" = changed ]; then
+        echo "Caddy's global options block added by the dashboard was kept because it has been changed."
+    elif [ "$global_block" != absent ]; then
+        # Check ownership before and after removing the import, so cleanup
+        # cannot turn an edited block into an apparently dashboard-owned one.
+        global_block=$(dashboard_caddy_global_block "$staged_caddyfile") || return 1
+        if [ "$global_block" = shared ]; then
+            echo "Caddy's global options block added by the dashboard was kept because other Caddy configuration remains."
+        elif [[ ! "$global_block" =~ ^[0-9]+$ ]]; then
+            echo "Caddy's global options block added by the dashboard was kept because it has been changed."
+        else
+            block_end=$((global_block + 3))
+            sed -b -i -e "${global_block},${block_end}d" \
+                -e "$((block_end + 1)){ /^[ \t]*$/d; }" "$staged_caddyfile" || return 1
+            global_block=removed
+        fi
+    fi
+    if [ "$leftover_only" = true ] && [ "$global_block" != removed ]; then
+        return 0
+    fi
     # Caddy's output is shown only when the check fails. On success it is
     # routine log chatter, plus a "not formatted" warning about the temporary
     # staged copy that the user has no reason to act on.
@@ -156,7 +215,8 @@ remove_dashboard_caddy_integration() {
         fi
         return 1
     fi
-    if ! systemctl reload caddy; then
+    if { [ "$leftover_only" = false ] || systemctl is-active --quiet caddy; } \
+        && ! systemctl reload caddy; then
         echo "Error: Caddy reload failed; restoring the dashboard proxy configuration."
         publish_caddyfile "$backup_caddyfile" || {
             echo "Error: previous Caddyfile could not be restored."
