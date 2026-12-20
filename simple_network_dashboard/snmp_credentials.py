@@ -134,12 +134,13 @@ class CredentialStore:
         return device_id in self._entries
 
     def filtered_payload(self, devices: list) -> str:
-        """Serialize only entries bound to the restored device targets."""
+        """Serialize entries bound to restored device targets with SNMP enabled."""
         return json.dumps({
             "_app": APP_NAME,
             "devices": {
                 device["id"]: self._entries[device["id"]].record()
-                for device in devices if self.matching_keys(device) is not None
+                for device in devices
+                if device.get("snmp", {}).get("enabled", False) and self.matching_keys(device) is not None
             },
         }, indent=2)
 

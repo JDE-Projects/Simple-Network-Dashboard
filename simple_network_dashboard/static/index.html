@@ -3341,7 +3341,7 @@ $('backupRestoreApply').onclick = () => {
   if (restoreApplyPending || !restoreFile || $('backupRestoreApply').hidden || _sessionExpiredShown) return;
   $('backupModal').inert = true;
   askConfirm('Restore Backup',
-    'This replaces all devices, saved commands, and settings. SNMP logins are kept only for devices that match the backup (same device, host, and port); the others are deleted. Your password and approved SSH host keys stay as they are. Open SSH sessions will close and the dashboard will restart. Only restore a backup you made yourself: it can contain commands that run with sudo.',
+    'This replaces all devices, saved commands, and settings. SNMP logins are kept only for devices that match the backup (same device, host, and port) with SNMP turned on; the others are deleted. Your password and approved SSH host keys stay as they are. Open SSH sessions will close and the dashboard will restart. Only restore a backup you made yourself: it can contain commands that run with sudo.',
     () => { $('backupModal').inert = false; applyBackup(); }, 'Restore', 'Cancel', () => {
       $('backupModal').inert = false;
       $('backupRestoreApply').focus();

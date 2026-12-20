@@ -23,7 +23,7 @@ _PRIVACY = (
 _PRIVATE_FILE = "The backup file holds device hostnames, usernames, and command text. Keep it private."
 _WARNING = (
     "This replaces all devices, saved commands, and settings. SNMP logins are kept only for "
-    "devices that match the backup (same device, host, and port); the others are deleted. "
+    "devices that match the backup (same device, host, and port) with SNMP turned on; the others are deleted. "
     "Your password and approved SSH host keys stay as they are. Open SSH sessions will close "
     "and the dashboard will restart. Only restore a backup you made yourself: it can contain "
     "commands that run with sudo."

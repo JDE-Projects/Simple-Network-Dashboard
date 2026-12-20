@@ -193,14 +193,16 @@ Choose **File > Backup & Restore…**. The window has a **Backup** tab and a
   dashboard version is refused.
 - **Restore…** asks you to confirm, then replaces all devices, saved commands,
   and settings. SNMP logins are kept only for devices that match the backup
-  (same device, host, and port). The others are deleted. Your password and
-  approved SSH host keys stay as they are.
+  (same device, host, and port) and have SNMP turned on in it. The others are
+  deleted. Your password and approved SSH host keys stay as they are.
 - The dashboard then restarts on its own, closing every open SSH session, and
   the page reconnects. Running without the system service (a local test run),
   it asks you to restart it by hand, and changes cannot be saved until you do.
 - Before writing, the dashboard copies the previous `devices.json`,
   `devices.json.bak`, and `settings.json` into the `pre-restore` folder in
-  `/var/lib/simple-network-dashboard`. Each restore replaces that copy. If a
+  `/var/lib/simple-network-dashboard`. Each restore replaces that copy. The
+  previous SNMP logins are not copied there: the dashboard keeps them in its
+  private restore record only until the restore finishes or is undone. If a
   restore fails, the dashboard puts the previous data back and shows an
   error. If the dashboard stops partway through a restore, it puts the
   previous data back the next time it starts and says so in its log.

@@ -240,15 +240,145 @@ def test_apply_filters_snmp(client, storage, monkeypatch):
 
     monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
     devices = [post_device(client, **CUSTOM_SETTINGS, snmp_login=LOGIN).json()["devices"][-1]
-               for _ in range(4)]
+               for _ in range(5)]
     original = json.loads((storage / "snmp-credentials.json").read_bytes())["devices"]
-    matching, removed, changed_host, changed_port = devices
+    matching, removed, changed_host, changed_port, disabled = devices
     changed_host = {**changed_host, "host": "192.0.2.2"}
     changed_port = {**changed_port, "snmp": {"enabled": True, "port": 161}}
-    assert _restore(client, "apply", _backup([matching, changed_host, changed_port])).status_code == 200
+    disabled = {**disabled, "snmp": {**disabled["snmp"], "enabled": False}}
+    assert _restore(client, "apply", _backup([matching, changed_host, changed_port, disabled])).status_code == 200
     actual = json.loads((storage / "snmp-credentials.json").read_bytes())["devices"]
     assert actual == {matching["id"]: original[matching["id"]]}
     assert removed["id"] not in actual
+    assert disabled["id"] not in actual
+    assert not (storage / "pre-restore" / "snmp-credentials.json").exists()
+
+
+@pytest.fixture
+def original_files(client, storage, monkeypatch):
+    async def keys(*args):
+        return KEYS
+
+    monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
+    assert post_device(client, **CUSTOM_SETTINGS, snmp_login=LOGIN).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": True})
+    return {path: path.read_bytes() for path in backup._paths().values()}
+
+
+def _leftover_snmp_copy(storage, contents=b"stale copy"):
+    previous = storage / "pre-restore"
+    previous.mkdir(exist_ok=True)
+    copy_path = previous / "snmp-credentials.json"
+    copy_path.write_bytes(contents)
+    return copy_path
+
+
+def test_apply_never_copies_snmp(client, storage, monkeypatch, original_files):
+    marker = storage / "restore-in-progress"
+    copy_path = storage / "pre-restore" / "snmp-credentials.json"
+    actual_write = persistence._write_private_payload
+    observed = []
+
+    def observe_write(path, contents, *args, **kwargs):
+        if path == backup.DEVICES_FILE:
+            observed.append((copy_path.exists(), json.loads(marker.read_bytes())))
+        return actual_write(path, contents, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "_write_private_payload", observe_write)
+    assert _restore(client, "apply", _backup()).status_code == 200
+    (copy_exists, record), = observed
+    assert not copy_exists
+    assert record["stage"] == "ready"
+    assert base64.b64decode(record["snmp_copy"]) == original_files[storage / "snmp-credentials.json"]
+    assert not marker.exists()
+    assert not copy_path.exists()
+
+
+def test_apply_removes_leftover_snmp_copy(client, storage, original_files):
+    copy_path = _leftover_snmp_copy(storage)
+    assert _restore(client, "apply", _backup()).status_code == 200
+    assert not copy_path.exists()
+
+
+@pytest.mark.parametrize("filename", [
+    "devices.json", "devices.json.bak", "settings.json", "snmp-credentials.json",
+])
+def test_apply_rollback_at_each_live_write(client, storage, monkeypatch, original_files, filename):
+    actual_write = persistence._write_private_payload
+    failed = False
+
+    def fail_once(path, contents, *args, **kwargs):
+        nonlocal failed
+        actual_write(path, contents, *args, **kwargs)
+        if path == str(storage / filename) and not failed:
+            failed = True
+            raise OSError("test write failure after replacement")
+
+    monkeypatch.setattr(persistence, "_write_private_payload", fail_once)
+    assert _restore(client, "apply", _backup()).status_code == 500
+    assert failed
+    assert {path: path.read_bytes() for path in original_files} == original_files
+    assert not (storage / "restore-in-progress").exists()
+    assert not (storage / "pre-restore" / "snmp-credentials.json").exists()
+
+
+def test_apply_failure_while_copying(client, storage, monkeypatch, original_files):
+    copy_path = _leftover_snmp_copy(storage)
+    actual_open = persistence._open_private_file
+    observed = []
+
+    def fail_copy(path, *args, **kwargs):
+        if path == str(storage / "pre-restore" / "devices.json.bak"):
+            observed.append(copy_path.exists())
+            raise OSError("test copy failure")
+        return actual_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "_open_private_file", fail_copy)
+    assert _restore(client, "apply", _backup()).status_code == 500
+    assert observed == [False]
+    assert {path: path.read_bytes() for path in original_files} == original_files
+    assert not (storage / "restore-in-progress").exists()
+    assert not copy_path.exists()
+
+
+def test_apply_rollback_failure_keeps_recoverable_marker(client, storage, monkeypatch, original_files):
+    marker = storage / "restore-in-progress"
+    copy_path = storage / "pre-restore" / "snmp-credentials.json"
+    with monkeypatch.context() as patch:
+        _fail_restore_writes(patch)
+        assert _restore(client, "apply", _backup()).status_code == 500
+    record = json.loads(marker.read_bytes())
+    assert record["stage"] == "ready"
+    assert base64.b64decode(record["snmp_copy"]) == original_files[storage / "snmp-credentials.json"]
+    assert not copy_path.exists()
+    assert backup.recover_interrupted() is True
+    assert {path: path.read_bytes() for path in original_files} == original_files
+    assert not marker.exists()
+    assert not copy_path.exists()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_apply_without_original_snmp_file(client, storage, monkeypatch, fail):
+    assert post_device(client).json()["ok"]
+    snmp = storage / "snmp-credentials.json"
+    assert not snmp.exists()
+    actual_write = persistence._write_private_payload
+    markers = []
+
+    def observe_write(path, contents, *args, **kwargs):
+        if path == backup.RESTORE_MARKER_FILE:
+            markers.append(json.loads(contents))
+        actual_write(path, contents, *args, **kwargs)
+        if fail and path == backup.SNMP_CREDENTIALS_FILE:
+            raise OSError("test write failure after replacement")
+
+    monkeypatch.setattr(persistence, "_write_private_payload", observe_write)
+    assert _restore(client, "apply", _backup()).status_code == (500 if fail else 200)
+    assert [record["stage"] for record in markers] == ["copying", "ready"]
+    assert all("snmp-credentials.json" in record["missing"] and "snmp_copy" not in record
+               for record in markers)
+    assert snmp.exists() is not fail
+    assert not (storage / "restore-in-progress").exists()
     assert not (storage / "pre-restore" / "snmp-credentials.json").exists()
 
 
@@ -735,7 +865,8 @@ def test_startup_recovery(storage, snmp_app, monkeypatch, capsys, failed):
     original = _saved([_device(7)])
     _write(previous / "devices.json", original)
     _write(previous / "devices.json.bak", original)
-    _write(previous / "snmp-credentials.json", {"_app": APP_NAME, "devices": {}})
+    snmp = json.dumps({"_app": APP_NAME, "devices": {}}).encode()
+    (previous / "snmp-credentials.json").write_bytes(snmp)
     _write(storage / "devices.json", _saved([_device(8)]))
     _write(storage / "settings.json", {"auto_update_check": False})
     marker = storage / "restore-in-progress"
@@ -760,7 +891,8 @@ def test_startup_recovery(storage, snmp_app, monkeypatch, capsys, failed):
         with start() as signed_in:
             assert signed_in.get("/api/devices").json() == original["devices"]
             assert (storage / "devices.json.bak").read_bytes() == (previous / "devices.json.bak").read_bytes()
-            assert (storage / "snmp-credentials.json").read_bytes() == (previous / "snmp-credentials.json").read_bytes()
+            assert (storage / "snmp-credentials.json").read_bytes() == snmp
+            assert not (previous / "snmp-credentials.json").exists()
             assert not (storage / "settings.json").exists()
             assert not marker.exists()
         assert "RESTORE INTERRUPTED: previous data put back" in messages
@@ -796,6 +928,95 @@ def test_startup_recovery_after_snmp_copy_removed(storage, snmp_app):
         assert signed_in.get("/api/devices").json() == [_device(1)]
         assert (storage / "snmp-credentials.json").read_bytes() == snmp
         assert not (storage / "restore-in-progress").exists()
+        assert not (previous / "snmp-credentials.json").exists()
+
+
+@pytest.fixture
+def legacy_marker(storage):
+    snmp = json.dumps({"_app": APP_NAME, "devices": {}}, indent=2).encode()
+    copy_path = _leftover_snmp_copy(storage, snmp)
+    marker = storage / "restore-in-progress"
+    _write(marker, {"stage": "ready", "missing": ["devices.json", "devices.json.bak", "settings.json"]})
+    (storage / "snmp-credentials.json").write_bytes(b"new contents")
+    return marker, copy_path, snmp
+
+
+def test_startup_recovery_legacy_marker_removes_copy(storage, legacy_marker):
+    marker, copy_path, snmp = legacy_marker
+    assert backup.recover_interrupted() is True
+    assert (storage / "snmp-credentials.json").read_bytes() == snmp
+    assert not marker.exists()
+    assert not copy_path.exists()
+
+
+def test_startup_recovery_keeps_copy_when_marker_removal_fails(storage, legacy_marker, monkeypatch):
+    marker, copy_path, snmp = legacy_marker
+
+    def fail_removal():
+        raise OSError("test marker removal failure")
+
+    monkeypatch.setattr(backup, "_remove_marker", fail_removal)
+    assert backup.recover_interrupted() is False
+    assert marker.exists()
+    assert copy_path.read_bytes() == snmp
+    assert (storage / "snmp-credentials.json").read_bytes() == snmp
+
+
+def test_startup_without_marker_removes_leftover_copy(storage, monkeypatch):
+    copy_path = _leftover_snmp_copy(storage)
+    actual_fsync = persistence._fsync_data_directory
+    observed = []
+
+    def observe_fsync(directory=None):
+        if directory == backup.PRE_RESTORE_DIR:
+            observed.append(copy_path.exists())
+        return actual_fsync(directory)
+
+    monkeypatch.setattr(persistence, "_fsync_data_directory", observe_fsync)
+    assert backup.recover_interrupted() is True
+    assert not copy_path.exists()
+    assert observed == [False]
+
+
+def test_startup_leftover_copy_cleanup_failure_is_logged(storage, snmp_app, monkeypatch):
+    copy_path = _leftover_snmp_copy(storage)
+    actual_unlink = Path.unlink
+    messages = []
+    results = []
+    actual_recover = backup.recover_interrupted
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == copy_path:
+            raise OSError("test cleanup failure")
+        return actual_unlink(path, *args, **kwargs)
+
+    def observe_recovery():
+        result = actual_recover()
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    monkeypatch.setattr(backup, "_log", messages.append)
+    monkeypatch.setattr(backup, "recover_interrupted", observe_recovery)
+    start, _ = snmp_app
+    with start() as signed_in:
+        assert results == [True]
+        assert "RESTORE SNMP COPY CLEANUP FAILED: OSError" in messages
+        assert copy_path.exists()
+        assert post_device(signed_in).json()["ok"]
+
+
+def test_startup_recovery_copying_stage_removes_leftover_copy(storage):
+    copy_path = _leftover_snmp_copy(storage)
+    marker = storage / "restore-in-progress"
+    _write(marker, {"stage": "copying", "missing": []})
+    for path in backup._paths().values():
+        path.write_bytes(f"live {path.name}".encode())
+    originals = {path: path.read_bytes() for path in backup._paths().values()}
+    assert backup.recover_interrupted() is True
+    assert {path: path.read_bytes() for path in originals} == originals
+    assert not marker.exists()
+    assert not copy_path.exists()
 
 
 @pytest.mark.parametrize("automatic, handler_set", [(True, True), (False, True), (True, False)])
