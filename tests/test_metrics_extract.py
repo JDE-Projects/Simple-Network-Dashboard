@@ -396,8 +396,8 @@ node_network_transmit_bytes_total{{device="good"}} {value}''')
 @pytest.mark.parametrize(
     ("previous", "text"),
     [
-        ({"_cpu_raw": {"total": -1e308, "idle": 0}}, 'node_cpu_seconds_total{cpu="0",mode="idle"} 1e308\nnode_cpu_seconds_total{cpu="0",mode="user"} 1e308'),
-        ({"_cpu_raw": {"total": -1e308, "idle": 0}}, 'node_cpu_seconds_total{cpu="0",mode="idle"} 1e308'),
+        ({"_cpu_raw": {("0", "idle"): 0, ("0", "user"): 0}}, 'node_cpu_seconds_total{cpu="0",mode="idle"} 1e308\nnode_cpu_seconds_total{cpu="0",mode="user"} 1e308'),
+        ({"_cpu_raw": {("0", "idle"): -1e308}}, 'node_cpu_seconds_total{cpu="0",mode="idle"} 1e308'),
     ],
 )
 def test_overflowing_cpu_values_skip_sample(previous, text):
@@ -405,6 +405,109 @@ def test_overflowing_cpu_values_skip_sample(previous, text):
 
     assert "_cpu_raw" not in out
     assert "cpu_percent" not in out
+
+
+def _cpu(counters):
+    return "\n".join(
+        f'node_cpu_seconds_total{{cpu="{cpu}",mode="{mode}"}} {value}'
+        for (cpu, mode), value in counters.items()
+    )
+
+
+_CPU_BASE = {("0", "idle"): 1000, ("0", "user"): 100, ("1", "idle"): 1000, ("1", "user"): 100}
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        # One CPU's counters restart while the other keeps running.
+        {("0", "idle"): 1001, ("0", "user"): 1300, ("1", "idle"): 0, ("1", "user"): 0},
+        # Only the idle counter goes backwards.
+        {("0", "idle"): 900, ("0", "user"): 200, ("1", "idle"): 1000, ("1", "user"): 200},
+        # Every counter restarts (exporter or host restart).
+        {("0", "idle"): 5, ("0", "user"): 1, ("1", "idle"): 5, ("1", "user"): 1},
+        # A CPU disappears.
+        {("0", "idle"): 1050, ("0", "user"): 150},
+        # A CPU appears.
+        {**_CPU_BASE, ("2", "idle"): 50, ("2", "user"): 5},
+        # A mode appears.
+        {**_CPU_BASE, ("0", "system"): 10},
+    ],
+    ids=["one-cpu-reset", "idle-backwards", "all-reset", "cpu-removed", "cpu-added", "mode-added"],
+)
+def test_reset_or_changed_cpu_counters_skip_usage_then_recover(after):
+    first = extract_metrics(_parse(_cpu(_CPU_BASE)), None)
+    second = extract_metrics(_parse(_cpu(after)), first)
+    # Each counter grows by 10, so busy time is the share of non-idle counters.
+    third = extract_metrics(_parse(_cpu({key: value + 10 for key, value in after.items()})), second)
+    busy = sum(1 for _, mode in after if mode != "idle") / len(after) * 100
+
+    assert "cpu_percent" not in second
+    assert second["_cpu_raw"] == after
+    assert third["cpu_percent"] == round(busy, 1)
+
+
+def test_cpu_usage_stays_within_0_and_100_across_many_samples():
+    readings = [
+        _CPU_BASE,
+        {("0", "idle"): 1000, ("0", "user"): 200, ("1", "idle"): 1000, ("1", "user"): 200},
+        {("0", "idle"): 1100, ("0", "user"): 200, ("1", "idle"): 1100, ("1", "user"): 200},
+    ]
+    previous = None
+    percents = []
+    for reading in readings:
+        previous = extract_metrics(_parse(_cpu(reading)), previous)
+        percents.append(previous.get("cpu_percent"))
+
+    assert percents == [None, 100.0, 0.0]
+
+
+def test_repeated_cpu_series_is_not_used_as_baseline():
+    text = _cpu(_CPU_BASE) + '\nnode_cpu_seconds_total{cpu="0",mode="idle"} 5'
+    out = extract_metrics(_parse(text), None)
+
+    assert out["cpu_count"] == 2
+    assert "_cpu_raw" not in out
+
+
+def test_old_style_cpu_baseline_is_replaced_without_usage():
+    out = extract_metrics(_parse(_cpu(_CPU_BASE)), {"_cpu_raw": {"total": 1, "idle": 0}})
+
+    assert "cpu_percent" not in out
+    assert out["_cpu_raw"] == _CPU_BASE
+
+
+@pytest.mark.parametrize(
+    "avail_line",
+    [
+        "",
+        'node_filesystem_avail_bytes{device="/dev/other",fstype="ext4",mountpoint="/a"} 1',
+        'node_filesystem_avail_bytes{device="/dev/a",fstype="ext4",mountpoint="/other"} 1',
+        f'node_filesystem_avail_bytes{{device="/dev/a",fstype="ext4",mountpoint="/a"}} {-1 * GB}',
+        f'node_filesystem_avail_bytes{{device="/dev/a",fstype="ext4",mountpoint="/a"}} {101 * GB}',
+    ],
+    ids=["missing", "other-device", "other-mount", "negative", "over-size"],
+)
+def test_disk_without_matching_valid_free_space_is_left_off(avail_line):
+    text = f'''
+node_filesystem_size_bytes{{device="/dev/a",fstype="ext4",mountpoint="/a"}} {100 * GB}
+{avail_line}
+node_filesystem_size_bytes{{device="/dev/b",fstype="ext4",mountpoint="/b"}} {100 * GB}
+node_filesystem_avail_bytes{{device="/dev/b",fstype="ext4",mountpoint="/b"}} {25 * GB}
+'''
+    disks = extract_metrics(_parse(text), None)["disks"]
+
+    assert [disk["mount"] for disk in disks] == ["/b"]
+    assert disks[0]["percent"] == 75.0
+
+
+def test_disk_returns_once_free_space_is_reported_again():
+    size = f'node_filesystem_size_bytes{{device="/dev/a",fstype="ext4",mountpoint="/a"}} {100 * GB}'
+    avail = f'node_filesystem_avail_bytes{{device="/dev/a",fstype="ext4",mountpoint="/a"}} {100 * GB}'
+
+    assert extract_metrics(_parse(size), None)["disks"] == []
+    disks = extract_metrics(_parse(f"{size}\n{avail}"), None)["disks"]
+    assert [(disk["mount"], disk["percent"]) for disk in disks] == [("/a", 0.0)]
 
 
 def test_overflowing_negative_network_delta_is_not_zero(monkeypatch):
