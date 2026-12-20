@@ -266,6 +266,93 @@ printf 'interactive_intent=%s\\n' "$CADDY_INTENT"
     assert result.stdout == "yes_intent=keep\ninteractive_intent=keep\n"
 
 
+@pytest.mark.parametrize(
+    ("exit_code", "output", "executable", "expected"),
+    [
+        (1, "", False, "absent"),
+        (0, "not-installed ok", False, "absent"),
+        (0, "installed ok", True, "installed"),
+        (0, "installed ok", False, "partial"),
+        (0, "installed reinstreq", True, "partial"),
+        (0, "config-files ok", False, "partial"),
+        (0, "half-installed reinstreq", False, "partial"),
+        (0, "half-configured ok", True, "partial"),
+        (0, "unpacked ok", True, "partial"),
+        (0, "triggers-awaited ok", True, "partial"),
+        (0, "triggers-pending ok", True, "partial"),
+        (2, "installed ok", True, "unknown"),
+        (0, "garbage", False, "unknown"),
+        (0, "installed garbage", True, "unknown"),
+    ],
+)
+def test_caddy_package_state_reads_dpkg(
+    exit_code: int, output: str, executable: bool, expected: str
+) -> None:
+    result = _run_shell(
+        f'''
+dpkg-query() {{
+    if [[ "$#" != 3 || "$1" != -W || "$2" != '-f=${{db:Status-Status}} ${{db:Status-Eflag}}' || "$3" != caddy ]]; then
+        echo unexpected-dpkg-query >&2
+        return 2
+    fi
+    : > "$TEST_ROOT/dpkg-query-called"
+    printf '%s' '{output}'
+    return {exit_code}
+}}
+[() {{
+    if builtin test "$1" = -x && builtin test "$2" = /usr/bin/caddy; then
+        return {0 if executable else 1}
+    fi
+    builtin [ "$@"
+}}
+read_caddy_package_state
+[ -f "$TEST_ROOT/dpkg-query-called" ]
+printf 'state=%s\\n' "$CADDY_PACKAGE_STATE"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "unexpected-dpkg-query" not in result.stderr
+    assert result.stdout == f"state={expected}\n"
+
+
+@pytest.mark.parametrize("path", ["/var/lib/caddy", "/etc/caddy"])
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_remove_dashboard_caddy_refuses_unsafe_paths_before_purge(path: str, kind: str) -> None:
+    result = _run_shell(
+        f'''
+systemctl() {{ return 1; }}
+apt-get() {{ echo purge-called; return 0; }}
+rm() {{ return 0; }}
+[() {{
+    if builtin test "$2" = '{path}'; then
+        case "$1" in
+            -e) return 0 ;;
+            -L) return {0 if kind == "symlink" else 1} ;;
+            -d) return 1 ;;
+        esac
+    fi
+    if builtin test "$1" = ! && builtin test "$3" = '{path}'; then
+        case "$2" in
+            -e) return 1 ;;
+            -L) return {1 if kind == "symlink" else 0} ;;
+            -d) return 0 ;;
+        esac
+    fi
+    builtin [ "$@"
+}}
+status=0
+remove_dashboard_caddy || status=$?
+printf 'status=%s return=%s\\n' "$CADDY_REMOVAL_STATUS" "$status"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "purge-called" not in result.stdout
+    assert "status=failed return=1" in result.stdout
+    assert f"path {path} was unsafe" in result.stdout
+
+
 def test_caddy_removal_uses_purge_and_leaves_account_cleanup_to_package() -> None:
     # Purge clears the service masks a plain remove leaves, which would make a
     # later install.sh refuse. The caddy account is deleted by the package's own
