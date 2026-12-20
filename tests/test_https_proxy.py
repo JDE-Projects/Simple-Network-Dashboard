@@ -1281,3 +1281,32 @@ rm -rf "$tmp"
     assert result.returncode == 0, result.stderr
     assert "unexpected-move" not in result.stdout
     assert "unexpected-publication" not in result.stdout
+
+
+def test_installed_global_block_round_trip() -> None:
+    result = _run_install(
+        r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+CADDY_APP_CONFIG="$tmp/simple-network-dashboard.caddy"
+CADDY_IMPORT_LINE="import $CADDY_APP_CONFIG"
+printf '%s\n%s\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE" > "$CADDY_CONFIG_PATH"
+printf '%s\nlocalhost { respond "dashboard" }\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+HTTPS_DISABLE_REDIRECTS=true
+reconcile_caddy_global_block "$CADDY_CONFIG_PATH"
+grep -Fxq "$CADDY_GLOBAL_MARKER" "$CADDY_CONFIG_PATH"
+source ./uninstall.sh
+CADDY_APP_CONFIG="$tmp/simple-network-dashboard.caddy"
+CADDY_IMPORT_LINE="import $CADDY_APP_CONFIG"
+stat() { printf '0:0:644\n'; }
+caddy() { :; }
+inspect_caddy_for_cleanup() { CADDY_BINARY=caddy; }
+systemctl() { :; }
+remove_dashboard_caddy_integration
+[ ! -s "$CADDY_CONFIG_PATH" ]
+[ ! -e "$CADDY_APP_CONFIG" ]
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
