@@ -850,7 +850,11 @@ async def download_backup():
         backup._log(f"BACKUP FAILED: {type(error).__name__}")
         return JSONResponse({"ok": False, "error": "Could not read the saved backup data."}, status_code=500)
     filename = f"snd-backup-{data['created'][:10]}.json"
-    return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    response = JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    warning = backup.download_warning(data, len(response.body))
+    if warning:
+        response.headers["X-Backup-Warning"] = warning
+    return response
 
 
 @app.post("/api/restore/check")

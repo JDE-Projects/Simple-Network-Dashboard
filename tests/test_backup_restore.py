@@ -22,11 +22,15 @@ from simple_network_dashboard.config import (
     APP_NAME,
     BACKUP_FORMAT,
     MAX_COMMAND_LEN,
+    MAX_COMMANDS_PER_DEVICE,
     MAX_CONFIG_BYTES,
+    MAX_CONFIRM_LEN,
     MAX_DEVICES,
+    MAX_HOST_LEN,
     MAX_NAME_LEN,
     MAX_REQUEST_BODY_BYTES,
     MAX_RESTORE_BODY_BYTES,
+    MAX_USERNAME_LEN,
 )
 from tests import test_snmp_settings
 from tests.app_files import app_modules
@@ -127,8 +131,112 @@ def test_backup_round_trip(client):
     assert response.status_code == 200
     assert response.json() == {"ok": True, "summary": {
         "devices": 1, "commands": 1, "created": downloaded.json()["created"], "app_version": APP_VERSION,
+        "warnings": [],
     }}
     print("POST /api/restore/check", response.status_code, response.json())
+
+
+def _check_and_apply_download(client, storage, downloaded, reason=None):
+    assert downloaded.status_code == 200
+    response = _restore(client, "check", downloaded.content)
+    assert response.status_code == 200, response.json()
+    warnings = response.json()["summary"]["warnings"]
+    if reason is None:
+        assert warnings == []
+        assert "X-Backup-Warning" not in downloaded.headers
+    else:
+        assert reason in downloaded.headers["X-Backup-Warning"]
+        assert any(reason in warning for warning in warnings)
+    assert _restore(client, "apply", downloaded.content).json() == {"ok": True, "restart": "manual"}
+    assert json.loads((storage / "devices.json").read_bytes()) == _saved(downloaded.json()["devices"])
+    assert json.loads((storage / "settings.json").read_bytes()) == downloaded.json()["settings"]
+
+
+def test_round_trip_within_limits(client, storage, monkeypatch):
+    async def keys(*args):
+        return KEYS
+
+    monkeypatch.setattr(main.snmp_poller, "create_v3_keys", keys)
+    assert post_device(client, commands=[COMMAND], **CUSTOM_SETTINGS, snmp_login=LOGIN).json()["ok"]
+    assert post_device(client, name="Other", commands=[COMMAND, COMMAND]).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": False})
+    _check_and_apply_download(client, storage, client.get("/api/backup"))
+
+
+def test_round_trip_oversized_legacy_config(storage, snmp_app, monkeypatch):
+    commands = [{**COMMAND, "command": "x"} for _ in range(140)]
+    devices = [_device(1, commands=commands), _device(2, commands=commands)]
+    remaining = 1_081_342 - len(json.dumps(devices))
+    for device in devices:
+        for command in device["commands"]:
+            length = min(remaining, MAX_COMMAND_LEN - 1)
+            command["command"] += "x" * length
+            remaining -= length
+    assert len(json.dumps(devices)) == 1_081_342 > MAX_CONFIG_BYTES
+    _write(storage / "devices.json", _saved(devices))
+    start, _ = snmp_app
+    with start() as client:
+        monkeypatch.setattr(main, "_lifespan_started_at", time.monotonic() - 60)
+        assert client.get("/api/devices").json() == devices
+        downloaded = client.get("/api/backup")
+        assert len(downloaded.content) < MAX_RESTORE_BODY_BYTES
+        assert downloaded.json()["devices"] == devices
+        _check_and_apply_download(client, storage, downloaded, "total size over 1 MB")
+
+
+def test_round_trip_legacy_long_text(client, storage):
+    devices = [_device(
+        name="n" * (MAX_NAME_LEN + 1), host="h" * (MAX_HOST_LEN + 1),
+        username="u" * (MAX_USERNAME_LEN + 1), commands=[{
+            **COMMAND, "name": "n" * (MAX_NAME_LEN + 1), "command": "c" * (MAX_COMMAND_LEN + 1),
+            "confirm": "q" * (MAX_CONFIRM_LEN + 1),
+        }],
+    )]
+    _write(storage / "devices.json", _saved(devices))
+    downloaded = client.get("/api/backup")
+    assert downloaded.json()["devices"] == devices
+    _check_and_apply_download(client, storage, downloaded, "text longer than the field limits")
+
+
+@pytest.mark.parametrize("devices, reason", [
+    ([_device(i) for i in range(MAX_DEVICES + 1)], f"more than {MAX_DEVICES} devices"),
+    ([_device(commands=[COMMAND] * (MAX_COMMANDS_PER_DEVICE + 1))],
+     f"a device with more than {MAX_COMMANDS_PER_DEVICE} saved commands"),
+])
+def test_round_trip_legacy_collection_counts(client, storage, devices, reason):
+    _write(storage / "devices.json", _saved(devices))
+    downloaded = client.get("/api/backup")
+    assert downloaded.json()["devices"] == devices
+    _check_and_apply_download(client, storage, downloaded, reason)
+
+
+def test_download_too_large_to_restore_warns(client, storage):
+    commands = [{**COMMAND, "command": "x" * MAX_COMMAND_LEN}] * MAX_COMMANDS_PER_DEVICE
+    devices = [_device(i, commands=commands) for i in range(3)]
+    _write(storage / "devices.json", _saved(devices))
+    downloaded = client.get("/api/backup")
+    assert downloaded.status_code == 200
+    assert len(downloaded.content) > MAX_RESTORE_BODY_BYTES
+    assert downloaded.json()["devices"] == devices
+    assert "cannot restore" in downloaded.headers["X-Backup-Warning"]
+    assert _restore(client, "check", downloaded.content).status_code == 413
+
+
+@pytest.mark.parametrize("fields", [
+    {"name": 42}, {"metrics_port": 0}, {"extra": True},
+    {"commands": [{**COMMAND, "extra": True}]}, {"node_exporter": "true"},
+    {"snmp_login": LOGIN}, {"snmp": {"enabled": "true"}}, {"snmp": {"port": 0}},
+    {"commands": [COMMAND] * MAX_COMMANDS_PER_DEVICE + [{**COMMAND, "extra": True}]},
+])
+def test_length_relaxation_keeps_other_checks(client, storage, fields):
+    device = _device(name="n" * (MAX_NAME_LEN + 1), host="h" * (MAX_HOST_LEN + 1))
+    device.update(fields)
+    before = _snapshot(storage)
+    for action in ("check", "apply"):
+        response = _restore(client, action, _backup([device]))
+        assert response.status_code == 400
+        assert response.json()["ok"] is False
+        assert _snapshot(storage) == before
 
 
 def test_check_changes_nothing(client, storage):
@@ -162,16 +270,8 @@ def _bad_input(case):
         device["id"] = "dev_ABCDEF123456"
     elif case == "duplicate_id":
         data["devices"].append(copy.deepcopy(device))
-    elif case == "device_count":
-        data["devices"] = [_device(i) for i in range(MAX_DEVICES + 1)]
-    elif case == "name_length":
-        device["name"] = "x" * (MAX_NAME_LEN + 1)
     elif case == "device_field":
         device["unexpected"] = True
-    elif case == "config_size":
-        commands = [{**COMMAND, "command": "x" * MAX_COMMAND_LEN}] * 140
-        data["devices"] = [_device(1, commands=commands), _device(2, commands=commands)]
-        assert len(json.dumps(data["devices"])) > MAX_CONFIG_BYTES
     elif case == "snmp_login":
         device["snmp_login"] = LOGIN
     elif case == "command_field":
@@ -190,8 +290,7 @@ def _bad_input(case):
     ("app", "_app"), ("format", "_backup_format"), ("newer", "newer"),
     ("malformed", "app_version"), ("top_field", "top-level field"),
     ("setting", "auto_update_check"), ("id", "device ID"), ("duplicate_id", "duplicated"),
-    ("device_count", "MAX_DEVICES"), ("name_length", "name"), ("device_field", "Unknown field"),
-    ("config_size", "MAX_CONFIG_BYTES"), ("snmp_login", "snmp_login"),
+    ("device_field", "Unknown field"), ("snmp_login", "snmp_login"),
     ("command_field", "Unknown field"), ("settings_field", "auto_update_check"), ("created", "created"),
     ("unicode", "Unicode"),
 ])

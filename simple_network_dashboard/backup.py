@@ -14,8 +14,15 @@ from simple_network_dashboard.config import (
     APP_NAME,
     BACKUP_FORMAT,
     DEVICES_FILE,
+    MAX_COMMAND_LEN,
+    MAX_COMMANDS_PER_DEVICE,
     MAX_CONFIG_BYTES,
+    MAX_CONFIRM_LEN,
     MAX_DEVICES,
+    MAX_HOST_LEN,
+    MAX_NAME_LEN,
+    MAX_RESTORE_BODY_BYTES,
+    MAX_USERNAME_LEN,
     PRE_RESTORE_DIR,
     RESTORE_MARKER_FILE,
     SETTINGS_FILE,
@@ -50,6 +57,40 @@ def download() -> dict:
         "devices": [persistence._device_record(d) for d in persistence._validate_devices(saved)],
         "settings": {"auto_update_check": update_check.load_auto_update_check(SETTINGS_FILE)},
     }
+
+
+def _limit_reasons(devices: list) -> list[str]:
+    reasons = []
+    if len(json.dumps(devices)) > MAX_CONFIG_BYTES:
+        reasons.append(f"total size over {MAX_CONFIG_BYTES / 1024**2:g} MB")
+    if len(devices) > MAX_DEVICES:
+        reasons.append(f"more than {MAX_DEVICES} devices")
+    if any(len(device["commands"]) > MAX_COMMANDS_PER_DEVICE for device in devices):
+        reasons.append(f"a device with more than {MAX_COMMANDS_PER_DEVICE} saved commands")
+    if any(
+        len(device["name"]) > MAX_NAME_LEN
+        or len(device["host"]) > MAX_HOST_LEN
+        or len(device["username"]) > MAX_USERNAME_LEN
+        or any(len(command["name"] or "") > MAX_NAME_LEN
+               or len(command["command"] or "") > MAX_COMMAND_LEN
+               or len(command["confirm"] or "") > MAX_CONFIRM_LEN for command in device["commands"])
+        for device in devices
+    ):
+        reasons.append("text longer than the field limits")
+    return reasons
+
+
+def download_warning(data: dict, body_size: int) -> str | None:
+    if body_size > MAX_RESTORE_BODY_BYTES:
+        return ("This dashboard cannot restore this backup file because it is over "
+                f"{MAX_RESTORE_BODY_BYTES / 1024**2:g} MB. "
+                "Remove saved commands or devices, then download a new backup.")
+    reasons = _limit_reasons(data["devices"])
+    if reasons:
+        return ("Your saved configuration is over the dashboard's current limits "
+                f"({', '.join(reasons)}). This backup holds all of it and can be restored. "
+                "Remove saved commands or devices to bring it under the limits.")
+    return None
 
 
 def _unique_object(pairs):
@@ -117,26 +158,39 @@ def validate(body: bytes, device_model) -> dict:
         devices = persistence._validate_devices(data)
     except persistence.ConfigurationValidationError as error:
         raise BackupError(str(error)) from None
-    if len(devices) > MAX_DEVICES:
-        raise BackupError("Too many devices (MAX_DEVICES).")
-    normalized = []
     for index, device in enumerate(devices, 1):
         if not re.fullmatch(r"dev_[0-9a-f]{12}", device["id"]):
             raise BackupError(f"Invalid device ID at device {index}.")
         if "snmp_login" in device:
             raise BackupError(f"Unknown saved device field at device {index}: snmp_login.")
-        try:
-            model = device_model.model_validate(device)
-        except ValidationError as error:
-            issue = error.errors(include_input=False, include_context=False)[0]
-            if issue["type"] == "extra_forbidden":
-                raise BackupError(f"Unknown field at device {index}.") from None
-            field = ".".join(str(part) for part in issue["loc"])
-            raise BackupError(f"Invalid device {index} field {field}: {issue['msg']}.") from None
-        normalized.append(persistence._norm(model.model_dump(exclude={"snmp_login"})))
-    if len(json.dumps(normalized)) > MAX_CONFIG_BYTES:
-        raise BackupError("Device configuration exceeds MAX_CONFIG_BYTES.")
-    return {**data, "devices": normalized}
+        commands = device.get("commands")
+        # An oversized list can conceal invalid entries from Pydantic. Validate
+        # every command in batches that fit the normal collection limit.
+        batches = [device]
+        if commands and len(commands) > MAX_COMMANDS_PER_DEVICE:
+            batches = [
+                {**device, "commands": commands[start:start + MAX_COMMANDS_PER_DEVICE]}
+                for start in range(0, len(commands), MAX_COMMANDS_PER_DEVICE)
+            ]
+        for batch in batches:
+            try:
+                device_model.model_validate(batch)
+            except ValidationError as error:
+                for issue in error.errors(include_input=False, include_context=False):
+                    if issue["type"] in {"string_too_long", "too_long"}:
+                        continue
+                    if issue["type"] == "extra_forbidden":
+                        raise BackupError(f"Unknown field at device {index}.") from None
+                    field = ".".join(str(part) for part in issue["loc"])
+                    raise BackupError(f"Invalid device {index} field {field}: {issue['msg']}.") from None
+    normalized = [persistence._norm(device) for device in devices]
+    reasons = _limit_reasons(normalized)
+    warnings = []
+    if reasons:
+        warnings.append("This backup is over the dashboard's current limits "
+                        f"({', '.join(reasons)}). It will be restored as it is. "
+                        "Until you trim it, changes that keep it over the limits are refused.")
+    return {**data, "devices": normalized, "warnings": warnings}
 
 
 def summary(data: dict) -> dict:
@@ -145,6 +199,7 @@ def summary(data: dict) -> dict:
         "commands": sum(len(d["commands"]) for d in data["devices"]),
         "created": data["created"],
         "app_version": data["app_version"],
+        "warnings": data["warnings"],
     }
 
 
