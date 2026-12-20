@@ -211,22 +211,31 @@ def extract_metrics(parsed: dict, prev: Optional[dict]) -> dict:
     # --- CPU ---
     cpu_entries = parsed.get("node_cpu_seconds_total", [])
     if cpu_entries:
-        total_now = sum(e["value"] for e in cpu_entries)
-        idle_now  = sum(e["value"] for e in cpu_entries if e["labels"].get("mode") == "idle")
         out["cpu_count"] = len({e["labels"].get("cpu") for e in cpu_entries})
-        if math.isfinite(total_now) and math.isfinite(idle_now):
-            out["_cpu_raw"] = {"total": total_now, "idle": idle_now}
-        if "_cpu_raw" in out and prev and "_cpu_raw" in prev:
-            dt = total_now - prev["_cpu_raw"]["total"]
-            di = idle_now  - prev["_cpu_raw"]["idle"]
-            if not math.isfinite(dt) or not math.isfinite(di):
-                out.pop("_cpu_raw", None)
-            elif dt > 0:
-                percent = (1 - di / dt) * 100
-                if math.isfinite(percent):
-                    out["cpu_percent"] = round(percent, 1)
-                else:
+        # One counter per (cpu, mode). A repeated series or a non-finite value
+        # makes the whole reading unusable, so it is neither shown nor kept as
+        # the baseline for the next poll.
+        counters = {(e["labels"].get("cpu"), e["labels"].get("mode")): e["value"] for e in cpu_entries}
+        if len(counters) == len(cpu_entries) and all(math.isfinite(value) for value in counters.values()):
+            out["_cpu_raw"] = counters
+        baseline = prev.get("_cpu_raw") if prev else None
+        if "_cpu_raw" in out and isinstance(baseline, dict):
+            # Usage is only computed against a baseline with the same CPUs and
+            # modes whose every counter has grown or held steady. Any counter
+            # that went backwards (exporter or kernel reset, a CPU taken
+            # offline and back) makes the delta meaningless, so this reading
+            # only becomes the new baseline.
+            if baseline.keys() == counters.keys():
+                deltas = {key: counters[key] - baseline[key] for key in counters}
+                if not all(math.isfinite(delta) for delta in deltas.values()):
                     out.pop("_cpu_raw", None)
+                elif all(delta >= 0 for delta in deltas.values()):
+                    dt = sum(deltas.values())
+                    di = sum(delta for (_, mode), delta in deltas.items() if mode == "idle")
+                    if not math.isfinite(dt) or not math.isfinite(di):
+                        out.pop("_cpu_raw", None)
+                    elif dt > 0:
+                        out["cpu_percent"] = round((1 - di / dt) * 100, 1)
 
     # --- Memory ---
     mem_total = _scalar(parsed, "node_memory_MemTotal_bytes")
@@ -272,9 +281,13 @@ def extract_metrics(parsed: dict, prev: Optional[dict]) -> dict:
             continue
         seen.add(mountpoint)
         size = e["value"]
-        avail_key = (device, mountpoint)
-        avail = avail_map.get(avail_key, 0)
-        if not math.isfinite(size) or (avail_key in avail_map and not math.isfinite(avail)) or size <= 0:
+        # A filesystem without its matching free-space reading, or with free
+        # space outside 0..size, is left off rather than shown at a made-up
+        # usage such as 100% used.
+        avail = avail_map.get((device, mountpoint))
+        if avail is None or not math.isfinite(size) or not math.isfinite(avail) or size <= 0:
+            continue
+        if avail < 0 or avail > size:
             continue
         used = size - avail
         total_gb = size / 1024**3
