@@ -54,6 +54,7 @@ WS_RELEASE_GRACE_SECONDS = 15  # grace period before a disconnected browser's SS
 WS_REVALIDATE_SECONDS = _ws_revalidate_seconds()  # how often a live WebSocket re-checks that the session token it connected with is still valid
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MB cap on incoming HTTP request bodies
 MAX_RESTORE_BODY_BYTES = 2_097_152  # 2 MB cap on incoming backup files
+WRITE_DRAIN_TIMEOUT_SECONDS = 30  # maximum wait for admitted configuration writes
 BACKUP_FORMAT = 1  # supported backup file format version
 MAX_DEVICES = 250  # cap on total saved devices
 MAX_COMMANDS_PER_DEVICE = 250  # cap on saved commands per device, per request
