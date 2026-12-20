@@ -1176,6 +1176,7 @@ main --yes
 _CADDY_REMOVAL_STUBS = r'''
 ufw() { [ "$1" = status ] && printf 'Status: inactive\n'; }
 resolve_caddy_removal_eligibility() { CADDY_REMOVAL_ELIGIBLE=true; }
+read_caddy_package_state() { CADDY_PACKAGE_STATE=installed; }
 caddy_config_is_safe_to_remove() { :; }
 remove_snd_identities_if_verified() { echo snd-removed; SND_IDENTITIES_REMOVED=true; }
 '''
@@ -1233,6 +1234,217 @@ main --yes --remove-caddy
     assert result.returncode == 0, result.stdout + result.stderr
     assert "snd-removed" in result.stdout
     assert "Caddy, its certificate store at /var/lib/caddy, and its caddy service account were removed." in result.stdout
+
+
+def test_uninstall_partial_caddy_retry_removes_then_drops_record() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+read_caddy_package_state() { CADDY_PACKAGE_STATE=partial; }
+# Copy of the normal output, so the marker shows even when the check runs quietly.
+exec 3>&1
+caddy_config_is_safe_to_remove() { echo "checked-state=$CADDY_PACKAGE_STATE" >&3; }
+remove_dashboard_caddy() { CADDY_REMOVAL_STATUS=removed; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "checked-state=partial" in result.stdout
+    assert "snd-removed" in result.stdout
+    assert "Caddy, its certificate store at /var/lib/caddy, and its caddy service account were removed." in result.stdout
+
+
+def test_uninstall_partial_caddy_without_remove_flag_keeps_record() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+read_caddy_package_state() { CADDY_PACKAGE_STATE=partial; }
+remove_dashboard_caddy() { echo unexpected-removal; }
+main --yes
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd-removed" not in result.stdout
+    assert "record were kept" in result.stdout
+    assert "only partly removed" in result.stdout
+    assert "--remove-caddy" in result.stdout
+    assert "Caddy web server: partly removed; it stays that way until a rerun with --remove-caddy" in result.stdout
+    assert "Caddy web server: kept" not in result.stdout
+    assert "unexpected-removal" not in result.stdout
+
+
+def test_uninstall_partial_caddy_unsafe_check_keeps_record() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+read_caddy_package_state() { CADDY_PACKAGE_STATE=partial; }
+caddy_config_is_safe_to_remove() {
+    CADDY_KEEP_REASON="Caddy was kept because it is not a supported Caddyfile-managed service."
+    echo "$CADDY_KEEP_REASON"
+    return 1
+}
+remove_dashboard_caddy() { echo unexpected-removal; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd-removed" not in result.stdout
+    assert "record were kept" in result.stdout
+    assert "partly removed Caddy web server: finished if it can be checked safely" in result.stdout
+    assert "Caddy was kept because" not in result.stdout
+    assert (
+        "could not be checked safely (it is not a supported Caddyfile-managed service), "
+        "so nothing more was removed."
+    ) in result.stdout
+    assert "sudo apt-get purge caddy" in result.stdout
+    assert "sudo bash uninstall.sh --yes --remove-caddy" in result.stdout
+    assert "unexpected-removal" not in result.stdout
+
+
+def test_uninstall_unknown_caddy_state_keeps_record() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+read_caddy_package_state() { CADDY_PACKAGE_STATE=unknown; }
+caddy_config_is_safe_to_remove() { echo unexpected-check; }
+remove_dashboard_caddy() { echo unexpected-removal; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd-removed" not in result.stdout
+    assert "record were kept" in result.stdout
+    assert "could not read the Caddy package state from dpkg" in result.stdout
+    assert "unexpected-check" not in result.stdout
+    assert "unexpected-removal" not in result.stdout
+
+
+def test_uninstall_absent_caddy_drops_record_and_exits_zero() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+caddy_tmp=$(mktemp -d)
+CADDY_HOME="$caddy_tmp/missing-home"
+CADDY_CONFIG_DIR="$caddy_tmp/missing-config"
+CADDY_APT_SOURCE="$caddy_tmp/caddy-stable.list"
+CADDY_APT_KEYRING="$caddy_tmp/caddy-stable-archive-keyring.gpg"
+: > "$CADDY_APT_SOURCE"
+: > "$CADDY_APT_KEYRING"
+read_caddy_package_state() { CADDY_PACKAGE_STATE=absent; }
+caddy_config_is_safe_to_remove() { echo unexpected-check; }
+remove_dashboard_caddy() { echo unexpected-removal; }
+status=0
+(main --yes --remove-caddy) || status=$?
+[ -e "$CADDY_APT_SOURCE" ] || [ -e "$CADDY_APT_KEYRING" ] || echo apt-files-removed
+exit "$status"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "snd-removed" in result.stdout
+    assert "Caddy is no longer installed." in result.stdout
+    assert "apt-files-removed" in result.stdout
+    assert "unexpected-check" not in result.stdout
+    assert "unexpected-removal" not in result.stdout
+
+
+def test_uninstall_absent_caddy_reports_leftover_folders_without_deleting() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+caddy_tmp=$(mktemp -d)
+CADDY_HOME="$caddy_tmp/home"
+CADDY_CONFIG_DIR="$caddy_tmp/missing-config"
+CADDY_APT_SOURCE="$caddy_tmp/caddy-stable.list"
+CADDY_APT_KEYRING="$caddy_tmp/caddy-stable-archive-keyring.gpg"
+mkdir "$CADDY_HOME"
+read_caddy_package_state() { CADDY_PACKAGE_STATE=absent; }
+remove_dashboard_caddy() { echo unexpected-removal; }
+status=0
+(main --yes --remove-caddy) || status=$?
+builtin test -d "$CADDY_HOME" && echo home-kept
+exit "$status"
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "snd-removed" in result.stdout
+    assert "home was left in place." in result.stdout
+    assert "Remove them by hand." in result.stdout
+    assert "home-kept" in result.stdout
+    assert "unexpected-removal" not in result.stdout
+
+
+def test_uninstall_purge_failure_after_binary_gone_then_retry() -> None:
+    result = _run_uninstall(
+        _FULL_UNINSTALL_STUBS
+        + _CADDY_REMOVAL_STUBS
+        + r'''
+INSTALL_STATE="$tmp/install-state"
+printf 'DASHBOARD_INSTALLED_CADDY=true\n' > "$INSTALL_STATE"
+CADDY_HOME="$tmp/caddy-home"
+CADDY_CONFIG_DIR="$tmp/caddy-config"
+CADDY_APT_SOURCE="$tmp/caddy-source"
+CADDY_APT_KEYRING="$tmp/caddy-keyring"
+resolve_caddy_removal_eligibility() {
+    CADDY_REMOVAL_ELIGIBLE=false
+    if [ -f "$INSTALL_STATE" ]; then CADDY_REMOVAL_ELIGIBLE=true; fi
+}
+read_caddy_package_state() {
+    if [ -f "$tmp/binary-gone" ]; then
+        CADDY_PACKAGE_STATE=partial
+    else
+        CADDY_PACKAGE_STATE=installed
+    fi
+}
+# Copy of the normal output, so the marker shows even when the check runs quietly.
+exec 3>&1
+caddy_config_is_safe_to_remove() { echo "checked-state=$CADDY_PACKAGE_STATE" >&3; }
+apt-get() {
+    if [ ! -f "$tmp/binary-gone" ]; then
+        : > "$tmp/binary-gone"
+        echo purge-failed
+        return 1
+    fi
+    echo purge-succeeded
+}
+remove_snd_identities_if_verified() {
+    rm -f -- "$INSTALL_STATE"
+    echo snd-removed
+    SND_IDENTITIES_REMOVED=true
+}
+status=0
+(main --yes --remove-caddy) || status=$?
+[ "$status" = 1 ]
+[ -f "$tmp/binary-gone" ]
+[ -f "$INSTALL_STATE" ]
+echo first-run-record-kept
+(main --yes --remove-caddy)
+[ ! -e "$INSTALL_STATE" ]
+echo second-run-record-removed
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    first, second = result.stdout.split("first-run-record-kept")
+    assert "checked-state=installed" in first
+    assert "purge-failed" in first
+    assert "record were kept" in first
+    assert "snd-removed" not in first
+    assert "checked-state=partial" in second
+    assert "purge-succeeded" in second
+    assert "snd-removed" in second
+    assert "second-run-record-removed" in second
 
 
 def test_uninstall_refuses_bare_dashboard_import() -> None:

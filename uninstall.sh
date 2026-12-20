@@ -290,6 +290,37 @@ resolve_caddy_removal_intent() {
     fi
 }
 
+read_caddy_package_state() {
+    local package_state query_status=0
+
+    CADDY_PACKAGE_STATE=unknown
+    package_state=$(dpkg-query -W -f='${db:Status-Status} ${db:Status-Eflag}' caddy 2>/dev/null) || query_status=$?
+    if [ "$query_status" -eq 1 ]; then
+        CADDY_PACKAGE_STATE=absent
+        return 0
+    elif [ "$query_status" -ne 0 ]; then
+        return 0
+    fi
+
+    case "$package_state" in
+        *" ok"|*" reinstreq") ;;
+        *) return 0 ;;
+    esac
+    case "${package_state% *}" in
+        not-installed) CADDY_PACKAGE_STATE=absent ;;
+        installed)
+            if [ "$package_state" = "installed ok" ] && [ -x /usr/bin/caddy ]; then
+                CADDY_PACKAGE_STATE=installed
+            else
+                CADDY_PACKAGE_STATE=partial
+            fi
+            ;;
+        config-files|half-installed|half-configured|unpacked|triggers-awaited|triggers-pending)
+            CADDY_PACKAGE_STATE=partial
+            ;;
+    esac
+}
+
 caddy_config_is_safe_to_remove() {
     local import_counts import_count managed_import_count
 
@@ -326,11 +357,9 @@ caddy_config_is_safe_to_remove() {
     fi
 }
 
-remove_caddy_owned_dir() {
-    # Remove a Caddy-owned directory. An already-absent path is success (a
-    # package hook may have removed it first). A path that is not the expected
-    # absolute path, is a symlink, or is not a real directory is refused, so the
-    # uninstaller never deletes an unexpected target.
+caddy_owned_dir_is_safe() {
+    # An already-absent path is safe (a package hook may have removed it).
+    # Existing paths must be real directories at the expected absolute path.
     local path="$1" expected="$2" label="$3"
 
     if [ ! -e "$path" ] && [ ! -L "$path" ]; then
@@ -340,6 +369,15 @@ remove_caddy_owned_dir() {
         echo "Error: the Caddy ${label} path ${path} was unsafe or not a real directory; it was left in place."
         return 1
     fi
+}
+
+remove_caddy_owned_dir() {
+    local path="$1" expected="$2" label="$3"
+
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        return 0
+    fi
+    caddy_owned_dir_is_safe "$path" "$expected" "$label" || return 1
     if ! rm -rf -- "$path"; then
         echo "Error: the Caddy ${label} at ${path} could not be removed."
         return 1
@@ -350,6 +388,9 @@ remove_dashboard_caddy() {
     local failures="" purge_status
 
     CADDY_REMOVAL_STATUS=failed
+
+    caddy_owned_dir_is_safe "$CADDY_HOME" "/var/lib/caddy" "certificate store" || return 1
+    caddy_owned_dir_is_safe "$CADDY_CONFIG_DIR" "/etc/caddy" "config directory" || return 1
 
     if systemctl is-active --quiet caddy 2>/dev/null; then
         systemctl stop caddy || echo "Error: could not stop the Caddy service before removal."
@@ -699,6 +740,13 @@ classify_uninstall_account_state
 parse_uninstall_flags "$@"
 resolve_caddy_removal_eligibility
 resolve_caddy_removal_intent
+CADDY_PARTLY_REMOVED=false
+if [ "$CADDY_REMOVAL_ELIGIBLE" = true ]; then
+    read_caddy_package_state
+    if [ "$CADDY_PACKAGE_STATE" = partial ] || [ "$CADDY_PACKAGE_STATE" = unknown ]; then
+        CADDY_PARTLY_REMOVED=true
+    fi
+fi
 
 # Checked before the summary so an unsafe path stops the run before anything
 # is removed.
@@ -726,7 +774,11 @@ if [ "$REMOVE_SND_IDENTITIES" = true ]; then
 else
     echo "  - service account and group: retained because ${RETAIN_SND_REASON}"
 fi
-if [ "$CADDY_REMOVAL_ELIGIBLE" = true ] && [ "$CADDY_INTENT" = remove ]; then
+if [ "$CADDY_PARTLY_REMOVED" = true ] && [ "$CADDY_INTENT" = remove ]; then
+    echo "  - partly removed Caddy web server: finished if it can be checked safely"
+elif [ "$CADDY_PARTLY_REMOVED" = true ]; then
+    echo "  - Caddy web server: partly removed; it stays that way until a rerun with --remove-caddy"
+elif [ "$CADDY_REMOVAL_ELIGIBLE" = true ] && [ "$CADDY_INTENT" = remove ]; then
     echo "  - Caddy web server and certificate store: if nothing else still uses it"
 else
     echo "  - Caddy web server: kept"
@@ -859,9 +911,56 @@ if [ -d "$LOG_DIR" ]; then
 fi
 
 CADDY_REMOVAL_STATUS=kept
-if [ "$CADDY_REMOVAL_ELIGIBLE" = true ] && [ "$CADDY_INTENT" = remove ]; then
-    if caddy_config_is_safe_to_remove; then
-        remove_dashboard_caddy || true
+if [ "$CADDY_REMOVAL_ELIGIBLE" = true ]; then
+    if [ "$CADDY_PARTLY_REMOVED" = true ] && [ "$CADDY_INTENT" != remove ]; then
+        CADDY_REMOVAL_STATUS=failed
+        if [ "$CADDY_PACKAGE_STATE" = unknown ]; then
+            echo "Error: could not read the Caddy package state from dpkg, so the record that this dashboard installed Caddy was kept."
+        else
+            echo "Error: Caddy is only partly removed, so it cannot be kept as it is. Run the uninstaller again with --remove-caddy to finish removing it."
+        fi
+    elif [ "$CADDY_INTENT" = remove ]; then
+        case "$CADDY_PACKAGE_STATE" in
+            unknown)
+                CADDY_REMOVAL_STATUS=failed
+                echo "Error: could not read the Caddy package state from dpkg, so Caddy was not removed."
+                ;;
+            absent)
+                # The package is already gone, for example after a manual
+                # purge. Only the dashboard's own apt source files are
+                # removed here; Caddy folders are reported, never deleted
+                # without the package's own checks.
+                CADDY_REMOVAL_STATUS=absent
+                if ! rm -f -- "$CADDY_APT_SOURCE" "$CADDY_APT_KEYRING"; then
+                    CADDY_REMOVAL_STATUS=incomplete
+                    echo "Error: one or more Caddy apt source files could not be removed: $CADDY_APT_SOURCE $CADDY_APT_KEYRING"
+                fi
+                for leftover in "$CADDY_HOME" "$CADDY_CONFIG_DIR"; do
+                    if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+                        CADDY_REMOVAL_STATUS=incomplete
+                        echo "Error: the Caddy package is no longer installed, but $leftover was left in place."
+                    fi
+                done
+                ;;
+            installed)
+                if caddy_config_is_safe_to_remove; then
+                    remove_dashboard_caddy || true
+                fi
+                ;;
+            partial)
+                # The usual "Caddy was kept" wording would be wrong here, so
+                # the check runs quietly and its reason goes into one error.
+                if caddy_config_is_safe_to_remove > /dev/null; then
+                    remove_dashboard_caddy || true
+                else
+                    CADDY_REMOVAL_STATUS=failed
+                    partial_reason="${CADDY_KEEP_REASON#Caddy was kept because }"
+                    partial_reason="${partial_reason%.}"
+                    echo "Error: Caddy is only partly removed and could not be checked safely (${partial_reason:-its configuration could not be inspected}), so nothing more was removed. Finish by hand with: sudo apt-get purge caddy"
+                    echo "Then run: sudo bash uninstall.sh --yes --remove-caddy"
+                fi
+                ;;
+        esac
     fi
 fi
 
@@ -888,6 +987,9 @@ echo "Simple Network Dashboard has been removed."
 case "$CADDY_REMOVAL_STATUS" in
     removed)
         echo "Caddy, its certificate store at $CADDY_HOME, and its caddy service account were removed."
+        ;;
+    absent)
+        echo "Caddy is no longer installed."
         ;;
     kept)
         if [ "$CADDY_REMOVAL_ELIGIBLE" != true ]; then

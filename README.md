@@ -253,8 +253,12 @@ non-interactive backup and uninstall.
 The installer and uninstaller wait up to 5 minutes when another package
 manager, such as Ubuntu's daily automatic update, is busy. If the uninstaller
 still cannot remove a Caddy the dashboard installed, it keeps the `snd`
-account and its installation record, says so, and exits with an error; run it
-again to finish removing Caddy.
+account and its installation record, says so, and exits with an error. If Caddy
+is only partly removed, the account and record are kept until you finish the
+removal by running the uninstaller again with `--remove-caddy`. If the partly
+removed Caddy cannot be checked safely, the uninstaller tells you to run
+`sudo apt-get purge caddy` by hand, then run
+`sudo bash uninstall.sh --yes --remove-caddy`.
 
 ## Security and privacy
 - The dashboard is protected by a single password stored only as an Argon2id
