@@ -3,10 +3,10 @@ ssh_manager.SSHManager: the accept/reject binding on owner + one-time code +
 the reserved session's generation, one-time consumption, expiry, and pending
 cleanup on every teardown path.
 
-`_Session.connect` and paramiko are never exercised for real. Nothing here
-touches the network."""
+SSH connections use fake clients or sessions. Nothing here touches the
+network."""
 
-from simple_network_dashboard import ssh_manager
+from simple_network_dashboard import host_keys, ssh_manager, ssh_session
 
 
 class _FakeKey:
@@ -19,9 +19,28 @@ class _FakeKey:
 
 
 class _FakeClient:
-    """Stands in for paramiko.SSHClient: just enough for _Session.close()."""
+    """Simulate a server offering a key against the loaded known hosts."""
+    def __init__(self, key=None):
+        self.key = key
+        self.host_keys = ssh_manager.paramiko.HostKeys()
+        self.policy = None
+        self.close_calls = 0
+
+    def load_host_keys(self, path):
+        self.host_keys.load(path)
+
+    def set_missing_host_key_policy(self, policy):
+        self.policy = policy
+
+    def connect(self, hostname, **_kwargs):
+        if not self.host_keys.check(hostname, self.key):
+            self.policy.missing_host_key(self, hostname, self.key)
+
+    def get_transport(self):
+        return None
+
     def close(self):
-        pass
+        self.close_calls += 1
 
 
 def _mgr():
@@ -284,3 +303,32 @@ def test_reject_aimed_at_a_superseded_generation_is_refused_and_leaves_the_newer
     assert newer.generation == 2
     assert "d1" in mgr._pending
     assert mgr._pending["d1"].generation == 1
+
+
+def test_unknown_host_key_closes_client_and_approval_connects_with_new_client(monkeypatch, tmp_path):
+    monkeypatch.setattr(host_keys, "KNOWN_HOSTS_FILE", str(tmp_path / "known_hosts"))
+    key = ssh_manager.paramiko.RSAKey.generate(1024)
+    first = _FakeClient(key)
+    second = _FakeClient(key)
+    clients = iter((first, second))
+    monkeypatch.setattr(ssh_session.paramiko, "SSHClient", lambda: next(clients))
+    mgr = _mgr()
+
+    result = mgr.connect("d1", "pw", _device, "owner-1")
+
+    assert result["ok"] is False
+    assert result["host_key_unknown"] is True
+    assert first.close_calls == 1
+    assert mgr.sessions["d1"].state == "host_key_pending"
+    assert mgr.sessions["d1"].client is None
+
+    approved = mgr.trust_host_key("d1", result["code"], "owner-1")
+    assert approved["ok"] is True
+    assert approved["host"] == _device()["host"]
+
+    assert mgr.connect("d1", "pw", _device, "owner-1") == {"ok": True}
+    assert mgr.sessions["d1"].state == "connected"
+    assert mgr.sessions["d1"].client is second
+    assert "d1" not in mgr._pending
+    assert first.close_calls == 1
+    assert second.close_calls == 0

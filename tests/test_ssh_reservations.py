@@ -3,16 +3,15 @@ ssh_manager.SSHManager: per-device locks, reserve-before-connect, the
 "superseded" result for a same-owner reconnect race, busy-before-thread-start
 command reservation, identity-checked closes, and the early-cancel flag.
 
-`_Session.connect` and paramiko are never exercised for real: connect is
-monkeypatched to a controllable stub (blocking on a threading.Event where a
-test needs to force a specific race ordering), so nothing here touches the
-network."""
+Connections use controllable fake clients or session stubs, blocking on a
+threading.Event where a test needs to force a specific race ordering. Nothing
+here touches the network."""
 
 import threading
 
 import pytest
 
-from simple_network_dashboard import ssh_manager
+from simple_network_dashboard import host_keys, ssh_manager, ssh_session
 
 
 class _FakeKey:
@@ -28,9 +27,26 @@ class _FakeKey:
 
 
 class _FakeClient:
-    """Stands in for paramiko.SSHClient: just enough for _Session.close()."""
-    def close(self):
+    """A client whose connect can be blocked and whose closes are counted."""
+    def __init__(self, on_connect=None):
+        self.on_connect = on_connect
+        self.close_calls = 0
+
+    def load_host_keys(self, _path):
         pass
+
+    def set_missing_host_key_policy(self, _policy):
+        pass
+
+    def connect(self, **_kwargs):
+        if self.on_connect is not None:
+            self.on_connect()
+
+    def get_transport(self):
+        return None
+
+    def close(self):
+        self.close_calls += 1
 
 
 def _mgr():
@@ -622,3 +638,47 @@ def test_connect_after_delete_creates_no_session(monkeypatch):
 
     assert result == {"ok": False, "error": "Device not found."}
     assert mgr.sessions == {}
+
+
+def test_superseded_successful_connect_closes_its_client(monkeypatch, tmp_path):
+    monkeypatch.setattr(host_keys, "KNOWN_HOSTS_FILE", str(tmp_path / "known_hosts"))
+    started = threading.Event()
+    release = threading.Event()
+
+    def block_connect():
+        started.set()
+        assert release.wait(5), "first connect was never released"
+
+    first = _FakeClient(on_connect=block_connect)
+    second = _FakeClient()
+    clients = iter((first, second))
+    monkeypatch.setattr(ssh_session.paramiko, "SSHClient", lambda: next(clients))
+    mgr = _mgr()
+    results = {}
+
+    def run_first():
+        results["first"] = mgr.connect("d1", "pw", _device, "owner-1")
+
+    older = threading.Thread(target=run_first)
+    older.start()
+    try:
+        assert started.wait(2), "first connect never started"
+        original = mgr.sessions["d1"]
+        assert mgr.connect("d1", "pw", _device, "owner-1") == {"ok": True}
+        current = mgr.sessions["d1"]
+        assert current is not original
+        assert current.client is second
+        assert first.close_calls == 0
+    finally:
+        release.set()
+        older.join(5)
+
+    assert not older.is_alive()
+    assert results["first"] == {"ok": False, "superseded": True,
+                                "error": "This device was reconnected from another tab."}
+    assert first.close_calls == 1
+    assert original.client is None
+    assert mgr.sessions["d1"] is current
+    assert current.state == "connected"
+    assert current.client is second
+    assert second.close_calls == 0
