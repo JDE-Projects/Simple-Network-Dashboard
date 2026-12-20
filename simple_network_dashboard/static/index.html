@@ -1106,7 +1106,8 @@ async function api(method, path, body, extraHeaders, isCurrent = () => true, {ra
   try {
     r = await fetch(path, opts);
     if (download && r.ok) {
-      return {ok: true, blob: await r.blob(), disposition: r.headers.get('Content-Disposition')};
+      return {ok: true, blob: await r.blob(), disposition: r.headers.get('Content-Disposition'),
+        warning: r.headers.get('X-Backup-Warning')};
     }
     text = await r.text();
   } catch (e) {
@@ -3307,6 +3308,7 @@ $('backupDownload').onclick = async () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     $('backupStatus').textContent = `Saved ${filename}.`;
+    if (result.warning) $('backupStatus').textContent += ` ${result.warning}`;
   } catch (error) {
     $('backupError').textContent = 'Could not download the backup.';
   } finally {
@@ -3334,6 +3336,7 @@ $('restoreFile').onchange = async () => {
   }
   const {devices, commands, created, app_version} = result.summary;
   $('restoreSummary').textContent = `${devices} ${devices === 1 ? 'device' : 'devices'}, ${commands} saved ${commands === 1 ? 'command' : 'commands'}. Backup made ${created.slice(0, 10)} with version ${app_version}.`;
+  if (result.summary.warnings?.length) $('restoreSummary').textContent += ` ${result.summary.warnings.join(' ')}`;
   $('backupRestoreApply').hidden = false;
 };
 

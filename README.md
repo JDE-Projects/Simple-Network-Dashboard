@@ -191,6 +191,12 @@ Choose **File > Backup & Restore…**. The window has a **Backup** tab and a
   dashboard version that made it. A file that fails any check is refused as a
   whole with the reason, and nothing changes. A backup made by a newer
   dashboard version is refused.
+- Older configurations that exceed the current size, device count, saved
+  command count, or text length limits can be downloaded and restored in full.
+  Both the Backup and Restore tabs show a warning when these limits are
+  exceeded. A backup file over 2 MB cannot be restored by the dashboard.
+  The download warning asks you to remove saved commands or devices and
+  download a new backup if the file is too large to restore.
 - **Restore…** asks you to confirm, then replaces all devices, saved commands,
   and settings. SNMP logins are kept only for devices that match the backup
   (same device, host, and port) and have SNMP turned on in it. The others are
