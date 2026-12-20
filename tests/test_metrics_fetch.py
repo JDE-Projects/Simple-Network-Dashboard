@@ -2,8 +2,8 @@
 
 Covers the malformed-host guard, IP-literal validation, hostname resolution
 via the event loop's async resolver, and the requirement that the HTTP
-client connects to the validated IP (never the original hostname) and never
-follows redirects.
+client connects to the validated IP (never the original hostname), never
+follows redirects, and never routes through a proxy named in the environment.
 
 DNS is faked by monkeypatching asyncio's BaseEventLoop.getaddrinfo (the
 method fetch_metrics calls through loop.getaddrinfo). The HTTP layer is
@@ -94,6 +94,41 @@ def test_allowed_ip_literal_is_fetched_and_parsed(monkeypatch):
     assert "error" not in result
     assert len(calls) == 1
     assert calls[0].url.host == "10.0.0.4"
+
+
+def test_fetch_ignores_environment_proxy_settings(monkeypatch):
+    # A mock transport makes httpx2 skip environment proxies on its own, so
+    # this test keeps the real transport and only intercepts the request at
+    # the point where it would go out on the network.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://proxy.invalid:3128")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    clients = []
+    real_client = httpx2.AsyncClient
+
+    def recording_client(*args, **kwargs):
+        client = real_client(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx2, "AsyncClient", recording_client)
+
+    used_transports = []
+
+    async def fake_send(self, request):
+        used_transports.append(self)
+        return httpx2.Response(200, text=NODE_EXPORTER_SAMPLE)
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", fake_send)
+
+    result = asyncio.run(fetch_metrics("10.0.0.4"))
+
+    assert "error" not in result
+    assert len(clients) == 1
+    assert all(mount is None for mount in clients[0]._mounts.values())
+    assert used_transports == [clients[0]._transport]
 
 
 def test_fetch_with_nan_reading_returns_other_readings(monkeypatch):
