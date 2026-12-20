@@ -116,6 +116,23 @@ def test_credentials_file_is_private(snmp_app, storage_path, key_mock):
         assert stat.S_IMODE(storage_path.stat().st_mode) == 0o600
 
 
+def test_filtered_payload_requires_snmp_enabled(storage_path, monkeypatch):
+    monkeypatch.setattr(snmp_credentials, "SNMP_CREDENTIALS_FILE", str(storage_path))
+    monkeypatch.setattr(persistence, "DATA_DIR", str(storage_path.parent))
+    store = snmp_credentials.CredentialStore.load()
+    for device_id in ("enabled", "disabled", "missing"):
+        assert store.set(device_id, KEYS, RECORD["host"], 161)
+    devices = [
+        {"id": "enabled", "host": RECORD["host"], "snmp": {"enabled": True, "port": 161}},
+        {"id": "disabled", "host": RECORD["host"], "snmp": {"enabled": False, "port": 161}},
+        {"id": "missing", "host": RECORD["host"]},
+    ]
+    assert all(store.matching_keys(device) == KEYS for device in devices)
+    assert json.loads(store.filtered_payload(devices)) == {
+        "_app": APP_NAME, "devices": {"enabled": {**RECORD, "port": 161}},
+    }
+
+
 @pytest.mark.parametrize("bad_file", [
     "unreadable", "bad-json", "wrong-shape", "wrong-app", "bad-hex", "auth-length", "priv-length",
     "auth-protocol", "priv-protocol", "empty-username", "empty-engine", "extra-field",

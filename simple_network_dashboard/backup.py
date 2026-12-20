@@ -164,9 +164,8 @@ def _read_optional(path: Path) -> bytes | None:
 def _marker(stage: str, missing: list[str], snmp_copy: bytes | None = None) -> None:
     record = {"stage": stage, "missing": missing}
     if snmp_copy is not None:
-        # The marker must still support rollback after the pre-restore SNMP
-        # copy has been removed. Both copies are private, and the marker goes
-        # away at the commit point.
+        # Keep the original SNMP contents private in the marker until the
+        # restore is committed or rolled back.
         record["snmp_copy"] = base64.b64encode(snmp_copy).decode("ascii")
     persistence._write_private_payload(RESTORE_MARKER_FILE, json.dumps(record))
 
@@ -187,7 +186,10 @@ def _remove_marker() -> None:
 def _copy_originals(originals: dict) -> None:
     directory = Path(PRE_RESTORE_DIR)
     directory.mkdir(mode=0o700, exist_ok=True)
+    _remove_snmp_copy()
     for name, contents in originals.items():
+        if name == Path(SNMP_CREDENTIALS_FILE).name:
+            continue
         path = directory / name
         if contents is None:
             path.unlink(missing_ok=True)
@@ -222,7 +224,10 @@ def _verify_originals(originals: dict) -> None:
 
 
 def _remove_snmp_copy() -> None:
-    (Path(PRE_RESTORE_DIR) / Path(SNMP_CREDENTIALS_FILE).name).unlink(missing_ok=True)
+    try:
+        (Path(PRE_RESTORE_DIR) / Path(SNMP_CREDENTIALS_FILE).name).unlink()
+    except FileNotFoundError:
+        return
     persistence._fsync_data_directory(PRE_RESTORE_DIR)
 
 
@@ -235,16 +240,13 @@ def apply(data: dict, store) -> bool:
         missing = [name for name, contents in originals.items() if contents is None]
         _marker("copying", missing)
         _copy_originals(originals)
-        _marker("ready", missing)
+        _marker("ready", missing, originals[Path(SNMP_CREDENTIALS_FILE).name])
         live_writes_started = True
         contents = json.dumps({"_app": APP_NAME, "devices": data["devices"]}, indent=2)
         persistence._write_private_payload(DEVICES_FILE, contents)
         persistence._write_private_payload(f"{DEVICES_FILE}.bak", contents)
         persistence._write_private_payload(SETTINGS_FILE, json.dumps(data["settings"]))
         persistence._write_private_payload(SNMP_CREDENTIALS_FILE, store.filtered_payload(data["devices"]))
-        # Retain rollback data until the marker itself is durably removed.
-        _marker("ready", missing, originals[Path(SNMP_CREDENTIALS_FILE).name])
-        _remove_snmp_copy()
         _remove_marker()
     except Exception as error:  # noqa: BLE001 - every failure must trigger rollback
         _log(f"RESTORE FAILED: {type(error).__name__}")
@@ -269,27 +271,32 @@ def recover_interrupted() -> bool:
         try:
             record = json.loads(Path(RESTORE_MARKER_FILE).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return True
-        stage = record["stage"]
-        missing = record["missing"]
-        if not isinstance(missing, list) or any(name not in _paths() for name in missing):
-            raise ValueError("Invalid restore marker")
-        if stage == "ready":
-            originals = {}
-            snmp_name = Path(SNMP_CREDENTIALS_FILE).name
-            for name in _paths():
-                if name in missing:
-                    originals[name] = None
-                elif name == snmp_name and "snmp_copy" in record:
-                    originals[name] = base64.b64decode(record["snmp_copy"], validate=True)
-                else:
-                    originals[name] = (Path(PRE_RESTORE_DIR) / name).read_bytes()
-            _restore_originals(originals)
-        elif stage != "copying":
-            raise ValueError("Invalid restore marker")
-        _remove_marker()
-        _log("RESTORE INTERRUPTED: previous data put back")
-        return True
+            pass
+        else:
+            stage = record["stage"]
+            missing = record["missing"]
+            if not isinstance(missing, list) or any(name not in _paths() for name in missing):
+                raise ValueError("Invalid restore marker")
+            if stage == "ready":
+                originals = {}
+                snmp_name = Path(SNMP_CREDENTIALS_FILE).name
+                for name in _paths():
+                    if name in missing:
+                        originals[name] = None
+                    elif name == snmp_name and "snmp_copy" in record:
+                        originals[name] = base64.b64decode(record["snmp_copy"], validate=True)
+                    else:
+                        originals[name] = (Path(PRE_RESTORE_DIR) / name).read_bytes()
+                _restore_originals(originals)
+            elif stage != "copying":
+                raise ValueError("Invalid restore marker")
+            _remove_marker()
+            _log("RESTORE INTERRUPTED: previous data put back")
     except Exception as error:  # noqa: BLE001 - leave the marker and block writes on failure
         _log(f"RESTORE INTERRUPTED RECOVERY FAILED: {type(error).__name__}")
         return False
+    try:
+        _remove_snmp_copy()
+    except OSError as error:
+        _log(f"RESTORE SNMP COPY CLEANUP FAILED: {type(error).__name__}")
+    return True
