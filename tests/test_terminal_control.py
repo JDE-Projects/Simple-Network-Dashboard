@@ -10,12 +10,19 @@ from simple_network_dashboard.terminal_run import TerminalWriter
 from tests.test_session_enforcement import _FakeChannel, _FakeClient
 from tests.test_websocket_protection import _authenticated_client
 
+_UNKNOWN = "The dashboard closed the connection, but the command may still be running on the device."
+FORCED_LINE = f"■ Label did not respond to Ctrl+C. {_UNKNOWN}"
+FORCED_DEBUG = 'SSH [d1 "" host] command stop unconfirmed: did not respond to Ctrl+C, connection closed'
+STUCK_LINE = f"■ Label: the device stopped accepting input. {_UNKNOWN}"
+STUCK_DEBUG = 'SSH [d1 "" host] command stop unconfirmed: device stopped accepting input, connection closed'
+
 
 class _Channel:
     def __init__(self, sends=None):
         self.sends = list(sends or [])
         self.writes = []
         self.closed = False
+        self.exited = False
         self.resizes = []
         self.wrote = threading.Event()
 
@@ -38,6 +45,9 @@ class _Channel:
     def resize_pty(self, **kwargs):
         self.resizes.append(kwargs)
         self.wrote.set()
+
+    def exit_status_ready(self):
+        return self.exited or self.closed
 
     def close(self):
         self.closed = True
@@ -135,6 +145,62 @@ def test_cancel_requires_current_run_and_second_stop_forces(monkeypatch):
     session.run_id = "run-2"
     session.channel.closed = False
     timers[0].callback(*timers[0].args)
+    assert not session.channel.closed
+    _stop(session)
+
+
+def test_stop_after_command_ended_is_not_unconfirmed(monkeypatch):
+    manager = _manager()
+    session = _session(manager)
+    timers = []
+
+    class Timer:
+        def __init__(self, _delay, callback, args):
+            self.callback, self.args, self.daemon = callback, args, False
+            timers.append(self)
+        def start(self):
+            pass
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(ssh_manager.threading, "Timer", Timer)
+    assert manager.cancel("d1", "run-1", "owner") == {"ok": True}
+    session.channel.exited = True
+    assert manager.cancel("d1", "run-1", "owner") == {"ok": True}
+    assert not session.forced and session.channel.closed
+    session.channel.closed = False
+    timers[0].callback(*timers[0].args)
+    assert not session.forced and session.channel.closed
+    _stop(session)
+
+
+def test_grace_timer_marks_a_still_running_command_unconfirmed(monkeypatch):
+    manager = _manager()
+    session = _session(manager)
+    timers = []
+
+    class Timer:
+        def __init__(self, _delay, callback, args):
+            self.callback, self.args, self.daemon = callback, args, False
+            timers.append(self)
+        def start(self):
+            pass
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(ssh_manager.threading, "Timer", Timer)
+    assert manager.cancel("d1", "run-1", "owner") == {"ok": True}
+    timers[0].callback(*timers[0].args)
+    assert session.forced and session.channel.closed
+    _stop(session)
+
+
+def test_stuck_writer_leaves_an_ended_command_alone():
+    manager = _manager()
+    session = _session(manager)
+    session.channel.exited = True
+    manager._writer_stuck("d1", session, "run-1", session.channel)
+    assert not session.cancelled and not session.forced and not session.writer_stuck
     assert not session.channel.closed
     _stop(session)
 
@@ -299,9 +365,44 @@ def test_exec_forced_stop_end_line_and_debug_message(monkeypatch):
         timer.callback(*timer.args)
 
     logs = _exec(manager, session, on_push=cancel_then_force)
-    assert ("warn", "■ Label did not respond to Ctrl+C, so it was stopped.") in logs
+    assert ("warn", FORCED_LINE) in logs
     assert not any("exited with code" in text for _level, text in logs)
-    assert debug[-1] == 'SSH [d1 "" host] command stopped: did not respond to Ctrl+C'
+    assert debug[-1] == FORCED_DEBUG
+
+
+def test_exec_command_ended_before_forced_close_shows_cancelled(monkeypatch):
+    manager = _manager()
+    # The exit marker comes first, so the device has already reported the
+    # command ending when the grace timer fires.
+    channel = _FakeChannel([("exit", 130), ("out", b"bye")])
+    session = _exec_session(manager, channel)
+    debug = []
+    manager._debug_write = debug.append
+    timers = []
+
+    class Timer:
+        def __init__(self, _delay, callback, args):
+            self.callback, self.args = callback, args
+            self.daemon = False
+            timers.append(self)
+        def start(self):
+            pass
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(ssh_manager.threading, "Timer", Timer)
+
+    def cancel_then_force(message):
+        if message["type"] != "term_start":
+            return
+        manager.cancel("d1", "run-1", "owner")
+        timer = timers.pop()
+        timer.callback(*timer.args)
+
+    logs = _exec(manager, session, on_push=cancel_then_force)
+    assert ("warn", "■ Label cancelled.") in logs
+    assert not any("may still be running" in text for _level, text in logs)
+    assert debug[-1] == 'SSH [d1 "" host] command cancelled'
 
 
 def test_exec_second_stop_end_line_and_debug_message(monkeypatch):
@@ -327,8 +428,8 @@ def test_exec_second_stop_end_line_and_debug_message(monkeypatch):
             manager.cancel("d1", "run-1", "owner")
 
     logs = _exec(manager, session, on_push=cancel_twice)
-    assert ("warn", "■ Label did not respond to Ctrl+C, so it was stopped.") in logs
-    assert debug[-1] == 'SSH [d1 "" host] command stopped: did not respond to Ctrl+C'
+    assert ("warn", FORCED_LINE) in logs
+    assert debug[-1] == FORCED_DEBUG
 
 
 def test_exec_forced_stop_exception_end_line(monkeypatch):
@@ -355,8 +456,8 @@ def test_exec_forced_stop_exception_end_line(monkeypatch):
 
     monkeypatch.setattr(ssh_manager, "read_channel", cancel_twice_then_raise)
     logs = _exec(manager, session)
-    assert ("warn", "■ Label did not respond to Ctrl+C, so it was stopped.") in logs
-    assert debug[-1] == 'SSH [d1 "" host] command stopped: did not respond to Ctrl+C'
+    assert ("warn", FORCED_LINE) in logs
+    assert debug[-1] == FORCED_DEBUG
 
 
 def test_exec_failure_shows_fixed_line_and_logs_type_only(monkeypatch):
@@ -396,8 +497,8 @@ def test_writer_deadline_stops_exec_and_writer_threads_end(monkeypatch):
     original_finish = manager._finish_exec
     manager._finish_exec = lambda saved: (writers.append(saved.writer), original_finish(saved))[1]
     logs = _exec(manager, session)
-    assert ("warn", "■ Label did not respond to Ctrl+C, so it was stopped.") in logs
-    assert debug[-1] == 'SSH [d1 "" host] command stopped: device stopped accepting input'
+    assert ("warn", STUCK_LINE) in logs
+    assert debug[-1] == STUCK_DEBUG
     assert not writers[0].thread.is_alive()
 
 

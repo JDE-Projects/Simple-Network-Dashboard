@@ -155,6 +155,11 @@ Open **Help > Check for updates** to check for a newer release. If one is availa
      just runs. Otherwise sudo asks for the password in the live terminal;
      type it there. What you type at that prompt is hidden on screen and is
      not written to the console export or the debug log.
+   - **Stop** sends Ctrl+C. If the command has not ended a few seconds
+     later, or you click **Stop** again, the dashboard closes the
+     connection. A command that ignores this can keep running on the
+     device, and the console says so. Check the device directly if that
+     matters.
    - In the console, a command shows as **Custom Command** until you click
      to reveal it. A multiline one adds its line count, for example
      **Custom Command (12 lines)**.

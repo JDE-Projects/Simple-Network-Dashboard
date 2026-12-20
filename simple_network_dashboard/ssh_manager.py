@@ -683,10 +683,7 @@ class SSHManager(TerminalControlMixin):
                             "_owner": sess.owner, "_gen": gen})
 
             if sess.cancelled:
-                if sess.forced:
-                    self._log(device_id, f"■ {label} did not respond to Ctrl+C, so it was stopped.", "warn", gen=gen)
-                else:
-                    self._log(device_id, f"■ {label} cancelled.", "warn", gen=gen)
+                self._log(device_id, self._cancelled_line(label, sess), "warn", gen=gen)
                 debug_end = self._cancelled_debug_end(device_id, sess)
             elif result.refused:
                 self._log(device_id, f"✗ {label} did not run: sudo did not accept the password.", "err", gen=gen)
@@ -705,10 +702,7 @@ class SSHManager(TerminalControlMixin):
             if not self._is_current(device_id, sess):
                 debug_end = f"SSH [{self._device_tag(device_id, sess)}] command ended: session replaced or disconnected"
             elif sess.cancelled:
-                if sess.forced:
-                    self._log(device_id, f"■ {label} did not respond to Ctrl+C, so it was stopped.", "warn", gen=gen)
-                else:
-                    self._log(device_id, f"■ {label} cancelled.", "warn", gen=gen)
+                self._log(device_id, self._cancelled_line(label, sess), "warn", gen=gen)
                 debug_end = self._cancelled_debug_end(device_id, sess)
             else:
                 self._log(device_id, f"✗ {label} stopped because of an unexpected error.", "err", gen=gen)
@@ -722,16 +716,29 @@ class SSHManager(TerminalControlMixin):
     def _writer_stuck(self, device_id, sess, run_id, channel):
         with self._device_lock(device_id):
             if self.sessions.get(device_id) is sess and sess.run_id == run_id and sess.channel is channel:
+                # A command the device already reported as ended needs no
+                # close: its output drains and its exit code is shown.
+                if channel.exit_status_ready():
+                    return
                 sess.cancelled = True
                 sess.forced = True
                 sess.writer_stuck = True
                 channel.close()
 
+    @staticmethod
+    def _cancelled_line(label, sess):
+        unknown = "The dashboard closed the connection, but the command may still be running on the device."
+        if sess.writer_stuck:
+            return f"■ {label}: the device stopped accepting input. {unknown}"
+        if sess.forced:
+            return f"■ {label} did not respond to Ctrl+C. {unknown}"
+        return f"■ {label} cancelled."
+
     def _cancelled_debug_end(self, device_id, sess):
         if sess.writer_stuck:
-            return f"SSH [{self._device_tag(device_id, sess)}] command stopped: device stopped accepting input"
+            return f"SSH [{self._device_tag(device_id, sess)}] command stop unconfirmed: device stopped accepting input, connection closed"
         if sess.forced:
-            return f"SSH [{self._device_tag(device_id, sess)}] command stopped: did not respond to Ctrl+C"
+            return f"SSH [{self._device_tag(device_id, sess)}] command stop unconfirmed: did not respond to Ctrl+C, connection closed"
         return f"SSH [{self._device_tag(device_id, sess)}] command cancelled"
 
     @staticmethod

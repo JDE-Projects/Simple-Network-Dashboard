@@ -108,8 +108,7 @@ class TerminalControlMixin:
             channel = sess.channel
             ready = channel is not None and sess.auth_complete and sess.writer is not None
             if ready and sess.stop_timer is not None:
-                sess.forced = True
-                channel.close()
+                self._close_running_channel(sess, channel)
                 return {"ok": True}
             if ready:
                 sess.writer.interrupt()
@@ -130,8 +129,18 @@ class TerminalControlMixin:
         with self._device_lock(device_id):
             if self.sessions.get(device_id) is not sess or sess.run_id != run_id or sess.channel is not channel:
                 return
+            self._close_running_channel(sess, channel)
+
+    @staticmethod
+    def _close_running_channel(sess, channel):
+        """Close a command's channel after Ctrl+C was not enough. Closing the
+        channel does not prove the remote command ended, so the stop is marked
+        unconfirmed (`forced`) unless the device already reported the command
+        ending. The check must come first: a closed channel always reads as
+        ended."""
+        if not channel.exit_status_ready():
             sess.forced = True
-            channel.close()
+        channel.close()
 
     def owner_terminal_snapshot(self, owner: str) -> list[dict]:
         """Return recoverable terminal state for this owner's current runs."""

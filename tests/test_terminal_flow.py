@@ -114,7 +114,7 @@ def test_snapshot_acknowledges_its_output_and_stop_wakes_a_waiting_reader(monkey
     waiting.start()
     time.sleep(0.05)
     assert waiting.is_alive()
-    sess.channel = _FakeChannel([])
+    sess.channel = _FakeChannel([("out", b"still running")])
     sess.auth_complete = True
     sess.writer = type("Writer", (), {"interrupt": lambda self: None})()
     timers = []
