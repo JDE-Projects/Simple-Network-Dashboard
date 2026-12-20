@@ -42,6 +42,11 @@ from tests.test_snmp_settings import (
 
 snmp_app = test_snmp_settings.snmp_app
 
+RECOVERY_FAILED_MESSAGE = (
+    "A restore could not be undone, so changes are disabled to protect your saved data. "
+    "Check the server logs, then restart the dashboard to try again."
+)
+
 
 def _device(number=1, **fields):
     return persistence._device_record({**DEVICE, "id": f"dev_{number:012x}", "commands": [COMMAND], **fields})
@@ -83,6 +88,7 @@ def storage(snmp_app, tmp_path, monkeypatch):
     monkeypatch.setattr(main, "SETTINGS_FILE", backup.SETTINGS_FILE)
     monkeypatch.setattr(main, "_restarting", False)
     monkeypatch.setattr(main, "_restoring", False)
+    monkeypatch.setattr(main, "_restore_recovery_failed", False, raising=False)
     monkeypatch.setattr(main, "_shutdown_handler", None)
     monkeypatch.delenv("INVOCATION_ID", raising=False)
     (tmp_path / "known_hosts").write_bytes(b"test host key")
@@ -600,24 +606,126 @@ def test_apply_rollback(client, storage, monkeypatch, capsys, missing):
     assert "RESTORE ROLLED BACK" in capsys.readouterr().out
 
 
-def test_failed_rollback_keeps_marker_and_blocks_backup_and_writes(client, storage, monkeypatch):
-    assert post_device(client).json()["ok"]
-    _write(storage / "settings.json", {"auto_update_check": True})
-    before = _snapshot(storage)
+def _fail_restore_writes(monkeypatch, rollback_fails=True):
     actual_write = persistence._write_private_payload
+    failed = False
 
     def fail_writes(path, contents, *args, **kwargs):
-        if path == backup.SNMP_CREDENTIALS_FILE or (path == backup.DEVICES_FILE and isinstance(contents, bytes)):
+        nonlocal failed
+        if path == backup.SNMP_CREDENTIALS_FILE and not failed:
+            failed = True
+            raise OSError("test write failure")
+        if rollback_fails and path == backup.DEVICES_FILE and isinstance(contents, bytes):
             raise OSError("test write failure")
         return actual_write(path, contents, *args, **kwargs)
 
     monkeypatch.setattr(persistence, "_write_private_payload", fail_writes)
+
+
+def test_failed_rollback_keeps_marker_and_blocks_backup_and_writes(client, storage, monkeypatch):
+    assert post_device(client).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": True})
+    before = _snapshot(storage)
+    _fail_restore_writes(monkeypatch)
     assert _restore(client, "apply", _backup()).status_code == 500
     assert (storage / "restore-in-progress").exists()
     assert (storage / "devices.json.bak").read_bytes() == before[Path("devices.json.bak")]
     assert (storage / "settings.json").read_bytes() == before[Path("settings.json")]
-    assert post_device(client).status_code == 503
-    assert client.get("/api/backup").status_code == 503
+    for response in (
+        post_device(client),
+        client.get("/api/backup"),
+        client.post("/api/ssh/connect", json={"device_id": "test", "password": "test"}, headers=_csrf_headers(client)),
+    ):
+        assert response.status_code == 503
+        assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+    response = _restore(client, "apply", _backup())
+    assert response.status_code == 409
+    assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+
+
+def _logout_and_login(client):
+    old_token = client.cookies[main.SESSION_COOKIE_NAME]
+    response = client.post("/api/auth/logout", headers=_csrf_headers(client))
+    assert response.status_code == 200
+    assert main.SESSION_COOKIE_NAME not in client.cookies
+    assert any(cookie.startswith(main.SESSION_COOKIE_NAME + "=") and "Max-Age=0" in cookie
+               for cookie in response.headers.get_list("set-cookie"))
+    assert client.get("/login").status_code == 200
+    response = client.post("/api/auth/login", json={"password": "a" * 15, "remembered": False},
+                           headers=_csrf_headers(client))
+    assert response.status_code == 200
+    assert client.cookies[main.SESSION_COOKIE_NAME] != old_token
+    assert client.get("/api/devices").status_code == 200
+
+
+def test_auth_after_failed_rollback(client, monkeypatch):
+    assert post_device(client).json()["ok"]
+    _fail_restore_writes(monkeypatch)
+    assert _restore(client, "apply", _backup()).status_code == 500
+    _logout_and_login(client)
+
+
+@pytest.mark.parametrize("flag, message", [
+    ("_restoring", "A restore is in progress."),
+    ("_restarting", "The dashboard is restarting."),
+])
+def test_auth_while_restore_or_restart_running(client, monkeypatch, flag, message):
+    monkeypatch.setattr(main, flag, True)
+    _logout_and_login(client)
+    response = post_device(client)
+    assert response.status_code == 503
+    assert response.json() == {"ok": False, "error": message}
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_restart_during_restore_recovery(client, monkeypatch, failed):
+    calls = []
+    main.set_shutdown_handler(lambda: calls.append("shutdown"))
+    if failed:
+        assert post_device(client).json()["ok"]
+        _fail_restore_writes(monkeypatch)
+        assert _restore(client, "apply", _backup()).status_code == 500
+    else:
+        monkeypatch.setattr(main, "_restoring", True)
+    response = client.post("/api/restart", headers=_csrf_headers(client))
+    if failed:
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
+        assert calls == ["shutdown"]
+    else:
+        assert response.status_code == 409
+        assert response.json() == {"ok": False, "error": "A restore is in progress."}
+        assert calls == []
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_restore_recovery_failed_in_init(client, monkeypatch, failed):
+    monkeypatch.setenv("SND_PUBLIC_ORIGIN", "https://testserver")
+    if failed:
+        assert post_device(client).json()["ok"]
+        _fail_restore_writes(monkeypatch)
+        assert _restore(client, "apply", _backup()).status_code == 500
+    with client.websocket_connect("wss://testserver/ws", headers={"Origin": "https://testserver"}) as ws:
+        message = ws.receive_json()
+        assert message["type"] == "init"
+        assert message["restore_recovery_failed"] is failed
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_restore_recovery_failed_broadcast(client, snmp_app, monkeypatch, rollback_fails):
+    assert post_device(client).json()["ok"]
+    _, broadcast = snmp_app
+    broadcast.clear()
+    _fail_restore_writes(monkeypatch, rollback_fails)
+    response = _restore(client, "apply", _backup())
+    assert response.status_code == 500
+    message = RECOVERY_FAILED_MESSAGE if rollback_fails else "Restore failed. Check the server logs."
+    assert response.json() == {"ok": False, "error": message}
+    assert [msg for msg in broadcast if msg["type"] == "restore_recovery_failed"] == (
+        [{"type": "restore_recovery_failed"}] if rollback_fails else []
+    )
+    assert not main._restoring
+    assert main._restore_recovery_failed is rollback_fails
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -637,14 +745,15 @@ def test_startup_recovery(storage, snmp_app, monkeypatch, capsys, failed):
     messages = []
     monkeypatch.setattr(main.debug_log, "_debug_write", messages.append)
     if failed:
-        # Startup's recovery failure blocks login as well as writes. Enter the
-        # lifespan directly so the failure can be inspected without login.
-        async def run():
-            async with main.lifespan(main.app):
-                assert main._restoring
-                assert marker.exists()
-                assert json.loads((storage / "devices.json").read_bytes()) == _saved([_device(8)])
-        asyncio.run(run())
+        start, _ = snmp_app
+        with start() as signed_in:
+            assert main._restore_recovery_failed and not main._restoring
+            assert marker.exists()
+            assert json.loads((storage / "devices.json").read_bytes()) == _saved([_device(8)])
+            response = post_device(signed_in)
+            assert response.status_code == 503
+            assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+            assert signed_in.post("/api/auth/logout", headers=_csrf_headers(signed_in)).status_code == 200
         assert any("RECOVERY FAILED" in line for line in messages)
     else:
         start, _ = snmp_app

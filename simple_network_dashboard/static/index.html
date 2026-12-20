@@ -959,6 +959,8 @@ function connectWS() {
           ? 'Your saved devices and commands are available from the backup, but changes are temporarily disabled because automatic recovery did not finish.'
           : 'No valid configuration could be loaded, so changes are disabled to protect the existing files. Repair or replace the configuration on the server, then restart the dashboard.';
         $('recoveryActions').hidden = !msg.recovery_retry_available;
+        $('recoveryActions').style.display = '';
+        if (msg.restore_recovery_failed) showRestoreRecoveryFailed();
         $('retryRecovery').disabled = false;
         $('retryRecovery').textContent = 'Try recovery again';
         $('recoveryRetryStatus').textContent = '';
@@ -1048,6 +1050,12 @@ function connectWS() {
         break;
       case 'recovery_restored':
         handleRecoveryRestored();
+        break;
+      case 'restore_recovery_failed':
+        showRestoreRecoveryFailed();
+        if (deviceEditor) renderDeviceEditor();
+        renderDevices();
+        renderLibrary();
         break;
       case 'debug_failed':
         setDebugLogState(false);
@@ -1985,6 +1993,14 @@ function showNoticeBanner(text) {
   el.querySelector('.eb-close').onclick = () => el.remove();
   $('errorBanners').appendChild(el);
   setTimeout(() => el.remove(), 10000);
+}
+
+function showRestoreRecoveryFailed() {
+  CONFIG_READ_ONLY = true;
+  $('recoveryBanner').classList.add('show');
+  $('recoveryMessage').textContent = 'A restore could not be undone, so changes are disabled to protect your saved data. Check the server logs, then restart the dashboard to try again.';
+  $('recoveryActions').hidden = true;
+  $('recoveryActions').style.display = 'none';
 }
 
 function handleRecoveryRestored() {

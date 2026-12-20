@@ -196,6 +196,11 @@ _boot_id = secrets.token_urlsafe(16)
 _lifespan_started_at = 0.0
 _restarting = False
 _restoring = False
+_restore_recovery_failed = False
+_RESTORE_RECOVERY_FAILED_ERROR = (
+    "A restore could not be undone, so changes are disabled to protect your saved data. "
+    "Check the server logs, then restart the dashboard to try again."
+)
 _active_writes = 0
 _writes_drained: asyncio.Event | None = None
 _shutdown_handler: Callable[[], None] | None = None
@@ -208,10 +213,11 @@ def set_shutdown_handler(handler: Callable[[], None] | None) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _snmp_store, _metrics_scheduler, _lifespan_started_at, _restoring
+    global _snmp_store, _metrics_scheduler, _lifespan_started_at, _restoring, _restore_recovery_failed
     _lifespan_started_at = time.monotonic()
-    _restoring = not backup.recover_interrupted()
-    if _restoring:
+    _restoring = False
+    _restore_recovery_failed = not backup.recover_interrupted()
+    if _restore_recovery_failed:
         runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = [], False, True
         runtime_state._recovery_backup_contents = None
     else:
@@ -361,11 +367,15 @@ async def refuse_writes_during_restart(request: Request, call_next):
         )
 
     # Both control routes handle their own authenticated conflict responses.
+    # Sign-in and sign-out remain available while changes are disabled.
     if (method not in _UNSAFE_METHODS or not path.startswith("/api/")
-            or (method == "POST" and path in {"/api/restart", "/api/restore/apply"})):
+            or (method == "POST" and path in {"/api/restart", "/api/restore/apply", "/api/auth/login", "/api/auth/logout"})):
         return await call_next(request)
-    if _restarting or _restoring:
-        error = "The dashboard is restarting." if _restarting else "A restore is in progress."
+    if _restarting or _restoring or _restore_recovery_failed:
+        if _restore_recovery_failed:
+            error = _RESTORE_RECOVERY_FAILED_ERROR
+        else:
+            error = "The dashboard is restarting." if _restarting else "A restore is in progress."
         return _add_security_headers(
             JSONResponse({"ok": False, "error": error}, status_code=503),
             request,
@@ -711,6 +721,7 @@ async def ws_endpoint(ws: WebSocket):
             "update": {"latest": updates.latest} if updates is not None and updates.latest is not None else None,
             "storage_warning": runtime_state._storage_warning,
             "recovery_mode": runtime_state._recovery_mode,
+            "restore_recovery_failed": _restore_recovery_failed,
             "recovery_retry_available": runtime_state._recovery_backup_contents is not None,
             "recovered_notice": runtime_state._recovered_notice,
         })
@@ -829,6 +840,8 @@ async def download_backup():
     except TimeoutError:
         backup._log("BACKUP WAIT TIMED OUT")
         return JSONResponse({"ok": False, "error": _WRITE_DRAIN_TIMEOUT_ERROR}, status_code=503)
+    if _restore_recovery_failed:
+        return JSONResponse({"ok": False, "error": _RESTORE_RECOVERY_FAILED_ERROR}, status_code=503)
     if _restoring:
         return JSONResponse({"ok": False, "error": "A restore is in progress."}, status_code=503)
     try:
@@ -851,13 +864,15 @@ async def check_restore(request: Request):
 
 @app.post("/api/restore/apply")
 async def apply_restore(request: Request):
-    global _restoring, _restarting
+    global _restoring, _restarting, _restore_recovery_failed
     try:
         data = backup.validate(await request.body(), DeviceIn)
     except BackupError as error:
         return JSONResponse({"ok": False, "error": str(error)}, status_code=400)
     error = None
-    if _restarting:
+    if _restore_recovery_failed:
+        error = _RESTORE_RECOVERY_FAILED_ERROR
+    elif _restarting:
         error = "The dashboard is already restarting."
     elif time.monotonic() - _lifespan_started_at < 15:
         error = "The dashboard just started. Try again in a few seconds."
@@ -878,12 +893,18 @@ async def apply_restore(request: Request):
         async with _snmp_store.lock:
             if not _snmp_store.available:
                 return JSONResponse({"ok": False, "error": snmp_credentials.STORAGE_ERROR}, status_code=409)
-            if not backup.apply(data, _snmp_store):
-                return JSONResponse({"ok": False, "error": "Restore failed. Check the server logs."}, status_code=500)
-            _restarting = True
+            applied = backup.apply(data, _snmp_store)
+            if applied:
+                _restarting = True
     finally:
         # A failed rollback leaves the marker and must keep saves blocked.
-        _restoring = os.path.exists(backup.RESTORE_MARKER_FILE)
+        _restore_recovery_failed = os.path.exists(backup.RESTORE_MARKER_FILE)
+        _restoring = False
+        if _restore_recovery_failed:
+            await ws_mgr.broadcast({"type": "restore_recovery_failed"})
+    if not applied:
+        error = _RESTORE_RECOVERY_FAILED_ERROR if _restore_recovery_failed else "Restore failed. Check the server logs."
+        return JSONResponse({"ok": False, "error": error}, status_code=500)
     handler = _shutdown_handler
     if handler is not None and "INVOCATION_ID" in os.environ:
         return JSONResponse({"ok": True, "restart": "automatic"}, background=BackgroundTask(handler))
