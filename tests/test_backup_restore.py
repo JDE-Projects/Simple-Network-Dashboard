@@ -872,6 +872,51 @@ def test_failed_rollback_keeps_marker_and_blocks_backup_and_writes(client, stora
     assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
 
 
+def _fail_marker_removal(monkeypatch, marker):
+    """Fail the disk confirmation of the marker's delete, then its write-back."""
+    actual_fsync = persistence._fsync_data_directory
+    actual_write = persistence._write_private_payload
+    state = {"marker_seen": False, "fsync_failed": False}
+
+    def fail_fsync(*args, **kwargs):
+        if marker.exists():
+            state["marker_seen"] = True
+        elif state["marker_seen"] and not state["fsync_failed"]:
+            state["fsync_failed"] = True
+            raise OSError("test fsync failure")
+        return actual_fsync(*args, **kwargs)
+
+    def fail_write_back(path, contents, *args, **kwargs):
+        if path == str(marker) and state["fsync_failed"]:
+            raise OSError("test write-back failure")
+        return actual_write(path, contents, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "_fsync_data_directory", fail_fsync)
+    monkeypatch.setattr(persistence, "_write_private_payload", fail_write_back)
+    return state
+
+
+@pytest.mark.parametrize("during_rollback", [False, True])
+def test_unconfirmed_marker_removal_blocks_writes(client, storage, monkeypatch, original_files, during_rollback):
+    marker = storage / "restore-in-progress"
+    with monkeypatch.context() as patch:
+        if during_rollback:
+            _fail_restore_writes(patch, rollback_fails=False)
+        state = _fail_marker_removal(patch, marker)
+        response = _restore(client, "apply", _backup())
+    assert state["fsync_failed"]
+    assert response.status_code == 500
+    assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+    assert not marker.exists()
+    assert {path: path.read_bytes() for path in original_files} == original_files
+    response = post_device(client)
+    assert response.status_code == 503
+    assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+    assert _restore(client, "apply", _backup()).status_code == 409
+    # A restart finds no marker, so startup recovery passes and saves resume.
+    assert backup.recover_interrupted() is True
+
+
 def _logout_and_login(client):
     old_token = client.cookies[main.SESSION_COOKIE_NAME]
     response = client.post("/api/auth/logout", headers=_csrf_headers(client))
