@@ -1018,13 +1018,14 @@ rm -rf "$tmp"
     )
 
 
-@pytest.mark.parametrize("failure", ["publish", "reload"])
+@pytest.mark.parametrize("failure", ["move", "publish", "reload"])
 def test_uninstall_failure_restores_owned_proxy(failure: str) -> None:
-    failure_override = (
-        'cp() { [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1; command cp "$@"; }'
-        if failure == "publish"
-        else 'systemctl() { reload_count=$((reload_count + 1)); [ "$reload_count" -gt 1 ]; }'
-    )
+    failure_override = {
+        # Only moving the proxy config aside fails; moving it back still works.
+        "move": 'mv() { [ "${@: -2:1}" != "$CADDY_APP_CONFIG" ] || return 1; command mv "$@"; }',
+        "publish": 'cp() { [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1; command cp "$@"; }',
+        "reload": 'systemctl() { reload_count=$((reload_count + 1)); [ "$reload_count" -gt 1 ]; }',
+    }[failure]
     result = _run_uninstall(
         f'''
 tmp=$(mktemp -d)
