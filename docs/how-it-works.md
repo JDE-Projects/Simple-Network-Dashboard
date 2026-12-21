@@ -24,7 +24,10 @@ added you to that group, you can remove your membership with
 
 The service runs in a systemd sandbox: it can write only its data and log
 folders and gets no extra system rights. Check it with
-`systemd-analyze security simple-network-dashboard`.
+`systemd-analyze security simple-network-dashboard`. If either of those
+folders, `/var/lib/simple-network-dashboard` or
+`/var/log/simple-network-dashboard`, is deleted, the service will not start
+until you run the installer again.
 
 Without `--https-port`, an update keeps the HTTPS port from the previous
 install while it is still free; otherwise the installer uses 443. If 443 is

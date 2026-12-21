@@ -1,3 +1,3 @@
 """Simple Network Dashboard package."""
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"

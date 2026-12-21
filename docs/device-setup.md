@@ -38,6 +38,9 @@ sudo systemctl stop snmpd
 sudo net-snmp-create-v3-user -ro -a SHA-256 -x AES
 ```
 
+In the dashboard, choose **SHA-256** as the authentication protocol for this
+device.
+
 In `/etc/snmp/snmpd.conf`, update the generated read-only rule to require
 encryption. Replace `YOUR_SNMP_USER` with the username you created. Replace
 the existing listen setting with the line below, substituting the device's
