@@ -111,6 +111,14 @@ inspect_caddy_for_cleanup() {
         CADDY_INSPECT_FAILURE=unchecked
         return 1
     }
+    # systemd reports the program it starts as path=; it must be the same file
+    # as the caddy found on PATH, not just a program whose name ends in caddy.
+    if [[ ! "$exec_start" =~ (^|[[:space:]])path=([^[:space:];]+) ]] \
+        || [ ! "${BASH_REMATCH[2]}" -ef "$CADDY_BINARY" ]; then
+        echo "Error: Caddy service does not start the Caddy binary at $CADDY_BINARY; dashboard proxy cleanup was not attempted."
+        CADDY_INSPECT_FAILURE=unsupported
+        return 1
+    fi
 }
 
 # Copy in place to keep the administrator's ownership and permissions.

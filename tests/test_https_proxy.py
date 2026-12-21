@@ -1437,6 +1437,62 @@ main --yes
     _assert_caddy_unsupported_route(result.stdout)
 
 
+def _caddy_service_files(tmp_path: Path, program: str) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("caddy", program):
+        binary = bin_dir / name
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(0o755)
+    (tmp_path / "Caddyfile").write_text(":80 { respond \"shared\" }\n", encoding="utf-8")
+
+
+_SYSTEMD_CADDY_SERVICE = r'''
+PATH="$tmp/bin"
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo loaded
+    elif [ "$1" = show ] && [ "$2" = --property=ExecStart ]; then
+        echo "{ path=$tmp/bin/$PROGRAM ; argv[]=$tmp/bin/$PROGRAM run --environ --config $tmp/Caddyfile --adapter caddyfile ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+    else
+        return 1
+    fi
+}
+'''
+
+
+def test_uninstall_caddy_service_running_another_program_offers_caddyfile_route(tmp_path: Path) -> None:
+    _caddy_service_files(tmp_path, "relative-caddy")
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + "PROGRAM=relative-caddy\n"
+        + _SYSTEMD_CADDY_SERVICE
+        + "main --yes\n"
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Caddy service does not start the Caddy binary at" in result.stdout
+    _assert_caddy_unsupported_route(result.stdout)
+
+
+def test_uninstall_caddy_service_running_the_found_caddy_passes_inspection(tmp_path: Path) -> None:
+    _caddy_service_files(tmp_path, "caddy")
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + "PROGRAM=caddy\n"
+        + _SYSTEMD_CADDY_SERVICE
+        + r'''
+if inspect_caddy_for_cleanup; then
+    [ "$CADDY_BINARY" = "$tmp/bin/caddy" ] && echo inspected-ok
+fi
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "inspected-ok" in result.stdout
+    assert "Error:" not in result.stdout
+
+
 def test_uninstall_with_no_caddy_and_no_proxy_file_continues(tmp_path: Path) -> None:
     result = _run_uninstall(
         _caddy_preflight_stubs(tmp_path)
