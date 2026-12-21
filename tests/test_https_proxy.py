@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 
@@ -1113,6 +1114,165 @@ systemctl() { return 1; }
 remove_owned_reset_command() { :; }
 remove_snd_identities_if_verified() { SND_IDENTITIES_REMOVED=false; }
 '''
+
+
+def _caddy_preflight_stubs(tmp_path: Path) -> str:
+    tmp = shlex.quote(tmp_path.as_posix())
+    if os.name == "nt":
+        tmp = f"$(cygpath -u {tmp})"
+    return (
+        _FULL_UNINSTALL_STUBS.replace(
+            'tmp=$(mktemp -d)\ntrap \'rm -rf -- "$tmp"\' EXIT',
+            f"tmp={tmp}",
+        ).replace("remove_dashboard_caddy_integration() { :; }\n", "")
+        + r'''
+CADDY_APP_CONFIG="$tmp/simple-network-dashboard.caddy"
+SERVICE_NAME="snd-preflight-test-$$"
+[ ! -e "/etc/systemd/system/$SERVICE_NAME.service" ]
+resolve_caddy_removal_eligibility() { CADDY_REMOVAL_ELIGIBLE=true; }
+read_caddy_package_state() { CADDY_PACKAGE_STATE=partial; }
+has_private_config() { return 0; }
+create_private_backup_dir() { echo backup-made; }
+backup_private_config() { :; }
+finalize_private_backup_dir() { :; }
+stat() { printf '0:0:644\n'; }
+# Restrict command lookup while retaining the tools needed for the test.
+rm_binary=$(command -v rm)
+date_binary=$(command -v date)
+head_binary=$(command -v head)
+PATH="$tmp"
+rm() { "$rm_binary" "$@"; }
+date() { "$date_binary" "$@"; }
+head() { "$head_binary" "$@"; }
+if command -v caddy &>/dev/null; then exit 10; fi
+printf '%s\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+'''
+    )
+
+
+def _assert_caddy_reinstall_route(output: str) -> None:
+    assert "To keep Caddy, restore it and make sure it is running:" in output
+    assert "sudo apt-get install --reinstall caddy" in output
+    assert "sudo systemctl enable --now caddy" in output
+    assert "Then run the uninstaller again." in output
+
+
+def test_uninstall_stops_before_backup_when_caddy_program_is_missing(tmp_path: Path) -> None:
+    result = _run_uninstall(_caddy_preflight_stubs(tmp_path) + "main --yes\n")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Caddy is unavailable" in result.stdout
+    assert "Nothing was removed." in result.stdout
+    _assert_caddy_reinstall_route(result.stdout)
+    assert "This deletes /etc/caddy (including any other sites) and the certificates in /var/lib/caddy:" in result.stdout
+    assert "sudo apt-get purge caddy" in result.stdout
+    assert "sudo bash uninstall.sh --yes --remove-caddy" in result.stdout
+    assert (
+        result.stdout.index("Caddy is unavailable")
+        < result.stdout.index("Nothing was removed.")
+        < result.stdout.index("To keep Caddy")
+        < result.stdout.index("sudo apt-get purge caddy")
+    )
+    assert "backup-made" not in result.stdout
+    assert "This will remove:" not in result.stdout
+    assert all((tmp_path / folder).is_dir() for folder in ("app", "data", "logs"))
+
+
+def test_uninstall_missing_caddy_not_dashboard_installed_offers_only_reinstall(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+resolve_caddy_removal_eligibility() { CADDY_REMOVAL_ELIGIBLE=false; }
+main --yes
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Caddy is unavailable" in result.stdout
+    assert "Nothing was removed." in result.stdout
+    _assert_caddy_reinstall_route(result.stdout)
+    assert "apt-get purge caddy" not in result.stdout
+    assert "backup-made" not in result.stdout
+    assert "This will remove:" not in result.stdout
+    assert all((tmp_path / folder).is_dir() for folder in ("app", "data", "logs"))
+
+
+def test_uninstall_missing_caddy_unknown_package_state_names_dpkg_check(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+read_caddy_package_state() { CADDY_PACKAGE_STATE=unknown; }
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Caddy is unavailable" in result.stdout
+    assert "Nothing was removed." in result.stdout
+    _assert_caddy_reinstall_route(result.stdout)
+    assert "dpkg -s caddy" in result.stdout
+    assert "apt-get purge caddy" not in result.stdout
+    assert "sudo bash uninstall.sh --yes --remove-caddy" not in result.stdout
+    assert "backup-made" not in result.stdout
+
+
+def test_uninstall_stops_when_caddy_service_is_not_loaded(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+read_caddy_package_state() { CADDY_PACKAGE_STATE=installed; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo masked
+    else
+        return 1
+    fi
+}
+main --yes --remove-caddy
+'''
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Caddy service is not available" in result.stdout
+    assert "Nothing was removed." in result.stdout
+    _assert_caddy_reinstall_route(result.stdout)
+    assert "sudo apt-get purge caddy" in result.stdout
+    assert "sudo bash uninstall.sh --yes --remove-caddy" in result.stdout
+    assert "backup-made" not in result.stdout
+
+
+def test_uninstall_with_no_caddy_and_no_proxy_file_continues(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+rm -- "$CADDY_APP_CONFIG"
+resolve_caddy_removal_eligibility() { CADDY_REMOVAL_ELIGIBLE=false; }
+main --yes
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Simple Network Dashboard has been removed." in result.stdout
+    assert "backup-made" in result.stdout
+
+
+def test_uninstall_with_passing_caddy_check_continues(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+read_caddy_package_state() { CADDY_PACKAGE_STATE=installed; }
+inspect_caddy_for_cleanup() { echo caddy-checked; }
+remove_dashboard_caddy_integration() { echo integration-removed; }
+main --yes
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Simple Network Dashboard has been removed." in result.stdout
+    assert "backup-made" in result.stdout
+    assert "integration-removed" in result.stdout
+    assert result.stdout.index("caddy-checked") < result.stdout.index("backup-made")
 
 
 @pytest.mark.parametrize("failure", ["lookup", "delete"])
