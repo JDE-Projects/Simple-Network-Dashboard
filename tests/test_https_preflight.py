@@ -24,6 +24,20 @@ def _find_bash() -> str | None:
 BASH = _find_bash()
 
 
+def _caddy_binary(tmp_path: Path, name: str = "caddy") -> str:
+    binary = tmp_path / name
+    binary.write_text("", encoding="utf-8")
+    return binary.as_posix()
+
+
+def _systemd_exec_start(program: str, args: str) -> str:
+    # The shape systemctl show --property=ExecStart --value prints.
+    return (
+        f"{{ path={program} ; argv[]={program} {args} ; ignore_errors=no ; "
+        "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+    )
+
+
 def _run_installer(body: str) -> subprocess.CompletedProcess[str]:
     if BASH is None:
         pytest.skip("Bash is required to exercise installer HTTPS preflight contracts")
@@ -57,7 +71,7 @@ dpkg-query() {{
 command() {{
     if [ "$1" = -v ] && [ "$2" = caddy ]; then
         declare -F caddy >/dev/null || return 1
-        printf 'caddy\\n'
+        printf '%s\\n' "${{MOCK_CADDY_BINARY:-caddy}}"
         return 0
     fi
     builtin command "$@"
@@ -206,12 +220,15 @@ printf 'state=%s\\n' "$CADDY_STATE"
     assert "state=fresh" in result.stdout
 
 
-def test_compatible_caddy_is_accepted_when_port_is_free_or_caddy_owned() -> None:
+def test_compatible_caddy_is_accepted_when_port_is_free_or_caddy_owned(tmp_path: Path) -> None:
+    binary = _caddy_binary(tmp_path)
+    exec_start = _systemd_exec_start(binary, "run --environ --config /etc/caddy/Caddyfile")
     result = _run_installer(
-        """
-caddy() { :; }
+        f"""
+caddy() {{ :; }}
+MOCK_CADDY_BINARY='{binary}'
 MOCK_LOAD_STATE=loaded
-MOCK_EXEC_START='/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile'
+MOCK_EXEC_START='{exec_start}'
 parse_install_arguments --https-host 10.0.0.4
 preflight_https
 MOCK_SS='LISTEN 0 4096 *:443 *:* users:(("caddy",pid=42,fd=7))'
@@ -296,23 +313,33 @@ if preflight_https; then exit 10; fi
 
 
 @pytest.mark.parametrize(
-    "load_state, exec_start, with_binary, expected",
+    "load_state, program, args, with_binary, expected",
     [
-        ("not-found", "", True, "binary found"),
-        ("loaded", "/usr/bin/caddy run --resume", True, "API/resume"),
-        ("loaded", "/usr/bin/caddy run --config /etc/caddy/caddy.json", True, "API/resume"),
-        ("loaded", "/usr/bin/caddy start --config /etc/caddy/Caddyfile", True, "not launched"),
-        ("loaded", "/usr/bin/caddy run --config /etc/caddy/site.conf", True, "does not use a Caddyfile"),
-        ("loaded", "/usr/bin/caddy run --config /etc/caddy/Caddyfile", False, "binary could not be found"),
+        ("not-found", None, "", True, "binary found"),
+        ("loaded", "caddy", "run --resume", True, "API/resume"),
+        ("loaded", "caddy", "run --config /etc/caddy/caddy.json", True, "API/resume"),
+        ("loaded", "caddy", "start --config /etc/caddy/Caddyfile", True, "not launched"),
+        ("loaded", "caddy", "run --config /etc/caddy/site.conf", True, "does not use a Caddyfile"),
+        ("loaded", "caddy", "run --config /etc/caddy/Caddyfile", False, "binary could not be found"),
+        ("loaded", "relative-caddy", "run --config /etc/caddy/Caddyfile", True, "does not start the Caddy binary"),
+        ("loaded", "", "caddy run --config /etc/caddy/Caddyfile", True, "does not start the Caddy binary"),
     ],
 )
 def test_unsupported_caddy_states_are_rejected(
-    load_state: str, exec_start: str, with_binary: bool, expected: str
+    tmp_path: Path, load_state: str, program: str | None, args: str, with_binary: bool, expected: str
 ) -> None:
-    binary = "caddy() { :; }" if with_binary else ""
+    binary = _caddy_binary(tmp_path)
+    if program is None:
+        exec_start = ""
+    elif program:
+        exec_start = _systemd_exec_start(_caddy_binary(tmp_path, program), args)
+    else:
+        exec_start = args  # no path= field at all
+    caddy_function = "caddy() { :; }" if with_binary else ""
     result = _run_installer(
         f"""
-{binary}
+{caddy_function}
+MOCK_CADDY_BINARY='{binary}'
 MOCK_LOAD_STATE='{load_state}'
 MOCK_EXEC_START='{exec_start}'
 parse_install_arguments --https-host 10.0.0.4
@@ -410,12 +437,15 @@ printf 'port=%s disable=%s\\n' "$HTTPS_PORT" "$HTTPS_DISABLE_REDIRECTS"
     assert "port=443 disable=true" in result.stdout
 
 
-def test_port_80_held_only_by_our_own_caddy_leaves_redirects_enabled() -> None:
+def test_port_80_held_only_by_our_own_caddy_leaves_redirects_enabled(tmp_path: Path) -> None:
+    binary = _caddy_binary(tmp_path)
+    exec_start = _systemd_exec_start(binary, "run --config /etc/caddy/Caddyfile")
     result = _run_installer(
-        """
-caddy() { :; }
+        f"""
+caddy() {{ :; }}
+MOCK_CADDY_BINARY='{binary}'
 MOCK_LOAD_STATE=loaded
-MOCK_EXEC_START='/usr/bin/caddy run --config /etc/caddy/Caddyfile'
+MOCK_EXEC_START='{exec_start}'
 MOCK_SS='LISTEN 0 128 *:80 *:* users:(("caddy",pid=42,fd=7))'
 parse_install_arguments --https-host 10.0.0.4
 preflight_https

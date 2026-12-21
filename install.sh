@@ -289,6 +289,14 @@ inspect_caddy_state() {
         echo "Refusing to modify an unsupported Caddy setup."
         return 1
     fi
+    # systemd reports the program it starts as path=; it must be the same file
+    # as the caddy found on PATH, not just a program whose name ends in caddy.
+    if [[ ! "$CADDY_EXEC_START" =~ (^|[[:space:]])path=([^[:space:];]+) ]] \
+        || [ ! "${BASH_REMATCH[2]}" -ef "$CADDY_BINARY" ]; then
+        echo "Error: caddy systemd service does not start the Caddy binary at $CADDY_BINARY."
+        echo "Refusing to modify an unsupported Caddy setup."
+        return 1
+    fi
     if [[ "$CADDY_EXEC_START" =~ --config[[:space:]]+([^[:space:];]+) ]]; then
         CADDY_CONFIG_PATH="${BASH_REMATCH[1]}"
     fi
