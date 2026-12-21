@@ -275,6 +275,14 @@ removed Caddy cannot be checked safely, the uninstaller tells you to run
 `sudo apt-get purge caddy` by hand, then run
 `sudo bash uninstall.sh --yes --remove-caddy`.
 
+If Caddy is not running as a service the uninstaller can check (for example,
+its program was removed by hand while the dashboard was still installed), the
+uninstaller stops before the backup and removes nothing. It suggests
+reinstalling Caddy and starting it, then running the uninstaller again. When
+the dashboard installed that Caddy, it also offers a full purge, followed by
+`sudo bash uninstall.sh --yes --remove-caddy`. A purge deletes `/etc/caddy`,
+including any other sites, and the certificates in `/var/lib/caddy`.
+
 ## Security and privacy
 - The dashboard is protected by a single password stored only as an Argon2id
   hash. Traffic is encrypted with the locally issued HTTPS certificate.
