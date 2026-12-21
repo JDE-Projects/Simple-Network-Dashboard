@@ -55,6 +55,10 @@ your user to the `snd` group.
 If an older installer added you to that group, you can remove your membership
 with `sudo gpasswd -d "$USER" snd`.
 
+The service runs in a systemd sandbox: it can write only its data and log
+folders and gets no extra system rights. Check it with
+`systemd-analyze security simple-network-dashboard`.
+
 Open the HTTPS address printed by the installer and sign in with that
 password. The installer configures Caddy and, when UFW is active, its HTTPS
 rule automatically. Do not open the internal backend port manually.

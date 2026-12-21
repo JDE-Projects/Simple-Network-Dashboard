@@ -2140,6 +2140,32 @@ Environment=SND_PUBLIC_ORIGIN=${PUBLIC_ORIGIN}
 Restart=always
 UMask=0077
 
+# Sandbox: the dashboard writes only its data and log folders and needs no
+# special rights, devices, or kernel access. It only makes outbound
+# connections (SSH, Node Exporter, SNMP, update check) and listens on loopback.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=$DATA_DIR $LOG_DIR
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
 [Install]
 WantedBy=multi-user.target
 EOF
