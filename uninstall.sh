@@ -761,6 +761,27 @@ if ! rollback_folder_is_safe_to_remove; then
     exit 1
 fi
 
+# Check Caddy before creating a backup so an unavailable or unsupported
+# service does not leave repeated backups while the administrator repairs it.
+if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ] || command -v caddy &>/dev/null; } \
+    && ! inspect_caddy_for_cleanup; then
+    echo "Nothing was removed."
+    echo "To keep Caddy, restore it and make sure it is running:"
+    echo "  sudo apt-get install --reinstall caddy"
+    echo "  sudo systemctl enable --now caddy"
+    echo "Then run the uninstaller again."
+    if [ "$CADDY_REMOVAL_ELIGIBLE" = true ]; then
+        if [ "$CADDY_PACKAGE_STATE" = unknown ]; then
+            echo "The Caddy package state could not be read from dpkg; check it with: dpkg -s caddy"
+        else
+            echo "Or, if nothing else uses Caddy, remove it completely. This deletes /etc/caddy (including any other sites) and the certificates in /var/lib/caddy:"
+            echo "  sudo apt-get purge caddy"
+            echo "  sudo bash uninstall.sh --yes --remove-caddy"
+        fi
+    fi
+    exit 1
+fi
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
