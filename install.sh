@@ -569,6 +569,19 @@ caddy_global_block_disables_redirects() {
     ' "$file"
 }
 
+# Succeed when the marked global options block is exactly what the installer
+# wrote: the marker, an opening brace, the redirect option, and a closing brace.
+caddy_global_block_is_original() {
+    awk -v marker="$CADDY_GLOBAL_MARKER" '
+        !start && $0 == marker { start=NR; next }
+        !start { next }
+        NR == start+1 { ok=($0 == "{"); next }
+        NR == start+2 { ok=ok && ($0 ~ /^[ \t]*auto_https[ \t]+disable_redirects[ \t]*$/); next }
+        NR == start+3 { closed=ok && ($0 ~ /^[ \t]*}[ \t]*$/); exit }
+        END { exit (closed ? 0 : 1) }
+    ' "$1"
+}
+
 reconcile_caddy_global_block() {
     local file="$1" state dir tmp
 
@@ -602,6 +615,10 @@ reconcile_caddy_global_block() {
     else
         case "$state" in
             ours)
+                if ! caddy_global_block_is_original "$file"; then
+                    echo "Note: the Caddyfile's dashboard global options block has been edited, so it was kept. Port 80 is free now, so you can remove 'auto_https disable_redirects' from it by hand to turn Caddy's HTTP-to-HTTPS redirect back on."
+                    return 0
+                fi
                 tmp=$(mktemp "$dir/.simple-network-dashboard-global.XXXXXX") || return 1
                 if ! awk -v marker="$CADDY_GLOBAL_MARKER" '
                     {

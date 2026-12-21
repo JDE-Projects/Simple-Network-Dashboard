@@ -576,6 +576,59 @@ fi
     assert "roundtrip-ok" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "block",
+    [
+        "{\\n    auto_https disable_redirects\\n    admin off\\n}",
+        "{\\n    admin off\\n    auto_https disable_redirects\\n}",
+        "{\\n    auto_https disable_redirects\\n    servers {\\n        protocols h1 h2\\n    }\\n}",
+        "{\\n    auto_https off\\n}",
+    ],
+)
+def test_reconcile_disable_false_keeps_an_edited_owned_block(block: str) -> None:
+    result = _run_installer(
+        f"""
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+printf '%s\\n{block}\\n\\nexample.com {{\\n}}\\n' "$CADDY_GLOBAL_MARKER" > "$tmpdir/Caddyfile"
+before=$(cat "$tmpdir/Caddyfile")
+
+HTTPS_DISABLE_REDIRECTS=false
+reconcile_caddy_global_block "$tmpdir/Caddyfile"
+printf 'rc=%s\\n' "$?"
+
+after=$(cat "$tmpdir/Caddyfile")
+if [ "$before" = "$after" ]; then
+    echo "unchanged"
+else
+    echo "changed"
+fi
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "rc=0" in result.stdout
+    assert "unchanged" in result.stdout
+    assert "has been edited, so it was kept" in result.stdout
+
+
+def test_reconcile_disable_false_removes_a_tab_indented_original_block() -> None:
+    result = _run_installer(
+        """
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+printf '%s\\n{\\n\\tauto_https disable_redirects\\n}\\n\\nexample.com {\\n}\\n' "$CADDY_GLOBAL_MARKER" > "$tmpdir/Caddyfile"
+
+HTTPS_DISABLE_REDIRECTS=false
+reconcile_caddy_global_block "$tmpdir/Caddyfile"
+cat "$tmpdir/Caddyfile"
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "example.com {\n}\n"
+
+
 def test_reconcile_disable_false_leaves_foreign_and_none_files_untouched() -> None:
     result = _run_installer(
         """
