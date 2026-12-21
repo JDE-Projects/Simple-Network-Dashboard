@@ -542,6 +542,9 @@
         <span class="recovery-status" id="recoveryRetryStatus" aria-live="polite"></span>
         <button class="btn tiny" id="retryRecovery" type="button">Try recovery again</button>
       </div>
+      <div class="recovery-actions" id="restoreRestartActions" hidden style="display:none">
+        <button class="btn tiny" id="restoreRestart" type="button">Restart dashboard</button>
+      </div>
     </aside>
   </header>
 
@@ -960,6 +963,8 @@ function connectWS() {
           : 'No valid configuration could be loaded, so changes are disabled to protect the existing files. Repair or replace the configuration on the server, then restart the dashboard.';
         $('recoveryActions').hidden = !msg.recovery_retry_available;
         $('recoveryActions').style.display = '';
+        $('restoreRestartActions').hidden = true;
+        $('restoreRestartActions').style.display = 'none';
         if (msg.restore_recovery_failed) showRestoreRecoveryFailed();
         $('retryRecovery').disabled = false;
         $('retryRecovery').textContent = 'Try recovery again';
@@ -1999,10 +2004,14 @@ function showNoticeBanner(text) {
 function showRestoreRecoveryFailed() {
   CONFIG_READ_ONLY = true;
   $('recoveryBanner').classList.add('show');
-  $('recoveryMessage').textContent = 'A restore could not be undone, so changes are disabled to protect your saved data. Check the server logs, then restart the dashboard to try again.';
+  $('recoveryMessage').innerHTML = 'A restore did not finish cleanly, so changes are paused to protect your saved data. Restart the dashboard to finish it. If this message comes back after a restart, run <code>journalctl -u simple-network-dashboard</code> on the server to see why.';
   $('recoveryActions').hidden = true;
   $('recoveryActions').style.display = 'none';
+  $('restoreRestartActions').hidden = false;
+  $('restoreRestartActions').style.display = '';
 }
+
+$('restoreRestart').onclick = () => confirmRestart('restoreRestart');
 
 function handleRecoveryRestored() {
   CONFIG_READ_ONLY = false;
@@ -3106,7 +3115,7 @@ function waitForDashboardRestart() {
   }, 60000);
 }
 
-function confirmRestart() {
+function confirmRestart(returnFocusId = 'menu-file') {
   if (restartRequestPending) return;
   const lines = [];
   for (const [id, state] of Object.entries(SSH_STATE)) {
@@ -3122,7 +3131,7 @@ function confirmRestart() {
   const hasLiveSessions = lines.length > 0;
   if (hasLiveSessions) lines.push('Restarting disconnects these devices and stops any running command.');
   lines.push('The dashboard stops and starts again. This page reconnects on its own within a few seconds, and you stay signed in.');
-  askConfirm('Restart Dashboard', lines.join('\n'), restartDashboard, 'Restart', 'Cancel', () => $('menu-file').focus(), hasLiveSessions);
+  askConfirm('Restart Dashboard', lines.join('\n'), restartDashboard, 'Restart', 'Cancel', () => $(returnFocusId).focus(), hasLiveSessions);
   $('confirmNo').focus();
 }
 

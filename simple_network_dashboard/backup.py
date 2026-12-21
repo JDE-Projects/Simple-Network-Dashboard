@@ -225,6 +225,14 @@ def _marker(stage: str, missing: list[str], snmp_copy: bytes | None = None) -> N
     persistence._write_private_payload(RESTORE_MARKER_FILE, json.dumps(record))
 
 
+class MarkerRemovalError(OSError):
+    """The marker is gone, but its removal is not confirmed on disk.
+
+    After a power cut the old marker can reappear, so saves must stay blocked
+    until a restart runs startup recovery.
+    """
+
+
 def _remove_marker() -> None:
     path = Path(RESTORE_MARKER_FILE)
     contents = _read_optional(path)
@@ -233,9 +241,12 @@ def _remove_marker() -> None:
     path.unlink()
     try:
         persistence._fsync_data_directory()
-    except OSError:
-        persistence._write_private_payload(str(path), contents)
-        raise
+    except OSError as error:
+        try:
+            persistence._write_private_payload(str(path), contents)
+        except Exception as write_error:  # noqa: BLE001 - any write-back failure leaves no marker
+            raise MarkerRemovalError("Restore marker removal not confirmed") from write_error
+        raise error
 
 
 def _copy_originals(originals: dict) -> None:
@@ -286,8 +297,18 @@ def _remove_snmp_copy() -> None:
     persistence._fsync_data_directory(PRE_RESTORE_DIR)
 
 
-def apply(data: dict, store) -> bool:
-    """Replace saved data while callers have drained writes and hold the SNMP lock."""
+APPLIED = "applied"
+ROLLED_BACK = "rolled_back"
+BLOCKED = "blocked"
+
+
+def apply(data: dict, store) -> str:
+    """Replace saved data while callers have drained writes and hold the SNMP lock.
+
+    Returns APPLIED, ROLLED_BACK (previous data put back), or BLOCKED (the
+    previous data is not confirmed on disk, so saves must stay disabled until
+    a restart).
+    """
     originals = None
     live_writes_started = False
     try:
@@ -312,12 +333,16 @@ def apply(data: dict, store) -> bool:
                 _verify_originals(originals)
             if originals is not None:
                 _remove_marker()
-            _log("RESTORE ROLLED BACK: previous data put back")
         except Exception as rollback_error:  # noqa: BLE001 - retain marker on any rollback failure
             _log(f"RESTORE ROLLBACK FAILED: {type(rollback_error).__name__}")
-        return False
+            return BLOCKED
+        if isinstance(error, MarkerRemovalError):
+            _log("RESTORE ROLLED BACK: previous data put back, marker removal not confirmed")
+            return BLOCKED
+        _log("RESTORE ROLLED BACK: previous data put back")
+        return ROLLED_BACK
     _log(f"RESTORE applied: {len(data['devices'])} devices")
-    return True
+    return APPLIED
 
 
 def recover_interrupted() -> bool:

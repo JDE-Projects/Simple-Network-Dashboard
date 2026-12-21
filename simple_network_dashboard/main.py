@@ -198,8 +198,9 @@ _restarting = False
 _restoring = False
 _restore_recovery_failed = False
 _RESTORE_RECOVERY_FAILED_ERROR = (
-    "A restore could not be undone, so changes are disabled to protect your saved data. "
-    "Check the server logs, then restart the dashboard to try again."
+    "A restore did not finish cleanly, so changes are paused to protect your saved data. "
+    "Restart the dashboard to finish it. If this message comes back after a restart, "
+    "run journalctl -u simple-network-dashboard on the server to see why."
 )
 _active_writes = 0
 _writes_drained: asyncio.Event | None = None
@@ -887,6 +888,7 @@ async def apply_restore(request: Request):
     if error:
         return JSONResponse({"ok": False, "error": error}, status_code=409)
     _restoring = True
+    result = None
     try:
         try:
             async with asyncio.timeout(WRITE_DRAIN_TIMEOUT_SECONDS):
@@ -897,12 +899,14 @@ async def apply_restore(request: Request):
         async with _snmp_store.lock:
             if not _snmp_store.available:
                 return JSONResponse({"ok": False, "error": snmp_credentials.STORAGE_ERROR}, status_code=409)
-            applied = backup.apply(data, _snmp_store)
+            result = backup.apply(data, _snmp_store)
+            applied = result == backup.APPLIED
             if applied:
                 _restarting = True
     finally:
-        # A failed rollback leaves the marker and must keep saves blocked.
-        _restore_recovery_failed = os.path.exists(backup.RESTORE_MARKER_FILE)
+        # A failed rollback, or a marker removal not confirmed on disk, must
+        # keep saves blocked until a restart runs startup recovery.
+        _restore_recovery_failed = result == backup.BLOCKED or os.path.exists(backup.RESTORE_MARKER_FILE)
         _restoring = False
         if _restore_recovery_failed:
             await ws_mgr.broadcast({"type": "restore_recovery_failed"})
