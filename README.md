@@ -15,7 +15,6 @@ If you enjoyed this project and would like to buy me a coffee, check out my [Ko-
 - SNMPv3 is a second source of device stats alongside Node Exporter. Use either or both.
 - SSH management per device: run saved commands or one-off custom commands in a live terminal you can type into, so prompts, `nano`, `less`, and `top` work
 - Per-device command library with optional sudo and optional confirm prompts
-- SSH passwords are never saved: held in server memory only while connected, wiped immediately on disconnect
 - Local HTTPS out of the box: Caddy terminates the connection and proxies to the dashboard
 - A single password protects the dashboard, with an optional "remember this browser" setting at sign-in
 
@@ -36,51 +35,23 @@ cd simple-network-dashboard-vX.Y.Z
 sudo bash install.sh
 ```
 
-During install you will be asked to set a dashboard password (15 to 128
-characters). This is the only credential the dashboard checks; it is stored
-only as a salted Argon2id hash, never in plain text. Change it later with
-`sudo snd-reset-password`.
-The password reset command refuses to run if application files are owned by
-or writable by anyone other than root. Run the latest installer if it reports
-unsafe application files.
+The installer asks you to set a dashboard password (15 to 128 characters).
+Change it later with `sudo snd-reset-password`. Then open the HTTPS address
+the installer prints and sign in. The installer sets up Caddy and, when UFW is
+active, its HTTPS rule. Do not open the internal backend port yourself.
 
-Application files in `/opt/simple-network-dashboard`,
-including the Python environment, are root-owned and read-only to the `snd`
-service account. An update replaces the whole application folder from the
-release, lists files that are not part of the release, and deletes them with
-the saved copy after success. If an update fails, the installer automatically
-puts the previous version back. Running the installer again puts back the
-previous version after an interrupted update. The installer does not add
-your user to the `snd` group.
-If an older installer added you to that group, you can remove your membership
-with `sudo gpasswd -d "$USER" snd`.
-
-The service runs in a systemd sandbox: it can write only its data and log
-folders and gets no extra system rights. Check it with
-`systemd-analyze security simple-network-dashboard`.
-
-Open the HTTPS address printed by the installer and sign in with that
-password. The installer configures Caddy and, when UFW is active, its HTTPS
-rule automatically. Do not open the internal backend port manually.
-
-The dashboard is reached at the server's own network address, so give the
-server a stable address: set a DHCP reservation for it in your router, or
-assign it a static IP. If the address does change, re-run the installer to
-point the dashboard at the new address; the local certificate is preserved,
-so there is nothing to reinstall in your browser.
-
-If the HTTPS port you chose is already used by something other than this
-dashboard's own Caddy setup, the installer automatically picks a free port
-instead, without stopping or asking. It also checks whether port 80 is already
-in use. Caddy normally wants port 80 for redirecting plain HTTP requests to
-HTTPS, so when something else already holds that port, the installer
-configures Caddy to leave port 80 alone rather than letting the install fail.
+Give the server a stable address (a DHCP reservation in your router, or a
+static IP). If the address changes, run the installer again; the local
+certificate is kept, so browsers that trust it need nothing new.
 
 Optional installer arguments:
 
 - `--https-host HOST`: use a DNS name that resolves to the server, or a private IPv4 address assigned to it.
-- `--https-port N`: use an external HTTPS port other than 443.
+- `--https-port N`: use an external HTTPS port other than 443. Without it, the installer uses 443, or picks a free port if 443 is taken.
 - `--port N`: override the internal backend port, which is normally selected automatically.
+
+File ownership, update rollback, the service sandbox, and port handling are
+described in [How it works](docs/how-it-works.md#install-and-update).
 
 ### Trust the local certificate on Windows
 
@@ -112,7 +83,7 @@ Check the build attestation (requires the [GitHub CLI](https://cli.github.com/))
 gh attestation verify simple-network-dashboard-vX.Y.Z.tar.gz --repo JDE-Projects/Simple-Network-Dashboard --signer-repo JDE-Projects/Build-Tools
 ```
 
-This proves the tarball was packaged by the published GitHub Actions pipeline from this public source, not on a personal machine. The `--signer-repo` flag is required because the workflow lives in a separate repository.
+This proves the tarball was packaged by the published GitHub Actions pipeline from this public source, not on a personal machine.
 
 ## Updating
 
@@ -122,129 +93,74 @@ tar -xzf simple-network-dashboard-vX.Y.Z.tar.gz
 cd simple-network-dashboard-vX.Y.Z
 sudo bash install.sh
 ```
-The installer preserves dashboard data, your dashboard password, the internal
-backend port, and the local certificate authority. If you use a custom HTTPS
-host or port, pass those options again when updating; the default HTTPS port
-is 443.
+Your data, password, internal port, and local certificate are kept. If you
+use a custom HTTPS host or port, pass those options again.
 
-Open **Help > Check for updates** to check for a newer release. If one is available,
-**Update available** appears in the header and opens the result with a **How to update** link.
+**Help > Check for updates** checks for a newer release. When one is out,
+**Update available** appears in the header with a **How to update** link.
 
 ## Using it
 1. Sign in with the dashboard password. Check **Remember this browser** to stay
    signed in on that browser for 30 days; otherwise the session lasts 24 hours.
 2. Click **Add Device** and fill in **Name**, **Host**, and **SSH Username**.
-   Under **Stats sources**, tick **Node Exporter** and set **Node Exporter Port**
-   (default 9100) if needed. Tick **SNMP** to show **SNMP Port** (default 161), **SNMP Username**,
-   **Authentication Protocol**, and **SNMP Password**. **Authentication Protocol**
-   starts on **Select a protocol** and must match the device. Save stays off
-   until one is chosen. **Use the same password for encryption** is ticked by default. Untick it to enter a separate **Encryption
-   Password**. Click **Save & Close**.
+   Under **Stats sources**, tick **Node Exporter** (port 9100 by default),
+   **SNMP** (port 161 by default), or both. For SNMP, enter the username and
+   password and choose the **Authentication Protocol** the device uses; it
+   must match. Untick **Use the same password for encryption** if the device
+   has a separate encryption password. Click **Save & Close**.
 3. Stats appear automatically: CPU, RAM, disk, temperature, and network rates.
 4. To manage a device via SSH, enter the password for that device and click **Connect**.
 5. To run a one-off command, type it in the **Custom command** box on the
    device card. **Enter** runs it. **Shift+Enter** adds a line, so you can
    type or paste a multiline script, and its line breaks and indentation are
-   kept.
-   - A single-line command runs in the SSH account's own shell. A multiline
-     script runs through bash. As in a terminal, a failing line does not stop
-     the script, and the exit code shown is the last line's. Put `set -e` on
-     the first line to stop at the first error.
-   - Tick **sudo** to run the whole command as root, using your SSH password.
-     If the password is refused, nothing runs. With **sudo** ticked, `~` and
-     `$USER` mean root's home folder and name, including in a command you
-     typed starting with `sudo`.
-   - With **sudo** unticked, a `sudo` you type works as in a terminal. Where
-     the device asks no sudo password (the usual Raspberry Pi OS setup), it
-     just runs. Otherwise sudo asks for the password in the live terminal;
-     type it there. What you type at that prompt is hidden on screen and is
-     not written to the console export or the debug log.
-   - **Stop** sends Ctrl+C. If the command has not ended a few seconds
-     later, or you click **Stop** again, the dashboard closes the
-     connection. A command that ignores this can keep running on the
-     device, and the console says so. Check the device directly if that
-     matters.
-   - In the console, a command shows as **Custom Command** until you click
-     to reveal it. A multiline one adds its line count, for example
-     **Custom Command (12 lines)**.
-6. Use the **Command Library** to save and reuse commands per device. A
-   multiline command shows its first line and its line count. All
-   devices and saved commands together are limited to 1 MB; a save that would
-   go past it is refused with a message. If the service log reports the saved
-   configuration is over the limit, remove saved commands or devices until it
-   is back under.
-7. Choose **File > Restart Dashboard…** and confirm to restart the dashboard
-   service. This disconnects every SSH session on every browser. The page
-   reconnects on its own, and you stay signed in.
-8. Choose **File > Log Off…** and confirm to end your session on that browser.
-   Logging off disconnects your SSH sessions and clears the console output
-   on screen. Use **Export** first to keep it. The current tab returns to
-   sign-in, and the browser's other dashboard tabs stop receiving updates within
-   about ten seconds.
+   kept. Tick **sudo** to run the whole command as root, using your SSH
+   password. **Stop** sends Ctrl+C, then closes the connection if the command
+   keeps going; a command that ignores both can keep running on the device,
+   and the console says so. More detail is in
+   [How it works](docs/how-it-works.md#custom-commands).
+6. Use the **Command Library** to save and reuse commands per device. All
+   devices and saved commands together are limited to 1 MB.
+7. **File > Restart Dashboard…** restarts the service. Every SSH session on
+   every browser disconnects; the page reconnects and you stay signed in.
+8. Choose **File > Log Off…** to end your session on that browser. This
+   disconnects your SSH sessions and clears the console, so use **Export**
+   first to keep its output.
 
 ## Backup and restore
 
 Choose **File > Backup & Restore…**. The window has a **Backup** tab and a
 **Restore** tab.
 
-- **Download backup** saves one file, `snd-backup-YYYY-MM-DD.json`, holding
-  every device, its saved commands, and the dashboard settings.
-- A backup never holds the dashboard password, SNMP logins, or approved SSH
-  host keys. After restoring onto a new server, re-enter each device's SNMP
-  login and approve each device's SSH key when you first connect.
-- The backup file holds device hostnames, usernames, and command text. Keep it
+- **Download backup** saves `snd-backup-YYYY-MM-DD.json` with every device,
+  its saved commands, and the dashboard settings. It never holds the dashboard
+  password, SNMP logins, or approved SSH host keys, so after restoring onto a
+  new server, re-enter each SNMP login and approve each SSH key on first
+  connect.
+- The file holds device hostnames, usernames, and command text, so keep it
   private. Only restore a backup you made yourself: its saved commands can run
   with sudo.
-- On the **Restore** tab, **Choose backup file…** checks the file and shows how
-  many devices and saved commands it holds, the date it was made, and the
-  dashboard version that made it. A file that fails any check is refused as a
-  whole with the reason, and nothing changes. A backup made by a newer
-  dashboard version is refused.
-- Older configurations that exceed the current size, device count, saved
-  command count, or text length limits can be downloaded and restored in full.
-  Both the Backup and Restore tabs show a warning when these limits are
-  exceeded. A backup file over 2 MB cannot be restored by the dashboard.
-  The download warning asks you to remove saved commands or devices and
-  download a new backup if the file is too large to restore.
-- **Restore…** asks you to confirm, then replaces all devices, saved commands,
-  and settings. SNMP logins are kept only for devices that match the backup
-  (same device, host, and port) and have SNMP turned on in it. The others are
-  deleted. Your password and approved SSH host keys stay as they are.
-- The dashboard then restarts on its own, closing every open SSH session, and
-  the page reconnects. Running without the system service (a local test run),
-  it asks you to restart it by hand, and changes cannot be saved until you do.
-- Before writing, the dashboard copies the previous `devices.json`,
-  `devices.json.bak`, and `settings.json` into the `pre-restore` folder in
-  `/var/lib/simple-network-dashboard`. Each restore replaces that copy. The
-  previous SNMP logins are not copied there: the dashboard keeps them in its
-  private restore record only until the restore finishes or is undone. If a
-  restore fails, the dashboard puts the previous data back and shows an
-  error. If the dashboard stops partway through a restore, it puts the
-  previous data back the next time it starts and says so in its log.
+- On the **Restore** tab, **Choose backup file…** checks the file and shows
+  what it holds. **Restore…** asks you to confirm, then replaces all devices,
+  saved commands, and settings, and the dashboard restarts on its own.
+- SNMP logins are kept only for devices that match the backup (same device,
+  host, and port) and have SNMP turned on in it. Your password and approved
+  SSH host keys stay as they are.
+- If a restore fails or is cut off, the dashboard puts the previous data back.
+  More detail is in [How it works](docs/how-it-works.md#backup-and-restore).
 
 ## SNMP logins and polling
 
-- The device must be online when you add or re-enter its SNMP login. The
-  dashboard checks the login before saving anything. A failed check saves nothing.
+- The device must be online when you add or re-enter its SNMP login, because
+  the dashboard checks it before saving.
 - Changing **Host** or **SNMP Port** requires entering the login again if SNMP
-  stays on. Turning SNMP off and saving removes the saved login. The dashboard
-  warns you if it cannot remove it.
-- The dashboard derives keys from the passwords that work only with that
-  device's SNMP identity. It saves those keys in `snmp-credentials.json` in
-  `/var/lib/simple-network-dashboard`, readable only by the dashboard's service
-  account and root (the Linux administrator). It discards the passwords after
-  the check.
-- If the dashboard can't read or save its SNMP login file, it shows an error.
-  It checks the file again when needed, so after the disk recovers you can retry
-  without restarting the dashboard.
-- The engine ID is the device's SNMP identity. If it changes, for example
-  after a reset or reinstall of Net-SNMP, the dashboard asks you to "re-enter
-  the SNMP passwords". With Net-SNMP, first recreate the user on the device
-  because the user is tied to the old engine ID. Then edit the device in the
-  dashboard, tick **Change SNMP login**, and enter the login again.
-- Each device's stats panel has **Node Exporter** and **SNMP** tabs. A tab
-  for a source that's off explains how to turn it on. While selected, Node
-  Exporter polls about every 2 seconds and SNMP about every 10 seconds.
+  stays on. Turning SNMP off and saving removes the saved login.
+- If the device's SNMP identity (engine ID) changes, for example after a
+  Net-SNMP reinstall, the dashboard asks you to "re-enter the SNMP passwords".
+  With Net-SNMP, recreate the user on the device first. Then edit the device,
+  tick **Change SNMP login**, and enter the login again.
+- Each device's stats panel has **Node Exporter** and **SNMP** tabs. While
+  selected, Node Exporter polls about every 2 seconds and SNMP about every 10.
+  How logins are stored is in [How it works](docs/how-it-works.md#snmp-logins).
 
 ## Uninstall
 
@@ -255,33 +171,20 @@ sudo bash uninstall.sh
 sudo bash /opt/simple-network-dashboard/uninstall.sh
 ```
 
-Before removing data, the uninstaller offers to back up only `devices.json` and
-`known_hosts`. The SNMP login file is removed with the private data. After
-restoring a backed-up `devices.json`, devices with SNMP turned on show
-"No SNMP login saved." until you enter the login again.
+Before removing data, the uninstaller offers to back up `devices.json` and
+`known_hosts`. SNMP logins are not backed up. To move devices, saved commands,
+and settings to another server, use **File > Backup & Restore…** first.
 
-The uninstaller removes the dashboard service, files, private data, logs,
-owned Caddy configuration, and owned UFW rules. Shared Caddy configuration and
-its local certificate authority are preserved. Pass `--yes` for a
-non-interactive backup and uninstall.
+It removes the dashboard service, files, private data, logs, and its own Caddy
+configuration and UFW rules. Shared Caddy configuration and the local
+certificate authority are kept. Pass `--yes` to run without questions. If the
+dashboard installed Caddy, the uninstaller asks whether to remove it too (with
+`--yes`, add `--remove-caddy`); it is kept if anything else still uses it.
+Removing Caddy also deletes `/etc/caddy` and the certificates in
+`/var/lib/caddy`.
 
-The installer and uninstaller wait up to 5 minutes when another package
-manager, such as Ubuntu's daily automatic update, is busy. If the uninstaller
-still cannot remove a Caddy the dashboard installed, it keeps the `snd`
-account and its installation record, says so, and exits with an error. If Caddy
-is only partly removed, the account and record are kept until you finish the
-removal by running the uninstaller again with `--remove-caddy`. If the partly
-removed Caddy cannot be checked safely, the uninstaller tells you to run
-`sudo apt-get purge caddy` by hand, then run
-`sudo bash uninstall.sh --yes --remove-caddy`.
-
-If Caddy is not running as a service the uninstaller can check (for example,
-its program was removed by hand while the dashboard was still installed), the
-uninstaller stops before the backup and removes nothing. It suggests
-reinstalling Caddy and starting it, then running the uninstaller again. When
-the dashboard installed that Caddy, it also offers a full purge, followed by
-`sudo bash uninstall.sh --yes --remove-caddy`. A purge deletes `/etc/caddy`,
-including any other sites, and the certificates in `/var/lib/caddy`.
+If the uninstaller stops with an error, follow the steps it prints and run it
+again. See [How it works](docs/how-it-works.md#uninstall) for those cases.
 
 ## Security and privacy
 - The dashboard is protected by a single password stored only as an Argon2id
@@ -289,7 +192,7 @@ including any other sites, and the certificates in `/var/lib/caddy`.
   Sign-in sets a browser cookie that only that browser can use; repeated
   failed logins are slowed down automatically.
 - SSH passwords are never written to disk. They are held in server memory only while a session is active and wiped immediately on disconnect.
-- The SNMP login file keeps device-locked keys derived from the passwords. Only the dashboard's service account and root can read `snmp-credentials.json` in the private data folder.
+- SNMP passwords are not saved, only keys derived from them that work with that one device, readable only by the service account and root.
 - `devices.json` contains no credentials, but it maps internal hosts and usernames. Treat it as sensitive and do not share it publicly.
 - The dashboard is intended for use on a private, trusted LAN only. Do not expose or port-forward it to the internet, even with the password in place.
 - **Network use.** The dashboard contacts only the devices you add. It uses SSH when you connect, and polls Node Exporter over HTTP or SNMPv3 over UDP only when that source is turned on for the device. When you choose **Help > Check for updates**, it sends a version request to GitHub. The dashboard also sends that version request once at startup and once a day while **Settings > Automatic update check** is on (the default), and stops checking automatically after it finds an update. It collects and sends no personal data, usage data, or analytics.

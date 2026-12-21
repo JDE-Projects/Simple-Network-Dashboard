@@ -24,6 +24,7 @@ REQUIRED_FILES = installer_copy_list() + [
     "requirements.in",
     "README.md",
     "docs/device-setup.md",
+    "docs/how-it-works.md",
     "LICENSE",
     "THIRD-PARTY-LICENSES.txt",
     "simple_network_dashboard/__init__.py",
