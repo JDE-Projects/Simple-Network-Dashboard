@@ -68,31 +68,49 @@ dashboard_caddy_global_block() {
 
 inspect_caddy_for_cleanup() {
     local load_state exec_start
+    CADDY_INSPECT_FAILURE=""
 
     command -v caddy &>/dev/null || {
         echo "Error: Caddy is unavailable; dashboard proxy cleanup was not attempted."
+        CADDY_INSPECT_FAILURE=missing
         return 1
     }
-    load_state=$(systemctl show --property=LoadState --value caddy 2>/dev/null) || return 1
+    load_state=$(systemctl show --property=LoadState --value caddy 2>/dev/null) || {
+        CADDY_INSPECT_FAILURE=unchecked
+        return 1
+    }
     if [ "$load_state" != "loaded" ]; then
         echo "Error: Caddy service is not available; dashboard proxy cleanup was not attempted."
+        case "$load_state" in
+            not-found) CADDY_INSPECT_FAILURE=missing ;;
+            masked) CADDY_INSPECT_FAILURE=masked ;;
+            *) CADDY_INSPECT_FAILURE=unchecked ;;
+        esac
         return 1
     fi
-    exec_start=$(systemctl show --property=ExecStart --value caddy 2>/dev/null) || return 1
+    exec_start=$(systemctl show --property=ExecStart --value caddy 2>/dev/null) || {
+        CADDY_INSPECT_FAILURE=unchecked
+        return 1
+    }
     if [[ "$exec_start" == *"--resume"* ]] || [[ "$exec_start" == *"--adapter json"* ]] \
         || [[ "$exec_start" == *".json"* ]] \
         || [[ ! "$exec_start" =~ caddy[[:space:]]+run[[:space:]] ]] \
         || [[ ! "$exec_start" =~ --config[[:space:]]+([^[:space:];]+) ]]; then
         echo "Error: Caddy is not a compatible Caddyfile-managed service; dashboard proxy cleanup was not attempted."
+        CADDY_INSPECT_FAILURE=unsupported
         return 1
     fi
     CADDY_CONFIG_PATH="${BASH_REMATCH[1]}"
     if [[ "$CADDY_CONFIG_PATH" != *Caddyfile ]] || [ ! -f "$CADDY_CONFIG_PATH" ] \
         || [ -L "$CADDY_CONFIG_PATH" ]; then
         echo "Error: Caddyfile path is unsafe or unsupported; dashboard proxy cleanup was not attempted."
+        CADDY_INSPECT_FAILURE=unsupported
         return 1
     fi
-    CADDY_BINARY=$(command -v caddy)
+    CADDY_BINARY=$(command -v caddy) || {
+        CADDY_INSPECT_FAILURE=unchecked
+        return 1
+    }
 }
 
 # Copy in place to keep the administrator's ownership and permissions.
@@ -766,10 +784,35 @@ fi
 if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ] || command -v caddy &>/dev/null; } \
     && ! inspect_caddy_for_cleanup; then
     echo "Nothing was removed."
-    echo "To keep Caddy, restore it and make sure it is running:"
-    echo "  sudo apt-get install --reinstall caddy"
-    echo "  sudo systemctl enable --now caddy"
-    echo "Then run the uninstaller again."
+    case "$CADDY_INSPECT_FAILURE" in
+        masked)
+            echo "The Caddy service is masked, so it cannot start. To keep Caddy, unmask it and make sure it is running:"
+            echo "  sudo systemctl unmask caddy"
+            echo "  sudo systemctl enable --now caddy"
+            echo "Then run the uninstaller again."
+            ;;
+        unchecked)
+            echo "The uninstaller could not read the Caddy service from systemd. Check what is wrong with:"
+            echo "  systemctl status caddy"
+            echo "Fix the Caddy service, then run the uninstaller again."
+            ;;
+        unsupported)
+            echo "Caddy is set up in a way the uninstaller cannot clean up, so reinstalling Caddy is unlikely to help."
+            echo "The uninstaller supports a caddy systemd service that runs Caddy from a Caddyfile, for example:"
+            echo "  caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"
+            echo "To keep Caddy and its other sites, point the caddy service back at a Caddyfile. Check for service overrides with: systemctl cat caddy"
+            echo "Then reload and restart it:"
+            echo "  sudo systemctl daemon-reload"
+            echo "  sudo systemctl restart caddy"
+            echo "Then run the uninstaller again."
+            ;;
+        *)
+            echo "To keep Caddy, restore it and make sure it is running:"
+            echo "  sudo apt-get install --reinstall caddy"
+            echo "  sudo systemctl enable --now caddy"
+            echo "Then run the uninstaller again."
+            ;;
+    esac
     if [ "$CADDY_REMOVAL_ELIGIBLE" = true ]; then
         if [ "$CADDY_PACKAGE_STATE" = unknown ]; then
             echo "The Caddy package state could not be read from dpkg; check it with: dpkg -s caddy"

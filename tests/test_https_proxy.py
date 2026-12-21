@@ -1157,6 +1157,40 @@ def _assert_caddy_reinstall_route(output: str) -> None:
     assert "Then run the uninstaller again." in output
 
 
+def _assert_caddy_masked_route(output: str) -> None:
+    assert "The Caddy service is masked, so it cannot start. To keep Caddy, unmask it and make sure it is running:" in output
+    assert "  sudo systemctl unmask caddy" in output
+    assert "  sudo systemctl enable --now caddy" in output
+    assert "Then run the uninstaller again." in output
+    assert "sudo apt-get install --reinstall caddy" not in output
+
+
+def _assert_caddy_unchecked_route(output: str) -> None:
+    assert "The uninstaller could not read the Caddy service from systemd. Check what is wrong with:" in output
+    assert "  systemctl status caddy" in output
+    assert "Fix the Caddy service, then run the uninstaller again." in output
+    assert "sudo apt-get install --reinstall caddy" not in output
+
+
+def _assert_caddy_unsupported_route(output: str) -> None:
+    assert "Caddy is set up in a way the uninstaller cannot clean up, so reinstalling Caddy is unlikely to help." in output
+    assert "The uninstaller supports a caddy systemd service that runs Caddy from a Caddyfile, for example:" in output
+    assert "  caddy run --config /etc/caddy/Caddyfile --adapter caddyfile" in output
+    assert "To keep Caddy and its other sites, point the caddy service back at a Caddyfile. Check for service overrides with: systemctl cat caddy" in output
+    assert "Then reload and restart it:" in output
+    assert "  sudo systemctl daemon-reload" in output
+    assert "  sudo systemctl restart caddy" in output
+    assert "Then run the uninstaller again." in output
+    assert "sudo apt-get install --reinstall caddy" not in output
+
+
+def _assert_caddy_preflight_stopped(result: subprocess.CompletedProcess[str]) -> None:
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Nothing was removed." in result.stdout
+    assert "backup-made" not in result.stdout
+    assert "This will remove:" not in result.stdout
+
+
 def test_uninstall_stops_before_backup_when_caddy_program_is_missing(tmp_path: Path) -> None:
     result = _run_uninstall(_caddy_preflight_stubs(tmp_path) + "main --yes\n")
 
@@ -1236,10 +1270,171 @@ main --yes --remove-caddy
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Caddy service is not available" in result.stdout
     assert "Nothing was removed." in result.stdout
-    _assert_caddy_reinstall_route(result.stdout)
+    _assert_caddy_masked_route(result.stdout)
     assert "sudo apt-get purge caddy" in result.stdout
     assert "sudo bash uninstall.sh --yes --remove-caddy" in result.stdout
     assert "backup-made" not in result.stdout
+    assert "This will remove:" not in result.stdout
+
+
+def test_uninstall_missing_caddy_service_offers_reinstall(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo not-found
+    else
+        return 1
+    fi
+}
+main --yes
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Caddy service is not available" in result.stdout
+    _assert_caddy_reinstall_route(result.stdout)
+
+
+def test_uninstall_failed_caddy_load_state_lookup_offers_systemd_check(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+systemctl() { return 1; }
+main --yes
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Error:" not in result.stdout
+    _assert_caddy_unchecked_route(result.stdout)
+
+
+def test_uninstall_caddy_load_state_error_offers_systemd_check(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo error
+    else
+        return 1
+    fi
+}
+main --yes
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Caddy service is not available" in result.stdout
+    _assert_caddy_unchecked_route(result.stdout)
+
+
+def test_uninstall_failed_caddy_exec_start_lookup_offers_systemd_check(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo loaded
+    else
+        return 1
+    fi
+}
+main --yes
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Error:" not in result.stdout
+    _assert_caddy_unchecked_route(result.stdout)
+
+
+def test_uninstall_caddy_resume_offers_caddyfile_and_purge_routes(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+read_caddy_package_state() { CADDY_PACKAGE_STATE=installed; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo loaded
+    elif [ "$1" = show ] && [ "$2" = --property=ExecStart ]; then
+        echo 'caddy run --resume'
+    else
+        return 1
+    fi
+}
+main --yes --remove-caddy
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Caddy is not a compatible Caddyfile-managed service" in result.stdout
+    _assert_caddy_unsupported_route(result.stdout)
+    assert "This deletes /etc/caddy (including any other sites) and the certificates in /var/lib/caddy:" in result.stdout
+    assert "sudo apt-get purge caddy" in result.stdout
+    assert "sudo bash uninstall.sh --yes --remove-caddy" in result.stdout
+
+
+def test_uninstall_caddy_json_config_offers_caddyfile_route(tmp_path: Path) -> None:
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo loaded
+    elif [ "$1" = show ] && [ "$2" = --property=ExecStart ]; then
+        echo 'caddy run --config /etc/caddy/caddy.json --adapter json'
+    else
+        return 1
+    fi
+}
+main --yes
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Caddy is not a compatible Caddyfile-managed service" in result.stdout
+    _assert_caddy_unsupported_route(result.stdout)
+
+
+@pytest.mark.parametrize("kind", ["missing", "symlink"])
+def test_uninstall_unsafe_caddyfile_path_offers_caddyfile_route(tmp_path: Path, kind: str) -> None:
+    if kind == "symlink":
+        target = tmp_path / "target"
+        target.write_text(":80 { respond \"shared\" }\n", encoding="utf-8")
+        try:
+            (tmp_path / "Caddyfile").symlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"Cannot create a Caddyfile symlink: {exc}")
+
+    result = _run_uninstall(
+        _caddy_preflight_stubs(tmp_path)
+        + r'''
+caddy() { :; }
+systemctl() {
+    if [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+        echo loaded
+    elif [ "$1" = show ] && [ "$2" = --property=ExecStart ]; then
+        echo "caddy run --config $tmp/Caddyfile --adapter caddyfile"
+    else
+        return 1
+    fi
+}
+main --yes
+'''
+    )
+
+    _assert_caddy_preflight_stopped(result)
+    assert "Caddyfile path is unsafe or unsupported" in result.stdout
+    _assert_caddy_unsupported_route(result.stdout)
 
 
 def test_uninstall_with_no_caddy_and_no_proxy_file_continues(tmp_path: Path) -> None:
