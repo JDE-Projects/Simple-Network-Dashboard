@@ -47,8 +47,9 @@ from tests.test_snmp_settings import (
 snmp_app = test_snmp_settings.snmp_app
 
 RECOVERY_FAILED_MESSAGE = (
-    "A restore could not be undone, so changes are disabled to protect your saved data. "
-    "Check the server logs, then restart the dashboard to try again."
+    "A restore did not finish cleanly, so changes are paused to protect your saved data. "
+    "Restart the dashboard to finish it. If this message comes back after a restart, "
+    "run journalctl -u simple-network-dashboard on the server to see why."
 )
 
 
