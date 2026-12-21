@@ -124,10 +124,17 @@ Caddy cannot be checked safely, the uninstaller tells you to run
 `sudo apt-get purge caddy` by hand, then run
 `sudo bash uninstall.sh --yes --remove-caddy`.
 
-If Caddy is not running as a service the uninstaller can check (for example,
-its program was removed by hand while the dashboard was still installed), the
-uninstaller stops before the backup and removes nothing. It suggests
-reinstalling Caddy and starting it, then running the uninstaller again. When
-the dashboard installed that Caddy, it also offers a full purge, followed by
+If Caddy is not running as a service the uninstaller can check, the
+uninstaller stops before the backup and removes nothing. What it suggests
+depends on what it found. If the Caddy program or service is missing (for
+example, Caddy was removed by hand while the dashboard was still installed),
+it suggests reinstalling Caddy and starting it. If the service is masked, it
+suggests unmasking it. If systemd can't report on the service, it points you
+to `systemctl status caddy`. If Caddy is set up in a way the uninstaller
+doesn't support, such as a JSON config, a `--resume` service, or a Caddyfile
+path it can't safely edit, it says reinstalling isn't likely to help and asks
+you to point the service back at a Caddyfile. In each case, you run the
+uninstaller again afterward. When the dashboard installed that Caddy, it also
+offers a full purge, followed by
 `sudo bash uninstall.sh --yes --remove-caddy`. A purge deletes `/etc/caddy`,
 including any other sites, and the certificates in `/var/lib/caddy`.
