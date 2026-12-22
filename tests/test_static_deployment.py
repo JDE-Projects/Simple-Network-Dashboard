@@ -1711,6 +1711,135 @@ check test -f "$ROLLBACK/restoring"
     assert "Next step:" in result.stdout
 
 
+_CADDY_RECOVERY_ABSENT = _CADDY_RECOVERY_SETUP + r'''
+printf ':80 { respond "old" }\n' > "$record/Caddyfile"
+rm "$record/app-config"
+touch "$record/app-config-absent"
+caddy() {
+    check test "$1 $2" = 'validate --config'
+    check test "$3" != "$CADDY_CONFIG_PATH"
+    check test "$4 $5" = '--adapter caddyfile'
+    if grep -q '^import ' "$3"; then return 1; fi
+    check cmp "$3" "$tmp/expected-caddy"
+    echo validated >> "$tmp/caddy.log"
+}
+'''
+
+_CADDY_RECOVERY_EDITED = _CADDY_RECOVERY_ABSENT + r'''
+printf '\n# administrator edit\n\n# final line without newline' >> "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/edited-caddy"
+printf ':80 { respond "new" }\n\n# administrator edit\n\n# final line without newline' > "$tmp/expected-caddy"
+check_stripped_caddy() {
+    check cmp "$CADDY_CONFIG_PATH" "$tmp/expected-caddy"
+    check test ! -e "$CADDY_APP_CONFIG"
+}
+'''
+
+
+def test_recovery_strips_import_from_edited_caddyfile_when_old_release_had_no_proxy() -> None:
+    result = _run_update(_CADDY_RECOVERY_EDITED + r'''
+check restore_previous_installation
+check_stripped_caddy
+check content_is "$tmp/caddy.log" "validated
+reloaded"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "edited after the update, so it was kept" in result.stdout
+    assert "dashboard import line was removed from" in result.stdout
+    assert "auto_https disable_redirects" in result.stdout
+
+
+def test_recovery_strips_import_when_proxy_file_already_missing() -> None:
+    result = _run_update(_CADDY_RECOVERY_EDITED + r'''
+rm "$CADDY_APP_CONFIG"
+check restore_previous_installation
+check_stripped_caddy
+check content_is "$tmp/caddy.log" "validated
+reloaded"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "edited after the update, so it was kept" in result.stdout
+    assert "dashboard import line was removed from" in result.stdout
+    assert "auto_https disable_redirects" in result.stdout
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_recovery_refuses_foreign_import_when_old_release_had_no_proxy(duplicate: bool) -> None:
+    result = _run_update(_CADDY_RECOVERY_ABSENT + f"\nduplicate={str(duplicate).lower()}\n" + r'''
+if [ "$duplicate" = true ]; then
+    printf '%s\n%s\n%s\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE" "$CADDY_IMPORT_LINE" > "$CADDY_CONFIG_PATH"
+else
+    printf '%s\n' "$CADDY_IMPORT_LINE" > "$CADDY_CONFIG_PATH"
+fi
+printf ':80 { respond "new" }\n' >> "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/edited-caddy"
+check_not restore_previous_installation > "$tmp/recovery-output"
+cat "$tmp/recovery-output"
+check cmp "$CADDY_CONFIG_PATH" "$tmp/edited-caddy"
+check cmp "$CADDY_APP_CONFIG" "$tmp/published-app"
+check test ! -e "$tmp/caddy.log"
+check test -d "$ROLLBACK"
+check grep -F 'Next step:' "$tmp/recovery-output" | grep -F "$CADDY_IMPORT_LINE"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error:" in result.stdout
+    assert "unowned or duplicate dashboard import" in result.stdout
+
+
+def test_recovery_finishes_after_cut_off_while_stripping_import() -> None:
+    result = _run_update(_CADDY_RECOVERY_EDITED + r'''
+reload_or_start_caddy() { return 1; }
+check_not restore_previous_installation
+check_stripped_caddy
+check content_is "$tmp/caddy.log" validated
+check test -d "$ROLLBACK"
+reload_or_start_caddy() { echo reloaded >> "$tmp/caddy.log"; }
+check restore_previous_installation
+check_stripped_caddy
+check content_is "$tmp/caddy.log" "validated
+validated
+reloaded"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dashboard import line was removed from" in result.stdout
+
+
+def test_recovery_stops_when_stripped_caddyfile_is_invalid() -> None:
+    result = _run_update(_CADDY_RECOVERY_EDITED + r'''
+caddy() {
+    check cmp "$3" "$tmp/expected-caddy"
+    echo 'invalid stripped configuration' >&2
+    return 1
+}
+check_not restore_previous_installation
+check cmp "$CADDY_CONFIG_PATH" "$tmp/edited-caddy"
+check cmp "$CADDY_APP_CONFIG" "$tmp/published-app"
+check test -d "$ROLLBACK"
+check test ! -e "$tmp/caddy.log"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "invalid stripped configuration" in result.stdout
+
+
+def test_recovery_keeps_edited_caddyfile_without_import_when_old_release_had_no_proxy() -> None:
+    result = _run_update(_CADDY_RECOVERY_ABSENT + r'''
+printf ':80 { respond "new" }\n\n# administrator edit\n' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/expected-caddy"
+check restore_previous_installation
+check cmp "$CADDY_CONFIG_PATH" "$tmp/expected-caddy"
+check test ! -e "$CADDY_APP_CONFIG"
+check content_is "$tmp/caddy.log" "validated
+reloaded"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The restored version does not use Caddy." in result.stdout
+    assert "import line was removed" not in result.stdout
+
+
 def test_legacy_rollback_folder_recovers_without_caddy_or_firewall_steps() -> None:
     result = _run_update(r'''
 create_rollback_point
