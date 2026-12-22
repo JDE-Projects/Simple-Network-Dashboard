@@ -216,6 +216,7 @@ ROLLBACK="$APP_DIR.rollback"
 OLD_UNIT='ExecStart=/x/python -m simple_network_dashboard --port 3005'
 mkdir -p "$APP_DIR/@PACKAGE@" "$APP_DIR/venv/bin" "$tmp/unit" "$tmp/sbin"
 printf old-package > "$APP_DIR/@PACKAGE@/old.py"
+printf old-auth > "$APP_DIR/@PACKAGE@/auth.py"
 printf old-venv > "$APP_DIR/venv/marker"
 printf old-req > "$APP_DIR/requirements.txt"
 printf old-reset > "$APP_DIR/snd-reset-password"
@@ -249,7 +250,7 @@ python3() {
 initialize_authentication() { return "$AUTH_RC"; }
 install_reset_command() { cp "$APP_DIR/snd-reset-password" "$RESET_COMMAND"; }
 wait_for_dashboard_ready() {
-  printf 'ready %s\n' "$1" >> "$tmp/ready.log"
+  printf 'ready %s\n' "$*" >> "$tmp/ready.log"
   local n results
   n=$(wc -l < "$tmp/ready.log")
   results=($READY_RESULTS)
@@ -495,6 +496,29 @@ exit "$rc"
     assert "Next step: sudo journalctl -u simple-network-dashboard -n 50" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("auth_file", "expected_path"),
+    [("@PACKAGE@/auth.py", "/login"), ("auth.py", "/login"), (None, "/")],
+)
+def test_restored_version_is_checked_on_a_page_it_has(auth_file: str | None, expected_path: str) -> None:
+    setup = 'rm -- "$APP_DIR/@PACKAGE@/auth.py"\n'
+    if auth_file:
+        setup += f'printf old-auth > "$APP_DIR/{auth_file}"\n'
+    result = _run_update(
+        (setup + r'''
+PIP_RC=1
+run_update
+check test "$rc" -ne 0
+check_old_install_back
+check test "$(tail -n 1 "$tmp/ready.log")" = "ready 3005 @EXPECTED@"
+exit "$rc"
+''').replace("@PACKAGE@", PACKAGE).replace("@EXPECTED@", expected_path)
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "The previous version is restored and running." in result.stdout
+
+
 def test_restore_recreates_original_absence_of_small_file() -> None:
     result = _run_update(
         r'''
@@ -688,7 +712,7 @@ READY_RESULTS="1 0"
 run_update
 check test "$rc" -ne 0
 check test "$(cat "$tmp/ready.log")" = "ready 3999
-ready 3005"
+ready 3005 /login"
 '''
     )
 
@@ -877,6 +901,25 @@ if wait_for_dashboard_ready 3000; then exit 10; fi
     assert "did not answer steadily" in result.stdout
 
 
+def test_readiness_probes_the_page_it_is_given() -> None:
+    result = _run_install(
+        _READINESS_STUBS
+        + r'''
+dashboard_probe() { printf '%s\n' "$*" >> "$tmp/probe.log"; return 1; }
+READY_TIMEOUT_SECONDS=0
+if wait_for_dashboard_ready 3000 /; then exit 10; fi
+test "$(sort -u "$tmp/probe.log")" = "3000 /"
+rm "$tmp/probe.log"
+if wait_for_dashboard_ready 3000; then exit 11; fi
+test "$(sort -u "$tmp/probe.log")" = "3000 /login"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "did not answer steadily on http://127.0.0.1:3000/ within" in result.stdout
+    assert "did not answer steadily on http://127.0.0.1:3000/login within" in result.stdout
+
+
 def test_readiness_refuses_an_unknown_port() -> None:
     result = _run_install(
         _READINESS_STUBS
@@ -1033,7 +1076,7 @@ check test "$late_rc" -eq 1
 check_old_install_back
 check test ! -e "$ROLLBACK"
 check test "$(cat "$tmp/ready.log")" = "ready 3001
-ready 3005"
+ready 3005 /login"
 check test "$(cat "$tmp/late.log")" = "{chr(10).join(expected_log)}"
 """
     )
@@ -1520,7 +1563,7 @@ check test "$rc" -eq 0
 check_old_install_back
 check test ! -e "$ROLLBACK"
 check test "$(cat "$tmp/ready.log")" = "ready 3001
-ready 3005"
+ready 3005 /login"
 """)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "The previous version was put back after an unfinished update. Run the installer again to update." in result.stdout

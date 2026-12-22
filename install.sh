@@ -1996,11 +1996,22 @@ service_restart_count() {
     printf '%s\n' "$count"
 }
 
-# One GET of /login on the loopback backend: no proxy, no redirects, short
-# timeout. Succeeds only on HTTP 200.
+# One GET of a page (default /login) on the loopback backend: no proxy, no
+# redirects, short timeout. Succeeds only on HTTP 200.
 dashboard_probe() {
     python3 -I -c "$READY_PROBE_SCRIPT" \
-        "http://127.0.0.1:${1}/login" "$READY_REQUEST_TIMEOUT_SECONDS"
+        "http://127.0.0.1:${1}${2:-/login}" "$READY_REQUEST_TIMEOUT_SECONDS"
+}
+
+# The page that answers 200 without signing in on the installed version.
+# Releases before v1.5.0 have no sign-in module and no /login page; their main
+# page at / answers 200 instead. Later releases redirect / to /login.
+installed_ready_path() {
+    if [ -f "$APP_DIR/simple_network_dashboard/auth.py" ] || [ -f "$APP_DIR/auth.py" ]; then
+        printf '/login\n'
+    else
+        printf '/\n'
+    fi
 }
 
 # Ready means: after the first HTTP 200, READY_CONFIRMATIONS more in a row,
@@ -2008,7 +2019,7 @@ dashboard_probe() {
 # check began (a crash loop restarts between probes). Gives up after
 # READY_TIMEOUT_SECONDS.
 wait_for_dashboard_ready() {
-    local port="$1" restarts_before restarts_after streak=0 needed deadline
+    local port="$1" path="${2:-/login}" restarts_before restarts_after streak=0 needed deadline
 
     if ! is_valid_port "$port"; then
         echo "Error: no valid backend port is known, so the dashboard cannot be checked."
@@ -2021,7 +2032,7 @@ wait_for_dashboard_ready() {
     needed=$((READY_CONFIRMATIONS + 1))
     deadline=$((SECONDS + READY_TIMEOUT_SECONDS))
     while true; do
-        if dashboard_probe "$port"; then
+        if dashboard_probe "$port" "$path"; then
             streak=$((streak + 1))
         else
             streak=0
@@ -2030,7 +2041,7 @@ wait_for_dashboard_ready() {
             break
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "Error: the dashboard did not answer steadily on http://127.0.0.1:${port}/login within ${READY_TIMEOUT_SECONDS} seconds."
+            echo "Error: the dashboard did not answer steadily on http://127.0.0.1:${port}${path} within ${READY_TIMEOUT_SECONDS} seconds."
             return 1
         fi
         sleep "$READY_POLL_SECONDS"
@@ -2290,7 +2301,7 @@ restore_previous_installation() {
     fi
     if [ "$DASHBOARD_WAS_ACTIVE" = true ]; then
         old_port=$(tr -d '[:space:]' < "$rollback_dir/port") || old_port=""
-        if ! systemctl start "$SERVICE_NAME" || ! wait_for_dashboard_ready "$old_port"; then
+        if ! systemctl start "$SERVICE_NAME" || ! wait_for_dashboard_ready "$old_port" "$(installed_ready_path)"; then
             responding=false
         fi
     fi
