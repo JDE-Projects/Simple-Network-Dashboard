@@ -1555,6 +1555,213 @@ check test ! -e "$ROLLBACK"
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+_CADDY_RECOVERY_SETUP = r'''
+create_rollback_point
+mkdir "$ROLLBACK/caddy"
+record="$ROLLBACK/caddy"
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+CADDY_APP_CONFIG="$tmp/dashboard.caddy"
+CADDY_IMPORT_LINE="import $CADDY_APP_CONFIG"
+printf '%s\n%s\n:80 { respond "old" }\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE" > "$record/Caddyfile"
+printf '%s\nreverse_proxy 127.0.0.1:3005\n' "$CADDY_APP_MARKER" > "$record/app-config"
+printf '%s\n' "$CADDY_CONFIG_PATH" > "$record/config-path"
+printf '%s\n%s\n:80 { respond "new" }\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE" > "$CADDY_CONFIG_PATH"
+printf '%s\nreverse_proxy 127.0.0.1:3001\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+sha256sum "$CADDY_CONFIG_PATH" > "$record/published-caddyfile.sha256"
+sha256sum "$CADDY_APP_CONFIG" > "$record/published-app-config.sha256"
+touch "$record/saved"
+cp "$CADDY_CONFIG_PATH" "$tmp/published-caddy"
+cp "$CADDY_APP_CONFIG" "$tmp/published-app"
+inspect_caddy_state() { CADDY_BINARY=caddy; CADDY_CONFIG_PATH="$tmp/Caddyfile"; }
+stat() {
+    if [ "$*" = "-c %u:%g:%a $CADDY_APP_CONFIG" ]; then echo 0:0:644; else command stat "$@"; fi
+}
+install() {
+    if [ "$1" = -o ]; then shift 4; fi
+    command install "$@"
+}
+caddy() {
+    check test "$1" = validate
+    check test "$2" = --config
+    check test "$3" != "$CADDY_CONFIG_PATH"
+    check test "$4 $5" = '--adapter caddyfile'
+    local proxy
+    proxy=$(awk '$1 == "import" { print $2 }' "$3")
+    check test "$proxy" != "$CADDY_APP_CONFIG"
+    check grep -q '127.0.0.1:3005' "$proxy"
+    echo validated >> "$tmp/caddy.log"
+}
+reload_or_start_caddy() { echo reloaded >> "$tmp/caddy.log"; }
+'''
+
+
+def test_interrupted_update_restores_caddy_to_old_port() -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + r'''
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check_not cmp -s "$CADDY_CONFIG_PATH" "$tmp/published-caddy"
+check grep -q 'respond "old"' "$CADDY_CONFIG_PATH"
+check grep -q '127.0.0.1:3005' "$CADDY_APP_CONFIG"
+check content_is "$tmp/caddy.log" "validated
+reloaded"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_interrupted_update_keeps_edited_caddyfile_and_finishes() -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + r'''
+printf '\n# administrator edit\n' >> "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/edited"
+restore_previous_installation
+check cmp "$CADDY_CONFIG_PATH" "$tmp/edited"
+check grep -q '127.0.0.1:3005' "$CADDY_APP_CONFIG"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "edited after the update" in result.stdout
+    assert "auto_https disable_redirects" in result.stdout
+
+
+def test_recovery_refuses_unowned_proxy_file() -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + r'''
+printf unowned > "$CADDY_APP_CONFIG"
+check_not restore_previous_installation
+check test -d "$ROLLBACK"
+check content_is "$CADDY_APP_CONFIG" unowned
+check cmp "$CADDY_CONFIG_PATH" "$tmp/published-caddy"
+check test ! -e "$tmp/caddy.log"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dashboard.caddy" in result.stdout
+    assert "Next step:" in result.stdout
+
+
+def test_recovery_stops_when_caddy_config_path_differs() -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + r'''
+inspect_caddy_state() { CADDY_BINARY=caddy; CADDY_CONFIG_PATH="$tmp/other/Caddyfile"; }
+check_not restore_previous_installation
+check test -d "$ROLLBACK"
+check cmp "$tmp/Caddyfile" "$tmp/published-caddy"
+check cmp "$CADDY_APP_CONFIG" "$tmp/published-app"
+check test ! -e "$tmp/caddy.log"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "other/Caddyfile" in result.stdout
+    assert "Next step:" in result.stdout
+
+
+def test_recovery_stops_when_restored_caddy_config_is_invalid() -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + r'''
+caddy() { echo 'invalid restored configuration' >&2; return 1; }
+check_not restore_previous_installation
+check test -d "$ROLLBACK"
+check cmp "$CADDY_CONFIG_PATH" "$tmp/published-caddy"
+check cmp "$CADDY_APP_CONFIG" "$tmp/published-app"
+check test ! -e "$tmp/caddy.log"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "invalid restored configuration" in result.stdout
+    assert "Next step:" in result.stdout
+
+
+@pytest.mark.parametrize("had_app", [True, False])
+def test_caddy_restore_is_safe_to_run_twice(had_app: bool) -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + f"\nhad_app={str(had_app).lower()}\n" + r'''
+if [ "$had_app" = false ]; then
+    printf ':80 { respond "old" }\n' > "$record/Caddyfile"
+    rm "$record/app-config"
+    touch "$record/app-config-absent"
+    caddy() {
+        check_not grep -q '^import ' "$3"
+        echo validated >> "$tmp/caddy.log"
+    }
+fi
+check_restored_proxy() {
+    if [ "$had_app" = true ]; then
+        check cmp "$record/app-config" "$CADDY_APP_CONFIG"
+    else
+        check test ! -e "$CADDY_APP_CONFIG"
+    fi
+}
+finish_rollback_recovery "$ROLLBACK"
+check cmp "$record/Caddyfile" "$CADDY_CONFIG_PATH"
+check_restored_proxy
+finish_rollback_recovery "$ROLLBACK"
+check cmp "$record/Caddyfile" "$CADDY_CONFIG_PATH"
+check_restored_proxy
+check content_is "$tmp/caddy.log" "validated
+reloaded
+validated
+reloaded"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_failed_caddy_restore_keeps_rollback_folder() -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + r'''
+reload_or_start_caddy() { return 1; }
+check_not restore_previous_installation
+check test -d "$ROLLBACK"
+check test -f "$record/saved"
+check test -f "$ROLLBACK/restoring"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Next step:" in result.stdout
+
+
+def test_legacy_rollback_folder_recovers_without_caddy_or_firewall_steps() -> None:
+    result = _run_update(r'''
+create_rollback_point
+inspect_caddy_state() { exit 10; }
+caddy() { exit 10; }
+ufw() { exit 10; }
+restore_previous_installation
+check_old_install_back
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_interrupted_update_restores_firewall_ports() -> None:
+    result = _run_update(r'''
+create_rollback_point
+mkdir "$ROLLBACK/ufw"
+printf '8443/tcp\n' > "$ROLLBACK/ufw/ports"
+touch "$ROLLBACK/ufw/saved"
+ufw() {
+    case "$1:${2:-}" in
+        status:) echo 'Status: active' ;;
+        status:numbered) printf '[ 1] 9443/tcp ALLOW IN Anywhere # %s\n' "$UFW_COMMENT" ;;
+        allow:8443/tcp) echo allowed >> "$tmp/ufw.log" ;;
+        --force:delete) check test "$3" = 1; echo deleted >> "$tmp/ufw.log" ;;
+        *) exit 10 ;;
+    esac
+}
+restore_previous_installation
+check content_is "$tmp/ufw.log" "allowed
+deleted"
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recovery_rejects_malformed_firewall_record() -> None:
+    result = _run_update(r'''
+create_rollback_point
+mkdir "$ROLLBACK/ufw"
+printf '8443/tcp\nbad port\n' > "$ROLLBACK/ufw/ports"
+touch "$ROLLBACK/ufw/saved"
+ufw() { exit 10; }
+check_not restore_previous_installation
+check test -d "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ufw/ports" in result.stdout
+    assert "Next step:" in result.stdout
+
+
 def test_resume_incomplete_layout_two_before_ready_discards_and_continues() -> None:
     result = _run_update(r"""
 command mkdir "$ROLLBACK"

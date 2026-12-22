@@ -730,6 +730,35 @@ is_owned_caddy_app_config() {
     [ "$(head -n 1 "$CADDY_APP_CONFIG")" = "$CADDY_APP_MARKER" ]
 }
 
+save_caddy_rollback_state() {
+    local record="$1" backup_caddyfile="$2" backup_app_config="$3" had_app_config="$4"
+    local staged_caddyfile="$5" staged_app_config="$6"
+
+    # Invalidate an earlier record before replacing any of its contents.
+    mkdir -p -m 0700 -- "$record" && chown root:root -- "$record" \
+        && chmod 0700 -- "$record" || return 1
+    if [ -f "$record/saved" ]; then
+        rm -f -- "$record/saved" && sync || return 1
+    fi
+    cp -- "$backup_caddyfile" "$record/Caddyfile" \
+        && cmp -s -- "$CADDY_CONFIG_PATH" "$record/Caddyfile" || return 1
+    if [ "$had_app_config" = true ]; then
+        rm -f -- "$record/app-config-absent" \
+            && cp -- "$backup_app_config" "$record/app-config" \
+            && cmp -s -- "$CADDY_APP_CONFIG" "$record/app-config" || return 1
+    else
+        rm -f -- "$record/app-config" && touch "$record/app-config-absent" || return 1
+    fi
+    printf '%s\n' "$CADDY_CONFIG_PATH" > "$record/config-path" \
+        && sha256sum -- "$staged_caddyfile" > "$record/published-caddyfile.sha256" \
+        && sha256sum -- "$staged_app_config" > "$record/published-app-config.sha256" \
+        && sync && touch "$record/saved" || return 1
+    if ! sync; then
+        rm -f -- "$record/saved"
+        return 1
+    fi
+}
+
 write_caddy_proxy_config() {
     local config_dir staged_caddyfile validation_caddyfile staged_app_config backup_caddyfile backup_app_config had_app_config=false import_counts import_count managed_import_count validate_output
     local restore_failed=false
@@ -798,6 +827,12 @@ EOF
     if [ -f "$CADDY_APP_CONFIG" ]; then
         had_app_config=true
         cp -- "$CADDY_APP_CONFIG" "$backup_app_config" || return 1
+    fi
+    if [ "$ROLLBACK_ACTIVE" = true ] && ! save_caddy_rollback_state "$(rollback_dir_path)/caddy" \
+        "$backup_caddyfile" "$backup_app_config" "$had_app_config" "$staged_caddyfile" "$staged_app_config"; then
+        echo "Error: could not save the Caddy rollback state; no Caddy configuration was changed."
+        echo "Next step: check available disk space and permissions in $(rollback_dir_path), then run the installer again."
+        return 1
     fi
     if ! install -m 0644 -- "$staged_app_config" "$CADDY_APP_CONFIG" \
         || ! publish_caddyfile "$staged_caddyfile"; then
@@ -2010,6 +2045,141 @@ wait_for_dashboard_ready() {
     fi
 }
 
+restore_saved_caddy_state() (
+    local record="$1" saved_path current_hash saved_hash published_hash caddyfile app_config validation_caddyfile validate_output
+    local restore_caddyfile=false edited_caddyfile=false
+
+    if ! inspect_caddy_state; then
+        echo "Error: could not inspect Caddy for rollback recovery."
+        echo "Next step: fix the Caddy service configuration reported above and run the installer again."
+        return 1
+    fi
+    if ! saved_path=$(cat "$record/config-path"); then
+        echo "Error: could not read $record/config-path."
+        echo "Next step: restore the saved Caddy configuration path record and run the installer again."
+        return 1
+    fi
+    if [ "$CADDY_CONFIG_PATH" != "$saved_path" ]; then
+        echo "Error: Caddy uses '$CADDY_CONFIG_PATH', but the rollback record expects '$saved_path'."
+        echo "Next step: restore Caddy's systemd service to use '$saved_path' and run the installer again."
+        return 1
+    fi
+    if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ]; } && ! is_owned_caddy_app_config; then
+        echo "Error: $CADDY_APP_CONFIG is not a root-owned marked regular file."
+        echo "Next step: move '$CADDY_APP_CONFIG' aside to an unused backup path, then run the installer again to restore the saved dashboard proxy."
+        return 1
+    fi
+    if [ ! -f "$CADDY_CONFIG_PATH" ] || [ -L "$CADDY_CONFIG_PATH" ]; then
+        echo "Error: Caddyfile path is not a regular file: $CADDY_CONFIG_PATH"
+        echo "Next step: restore a regular Caddyfile at this path and run the installer again."
+        return 1
+    fi
+    if ! current_hash=$(sha256sum -- "$CADDY_CONFIG_PATH") \
+        || ! saved_hash=$(sha256sum -- "$record/Caddyfile") \
+        || ! read -r published_hash _ < "$record/published-caddyfile.sha256" \
+        || [[ ! "$published_hash" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Error: could not read the Caddyfile or its saved fingerprints at $record."
+        echo "Next step: check the saved Caddy rollback files and run the installer again."
+        return 1
+    fi
+    caddyfile="$CADDY_CONFIG_PATH"
+    if [ "${current_hash%% *}" != "${saved_hash%% *}" ]; then
+        if [ "${current_hash%% *}" = "$published_hash" ]; then
+            caddyfile="$record/Caddyfile"
+            restore_caddyfile=true
+        else
+            edited_caddyfile=true
+        fi
+    fi
+    app_config="$record/app-config"
+    if [ ! -f "$record/app-config-absent" ] && [ ! -f "$app_config" ]; then
+        echo "Error: saved dashboard proxy configuration is missing at $app_config."
+        echo "Next step: restore the saved proxy file and run the installer again."
+        return 1
+    fi
+
+    # Keep relative imports based in the live Caddyfile's directory. Validate
+    # with the saved dashboard snippet before changing either published file.
+    if ! validation_caddyfile=$(mktemp "$(dirname "$CADDY_CONFIG_PATH")/.simple-network-dashboard-validation.XXXXXX"); then
+        echo "Error: could not create a Caddy recovery validation file."
+        echo "Next step: check disk space and permissions in $(dirname "$CADDY_CONFIG_PATH"), then run the installer again."
+        return 1
+    fi
+    trap 'rm -f -- "$validation_caddyfile"' EXIT
+    if ! sed "s|^import ${CADDY_APP_CONFIG}$|import ${app_config}|" "$caddyfile" > "$validation_caddyfile"; then
+        echo "Error: could not prepare the saved Caddy configuration for validation."
+        echo "Next step: check the Caddy rollback files and run the installer again."
+        return 1
+    fi
+    if ! validate_output=$("$CADDY_BINARY" validate --config "$validation_caddyfile" --adapter caddyfile 2>&1); then
+        printf '%s\n' "$validate_output"
+        echo "Error: restored Caddy configuration is invalid; no Caddy configuration was changed."
+        echo "Next step: correct the configuration reported above and run the installer again."
+        return 1
+    fi
+    if [ -f "$record/app-config-absent" ]; then
+        if ! rm -f -- "$CADDY_APP_CONFIG"; then
+            echo "Error: could not remove $CADDY_APP_CONFIG."
+            echo "Next step: check its directory permissions and run the installer again."
+            return 1
+        fi
+    elif ! cmp -s -- "$app_config" "$CADDY_APP_CONFIG" && ! install -m 0644 -- "$app_config" "$CADDY_APP_CONFIG"; then
+        echo "Error: could not restore $CADDY_APP_CONFIG."
+        echo "Next step: check disk space and directory permissions, then run the installer again."
+        return 1
+    fi
+    if [ "$restore_caddyfile" = true ] && ! publish_caddyfile "$caddyfile"; then
+        echo "Error: could not restore $CADDY_CONFIG_PATH."
+        echo "Next step: check disk space and Caddyfile permissions, then run the installer again."
+        return 1
+    fi
+    if ! reload_or_start_caddy; then
+        echo "Error: could not reload or start Caddy during rollback recovery."
+        echo "Next step: inspect sudo journalctl -u caddy -n 50, fix the reported problem, and run the installer again."
+        return 1
+    fi
+    if [ "$edited_caddyfile" = true ]; then
+        echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The dashboard proxy is restored and the dashboard still works."
+        echo "If Caddy's HTTP-to-HTTPS redirect setting needs changing, check the dashboard's auto_https disable_redirects block by hand."
+    fi
+)
+
+restore_saved_ufw_state() {
+    local record="$1" port status
+    if ! UFW_SNAPSHOT_PORTS=$(cat "$record/ports"); then
+        echo "Error: could not read $record/ports."
+        echo "Next step: restore the saved firewall port record and run the installer again."
+        return 1
+    fi
+    # An empty file is a valid snapshot with no dashboard rules.
+    while IFS= read -r port || [ -n "$port" ]; do
+        if [[ ! "$port" =~ ^[0-9]+/tcp$ ]]; then
+            echo "Error: malformed firewall rule in $record/ports: '$port'."
+            echo "Next step: correct the saved record to contain one TCP port per line (for example, 8443/tcp), then run the installer again."
+            return 1
+        fi
+    done < "$record/ports"
+    if ! command -v ufw &>/dev/null; then
+        echo "Note: ufw is missing, so firewall rollback was skipped."
+        return 0
+    fi
+    if ! status=$(ufw status 2>/dev/null); then
+        echo "Error: could not read ufw status during rollback recovery."
+        echo "Next step: fix sudo ufw status and run the installer again."
+        return 1
+    fi
+    if ! grep -q '^Status: active' <<< "$status"; then
+        echo "Note: ufw is inactive, so firewall rollback was skipped."
+        return 0
+    fi
+    UFW_SNAPSHOT_TAKEN=true
+    if ! undo_dashboard_ufw_change; then
+        echo "Error: could not restore the saved dashboard firewall rules."
+        echo "Next step: inspect sudo ufw status numbered, fix the reported firewall problem, and run the installer again."
+        return 1
+    fi
+}
+
 # A restoring marker makes a retry safe even after the saved app moves back.
 finish_rollback_recovery() {
     local rollback_dir="$1" key reset_command_state
@@ -2056,6 +2226,12 @@ finish_rollback_recovery() {
     if ! chown -hR root:root "$APP_DIR" || ! chmod -R go-w "$APP_DIR" \
         || ! find -P "$APP_DIR" -type d -exec chmod 00755 {} +; then
         echo "Error: could not lock the restored application files."
+        return 1
+    fi
+    if [ -f "$rollback_dir/caddy/saved" ] && ! restore_saved_caddy_state "$rollback_dir/caddy"; then
+        return 1
+    fi
+    if [ -f "$rollback_dir/ufw/saved" ] && ! restore_saved_ufw_state "$rollback_dir/ufw"; then
         return 1
     fi
     if ! systemctl daemon-reload; then
@@ -2311,6 +2487,24 @@ update_application() {
     fi
 }
 
+save_ufw_rollback_state() {
+    local record="$1"
+    mkdir -p -m 0700 -- "$record" || return 1
+    if [ -f "$record/saved" ]; then
+        rm -f -- "$record/saved" && sync || return 1
+    fi
+    if [ -n "$UFW_SNAPSHOT_PORTS" ]; then
+        printf '%s\n' "$UFW_SNAPSHOT_PORTS" > "$record/ports" || return 1
+    else
+        : > "$record/ports" || return 1
+    fi
+    sync && touch "$record/saved" || return 1
+    if ! sync; then
+        rm -f -- "$record/saved"
+        return 1
+    fi
+}
+
 # Publishes the dashboard through Caddy and the firewall. Returns 1 on any
 # failure, after restoring the Caddy configuration and the firewall rules this
 # step changed. The caller restores the previous version.
@@ -2331,6 +2525,16 @@ publish_dashboard_endpoint() {
         FAILURE_CAUSE="the dashboard firewall rules could not be read"
         if ! rollback_caddy_proxy_config; then
             echo "Error: Caddy rollback after the firewall read failure was incomplete."
+        fi
+        return 1
+    fi
+    if [ "$ROLLBACK_ACTIVE" = true ] && [ "$UFW_SNAPSHOT_TAKEN" = true ] \
+        && ! save_ufw_rollback_state "$(rollback_dir_path)/ufw"; then
+        FAILURE_CAUSE="the dashboard firewall rollback state could not be saved"
+        echo "Error: $FAILURE_CAUSE; no firewall rules were changed."
+        echo "Next step: check available disk space and permissions in $(rollback_dir_path), then run the installer again."
+        if ! rollback_caddy_proxy_config; then
+            echo "Error: Caddy rollback after the firewall save failure was incomplete. Run the installer again to finish recovery."
         fi
         return 1
     fi
