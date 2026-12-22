@@ -281,13 +281,13 @@ deleted=""
 ufw() {
     if [ "$1" = status ] && [ "${2:-}" = numbered ]; then
         if [ "$rule_state" = before ]; then
-            printf '[ 4] 443/tcp ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
+            printf '[ 4] 443/tcp (v6) ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
             printf '[ 3] 443/tcp ALLOW IN Anywhere # Simple Network Dashboard HTTPS\n'
             printf '[ 2] 22/tcp ALLOW IN Anywhere\n'
         else
-            printf '[ 6] 8443/tcp ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
+            printf '[ 6] 8443/tcp (v6) ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
             printf '[ 5] 8443/tcp ALLOW IN Anywhere # Simple Network Dashboard HTTPS\n'
-            printf '[ 4] 443/tcp ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
+            printf '[ 4] 443/tcp (v6) ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
             printf '[ 3] 443/tcp ALLOW IN Anywhere # Simple Network Dashboard HTTPS\n'
             printf '[ 2] 22/tcp ALLOW IN Anywhere\n'
         fi
@@ -350,7 +350,7 @@ ufw() {
             printf '[ 1] 8443/tcp ALLOW IN Anywhere # %s\n' "$UFW_COMMENT" ;;
         status:) printf 'Status: %s\n' "$state" ;;
         allow:9443/tcp)
-            [ -f "$record/saved" ] && [ "$(cat "$record/ports")" = 8443/tcp ] || return 99
+            [ -f "$record/saved" ] && [ "$(cat "$record/rules")" = 8443/tcp ] || return 99
             echo allowed ;;
         --force:delete) echo deleted ;;
         *) return 98 ;;
@@ -359,7 +359,7 @@ ufw() {
 '''
 
 
-def test_update_saves_firewall_ports_before_changing_rules() -> None:
+def test_update_saves_firewall_rules_before_changing_rules() -> None:
     result = _run_install(_FIREWALL_SAVE_SETUP + r'''
 state=active
 publish_dashboard_endpoint
@@ -1109,7 +1109,7 @@ def test_multiple_labelled_ufw_rules_delete_descending_and_failure_is_reported()
         r'''
 ufw() {
     if [ "$1" = status ]; then
-        printf '[ 4] 443/tcp ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
+        printf '[ 4] 443/tcp (v6) ALLOW IN Anywhere (v6) # Simple Network Dashboard HTTPS\n'
         printf '[ 3] 22/tcp ALLOW IN Anywhere\n'
         printf '[ 2] 443/tcp ALLOW IN Anywhere # Simple Network Dashboard HTTPS\n'
     elif [ "$3" = 2 ]; then
