@@ -958,11 +958,17 @@ function connectWS() {
         if (typeof msg.auto_update_check === 'boolean') setAutoUpdateCheckState(msg.auto_update_check);
         rememberAvailableUpdate(msg.update?.latest);
         $('recoveryBanner').classList.toggle('show', !!msg.recovery_mode);
-        $('recoveryMessage').textContent = msg.recovery_retry_available
-          ? 'Your saved devices and commands are available from the backup, but changes are temporarily disabled because automatic recovery did not finish.'
-          : 'No valid configuration could be loaded, so changes are disabled to protect the existing files. Repair or replace the configuration on the server, then restart the dashboard.';
+        if (msg.recovery_reason === 'oversize_primary') {
+          $('recoveryMessage').textContent = 'Your saved configuration is too large for the dashboard to load, so changes are disabled and both saved files are kept as they are. Remove devices or saved commands from devices.json on the server and restart the dashboard, or restore a smaller backup.';
+        } else if (msg.recovery_reason === 'oversize_backup') {
+          $('recoveryMessage').textContent = 'The main devices.json could not be loaded. Your saved configuration is too large for the dashboard to load, so changes are disabled and both saved files are kept as they are. Remove devices or saved commands from devices.json.bak on the server and restart the dashboard, or restore a smaller backup.';
+        } else {
+          $('recoveryMessage').textContent = msg.recovery_retry_available
+            ? 'Your saved devices and commands are available from the backup, but changes are temporarily disabled because automatic recovery did not finish.'
+            : 'No valid configuration could be loaded, so changes are disabled to protect the existing files. Repair or replace the configuration on the server, then restart the dashboard.';
+        }
         $('recoveryActions').hidden = !msg.recovery_retry_available;
-        $('recoveryActions').style.display = '';
+        $('recoveryActions').style.display = msg.recovery_reason ? 'none' : '';
         $('restoreRestartActions').hidden = true;
         $('restoreRestartActions').style.display = 'none';
         if (msg.restore_recovery_failed) showRestoreRecoveryFailed();

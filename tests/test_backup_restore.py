@@ -140,6 +140,58 @@ def test_backup_round_trip(client):
     print("POST /api/restore/check", response.status_code, response.json())
 
 
+@pytest.mark.parametrize("model, fields", [
+    (main.DeviceIn, {**DEVICE, field: "\ud800"}) for field in ("name", "host", "username", "id")
+] + [
+    (main.CommandItem, {**COMMAND, field: "\ud800"}) for field in ("name", "command", "confirm")
+])
+def test_save_models_refuse_lone_surrogates(model, fields):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        model.model_validate(fields)
+
+
+def test_save_api_refuses_lone_surrogate(client, storage):
+    assert post_device(client).json()["ok"]
+    paths = [storage / name for name in ("devices.json", "devices.json.bak")]
+    before = [path.read_bytes() for path in paths]
+    response = client.post("/api/devices", content=json.dumps({**DEVICE, "name": "\ud800"}).encode(),
+                           headers={**_csrf_headers(client), "Content-Type": "application/json"})
+    assert response.status_code == 422
+    assert response.json() == {"ok": False, "error": "The request was not valid."}
+    assert [path.read_bytes() for path in paths] == before
+
+
+@pytest.mark.parametrize("reason", [None, "oversize_primary"])
+def test_init_frame_includes_recovery_reason(storage, snmp_app, monkeypatch, reason):
+    monkeypatch.setenv("SND_PUBLIC_ORIGIN", "https://testserver")
+    if reason:
+        _write(storage / "devices.json", _saved([_device(i, commands=[]) for i in range(MAX_RESTORE_DEVICES + 1)]))
+    start, _ = snmp_app
+    with start() as signed_in:
+        with signed_in.websocket_connect("wss://testserver/ws", headers={"Origin": "https://testserver"}) as ws:
+            message = ws.receive_json()
+            assert message["type"] == "init"
+            assert message["recovery_reason"] == reason
+            assert message["recovery_mode"] is (reason is not None)
+            assert message["devices"] == []
+            assert message["recovery_retry_available"] is False
+
+
+def test_restore_apply_works_from_oversize_recovery(storage, snmp_app, monkeypatch):
+    _write(storage / "devices.json", _saved([_device(i, commands=[]) for i in range(MAX_RESTORE_DEVICES + 1)]))
+    _write(storage / "devices.json.bak", _saved([_device(2)]))
+    start, _ = snmp_app
+    with start() as signed_in:
+        assert runtime_state._recovery_mode is True
+        assert runtime_state._recovery_reason == "oversize_primary"
+        monkeypatch.setattr(main, "_lifespan_started_at", time.monotonic() - 60)
+        assert _restore(signed_in, "apply", _backup()).json() == {"ok": True, "restart": "manual"}
+        assert json.loads((storage / "devices.json").read_bytes()) == _saved([_device()])
+        assert json.loads((storage / "devices.json.bak").read_bytes()) == _saved([_device()])
+
+
 def _check_and_apply_download(client, storage, downloaded, reason=None):
     assert downloaded.status_code == 200
     response = _restore(client, "check", downloaded.content)

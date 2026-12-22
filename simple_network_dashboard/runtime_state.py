@@ -9,5 +9,6 @@ the name is reassigned, so always access these through the module.
 _devices_cache: list = []
 _storage_warning = False
 _recovery_mode = False
+_recovery_reason: str | None = None
 _recovered_notice = False
 _recovery_backup_contents: str | None = None
