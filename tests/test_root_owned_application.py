@@ -225,9 +225,10 @@ source ./install.sh
 APP_DIR="$1/app"
 python3() { [[ "$1" == -I && "$2" == -c ]] || return 99; echo "system probe $4"; }
 dashboard_probe 3001
+dashboard_probe 3001 /
 ''')
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "system probe http://127.0.0.1:3001/login\n"
+    assert result.stdout == "system probe http://127.0.0.1:3001/login\nsystem probe http://127.0.0.1:3001/\n"
 
 
 @pytest.mark.parametrize("failure", ["none", "filesystem", "normalize", "constraints", "verify", "checksum", "chown", "chmod", "publish"])
