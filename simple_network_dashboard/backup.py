@@ -22,8 +22,6 @@ from simple_network_dashboard.config import (
     MAX_HOST_LEN,
     MAX_NAME_LEN,
     MAX_RESTORE_BODY_BYTES,
-    MAX_RESTORE_CONFIG_BYTES,
-    MAX_RESTORE_DEVICES,
     MAX_USERNAME_LEN,
     PRE_RESTORE_DIR,
     RESTORE_MARKER_FILE,
@@ -83,26 +81,12 @@ def _limit_reasons(devices: list) -> list[str]:
     return reasons
 
 
-def _restore_limit_reason(devices: list) -> str | None:
-    if socket_json_size(devices) > MAX_RESTORE_CONFIG_BYTES:
-        return f"its devices and saved commands are over {MAX_RESTORE_CONFIG_BYTES / 1024**2:g} MB"
-    if len(devices) > MAX_RESTORE_DEVICES:
-        return f"it has more than {MAX_RESTORE_DEVICES:,} devices"
-    return None
-
-
-def _normalized_devices(devices: list) -> list:
-    # A whitespace-only command name becomes empty on the first pass and gets
-    # its default name on startup. Measure the stable, restart-normalized list.
-    return [persistence._norm(persistence._norm(device)) for device in devices]
-
-
 def download_warning(data: dict, body_size: int) -> str | None:
     if body_size > MAX_RESTORE_BODY_BYTES:
         return ("This dashboard cannot restore this backup file because it is over "
                 f"{MAX_RESTORE_BODY_BYTES / 1024**2:g} MB. "
                 "Remove saved commands or devices, then download a new backup.")
-    reason = _restore_limit_reason(_normalized_devices(data["devices"]))
+    reason = persistence.restore_limit_reason(persistence.restart_normalized(data["devices"]))
     if reason:
         return (f"This backup cannot be restored by this dashboard because {reason}. "
                 "Remove saved commands or devices, then download a new backup.")
@@ -204,8 +188,8 @@ def validate(body: bytes, device_model) -> dict:
                         raise BackupError(f"Unknown field at device {index}.") from None
                     field = ".".join(str(part) for part in issue["loc"])
                     raise BackupError(f"Invalid device {index} field {field}: {issue['msg']}.") from None
-    normalized = _normalized_devices(devices)
-    reason = _restore_limit_reason(normalized)
+    normalized = persistence.restart_normalized(devices)
+    reason = persistence.restore_limit_reason(normalized)
     if reason:
         raise BackupError(f"This backup is too large to restore: {reason}. "
                           "Remove saved commands or devices from the file and try again.")

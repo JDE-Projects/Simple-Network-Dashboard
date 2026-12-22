@@ -44,9 +44,10 @@ def _near_cap_devices() -> list:
 
 def _over_cap_devices() -> list:
     devices = _near_cap_devices()
-    devices[1]["commands"] += _commands(100)
+    devices[1]["commands"] += _commands(50)
     devices = [persistence._norm(d) for d in devices]
     assert _size(devices) > config.MAX_CONFIG_BYTES
+    assert _size([persistence._norm(persistence._norm(d)) for d in devices]) <= config.MAX_RESTORE_CONFIG_BYTES
     return devices
 
 
@@ -188,6 +189,20 @@ def test_cap_boundary_is_inclusive(monkeypatch) -> None:
     assert main._config_too_large(devices) is False
     devices[0]["commands"][0]["command"] += "x"
     assert main._config_too_large(devices) is True
+
+
+def test_save_refused_when_restart_normalized_over_ceiling(monkeypatch, capsys) -> None:
+    devices = [persistence._norm(d) for d in _make_devices(1)]
+    devices[0]["commands"] = [{"name": "", "command": "x", "sudo": False, "confirm": ""}]
+    devices[0]["commands"][0]["command"] += "x" * (config.MAX_RESTORE_CONFIG_BYTES - _size(devices) - 1)
+    assert _size(devices) < config.MAX_RESTORE_CONFIG_BYTES
+    assert _size([persistence._norm(d) for d in devices]) > config.MAX_RESTORE_CONFIG_BYTES
+    current = copy.deepcopy(devices)
+    current[0]["commands"][0]["command"] += "x" * 100
+    monkeypatch.setattr(runtime_state, "_devices_cache", current)
+
+    assert main._config_too_large(devices) is True
+    assert "SAVE REJECTED" in capsys.readouterr().out
 
 
 def test_size_counts_utf8_non_ascii_text(tmp_path, monkeypatch) -> None:

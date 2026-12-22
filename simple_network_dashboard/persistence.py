@@ -8,8 +8,11 @@ from simple_network_dashboard.config import (
     DATA_DIR,
     DEVICES_FILE,
     MAX_METRICS_PORT,
+    MAX_RESTORE_CONFIG_BYTES,
+    MAX_RESTORE_DEVICES,
     MIN_METRICS_PORT,
     SNMP_DEFAULT_PORT,
+    socket_json_size,
 )
 
 
@@ -91,19 +94,53 @@ def _parse_devices(contents: str) -> list:
     Raises ConfigurationValidationError when the structure is not acceptable.
     """
     devices = _validate_devices(json.loads(contents))
-    return [_norm(d) for d in devices]
+    normalized = [_norm(d) for d in devices]
+    try:
+        json.dumps(normalized, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise _invalid("configuration contains invalid Unicode text") from None
+    return normalized
+
+
+def restore_limit_reason(devices: list) -> str | None:
+    if socket_json_size(devices) > MAX_RESTORE_CONFIG_BYTES:
+        return f"its devices and saved commands are over {MAX_RESTORE_CONFIG_BYTES / 1024**2:g} MB"
+    if len(devices) > MAX_RESTORE_DEVICES:
+        return f"it has more than {MAX_RESTORE_DEVICES:,} devices"
+    return None
+
+
+def restart_normalized(devices: list) -> list:
+    # A whitespace-only command name becomes empty on the first pass and gets
+    # its default name on startup. Measure the stable, restart-normalized list.
+    return [_norm(_norm(device)) for device in devices]
+
+
+def _startup_over_restore_limit(devices: list, source: str) -> bool:
+    normalized = restart_normalized(devices)
+    if restore_limit_reason(normalized) is None:
+        return False
+    runtime_state._recovery_reason = f"oversize_{source}"
+    print(
+        f"WARNING: Saved {source} configuration exceeds the restore ceiling "
+        f"({socket_json_size(normalized)} bytes, {len(normalized)} devices). "
+        "Configuration recovery mode is active; both saved files are kept as they are.",
+        flush=True,
+    )
+    return True
 
 
 def _load_startup_devices() -> tuple[list, bool, bool]:
     """Load the primary once, repairing it from a valid backup when possible.
 
     Returns devices, whether a repair succeeded, and whether failed repair left
-    the process in restart-latched read-only mode.
+    the process in restart-latched read-only mode, or the restore ceiling was exceeded.
     """
     runtime_state._recovery_backup_contents = None
+    runtime_state._recovery_reason = None
     try:
         with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-            return _parse_devices(f.read()), False, False
+            devices = _parse_devices(f.read())
     except Exception as primary_error:
         try:
             with open(f"{DEVICES_FILE}.bak", "r", encoding="utf-8") as f:
@@ -120,6 +157,8 @@ def _load_startup_devices() -> tuple[list, bool, bool]:
                 "configuration changes are disabled to protect the existing files.",
                 flush=True,
             )
+            return [], False, True
+        if _startup_over_restore_limit(devices, "backup"):
             return [], False, True
         try:
             _replace_primary_from_backup(backup_contents)
@@ -141,6 +180,10 @@ def _load_startup_devices() -> tuple[list, bool, bool]:
             flush=True,
         )
         return devices, True, False
+    else:
+        if _startup_over_restore_limit(devices, "primary"):
+            return [], False, True
+        return devices, False, False
 
 
 def _configuration_failure_reason(error: Exception) -> str:

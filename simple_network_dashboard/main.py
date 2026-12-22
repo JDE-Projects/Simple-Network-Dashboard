@@ -27,7 +27,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.background import BackgroundTask
 
 from simple_network_dashboard import APP_VERSION, backup, debug_log, persistence, runtime_state, snmp_credentials, snmp_poller
@@ -222,6 +222,7 @@ async def lifespan(app: FastAPI):
     if _restore_recovery_failed:
         runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = [], False, True
         runtime_state._recovery_backup_contents = None
+        runtime_state._recovery_reason = None
     else:
         runtime_state._devices_cache, runtime_state._recovered_notice, runtime_state._recovery_mode = persistence._load_startup_devices()
     _snmp_store = snmp_credentials.CredentialStore.load()
@@ -723,6 +724,7 @@ async def ws_endpoint(ws: WebSocket):
             "update": {"latest": updates.latest} if updates is not None and updates.latest is not None else None,
             "storage_warning": runtime_state._storage_warning,
             "recovery_mode": runtime_state._recovery_mode,
+            "recovery_reason": runtime_state._recovery_reason,
             "restore_recovery_failed": _restore_recovery_failed,
             "recovery_retry_available": runtime_state._recovery_backup_contents is not None,
             "recovered_notice": runtime_state._recovered_notice,
@@ -794,6 +796,15 @@ async def ws_endpoint(ws: WebSocket):
 # Device CRUD
 # ---------------------------------------------------------------------------
 
+def _validate_unicode_text(value):
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Invalid Unicode text") from None
+    return value
+
+
 class CommandItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -801,6 +812,8 @@ class CommandItem(BaseModel):
     command: Annotated[str, Field(max_length=MAX_COMMAND_LEN)]
     sudo:    bool = False
     confirm: Annotated[str, Field(max_length=MAX_CONFIRM_LEN)] = ""
+
+    _valid_text = field_validator("name", "command", "confirm", mode="before")(_validate_unicode_text)
 
 
 class SnmpSettingsIn(BaseModel):
@@ -832,6 +845,8 @@ class DeviceIn(BaseModel):
     node_exporter: Annotated[bool, Field(strict=True)] = True
     snmp: SnmpSettingsIn = Field(default_factory=SnmpSettingsIn)
     snmp_login: SnmpLoginIn | None = Field(default=None, repr=False)
+
+    _valid_text = field_validator("id", "name", "host", "username", mode="before")(_validate_unicode_text)
 
 
 @app.get("/api/backup")
@@ -969,11 +984,17 @@ _CONFIG_SIZE_ERROR = ("This change would make the saved configuration larger tha
 
 
 def _config_too_large(devices: list) -> bool:
-    """True when a save would grow the configuration past MAX_CONFIG_BYTES.
+    """True when a save exceeds the restore ceiling or the normal size cap.
 
-    A save that is smaller than the current configuration is always allowed,
-    so a configuration that is already over the cap can be trimmed back down.
+    Shrinking a configuration over MAX_CONFIG_BYTES is allowed within the
+    restore ceiling, so it can be trimmed back down.
     """
+    reason = persistence.restore_limit_reason(persistence.restart_normalized(devices))
+    if reason is not None:
+        msg = f"SAVE REJECTED: configuration exceeds the restore ceiling because {reason}."
+        debug_log._debug_write(msg)
+        print(msg, flush=True)
+        return True
     new_size = socket_json_size(devices)
     if new_size <= MAX_CONFIG_BYTES:
         return False

@@ -11,7 +11,7 @@ import shutil
 import stat
 import subprocess
 
-from simple_network_dashboard import debug_log, host_keys, main, persistence, runtime_state
+from simple_network_dashboard import config, debug_log, host_keys, main, persistence, runtime_state
 import pytest
 
 
@@ -1418,6 +1418,111 @@ def test_legacy_bare_list_loads_as_normal_primary(monkeypatch, tmp_path) -> None
     assert recovered is False
     assert read_only is False
     assert not backup_file.exists()
+
+
+def _ceiling_payload(extra_bytes=0) -> bytes:
+    device = _dev(commands=[{"name": " ", "command": "x" * 24}])
+    normalized = persistence._norm(persistence._norm(device))
+    target = config.MAX_RESTORE_CONFIG_BYTES + extra_bytes
+    device["commands"][0]["command"] += "x" * (target - config.socket_json_size([normalized]))
+    assert config.socket_json_size([persistence._norm(persistence._norm(device))]) == target
+    return _wrap(device).encode("utf-8")
+
+
+def test_startup_oversize_primary_enters_recovery(monkeypatch, tmp_path, capsys) -> None:
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    primary = _ceiling_payload(1)
+    backup = _devices_json("backup").encode("utf-8")
+    devices_file.write_bytes(primary)
+    backup_file.write_bytes(backup)
+
+    assert persistence._load_startup_devices() == ([], False, True)
+    assert runtime_state._recovery_reason == "oversize_primary"
+    assert runtime_state._recovery_backup_contents is None
+    assert devices_file.read_bytes() == primary
+    assert backup_file.read_bytes() == backup
+    warning = capsys.readouterr().out
+    assert "WARNING" in warning
+    assert str(config.MAX_RESTORE_CONFIG_BYTES + 1) in warning
+    assert "1 devices" in warning or "1 device" in warning
+    assert "x" * 24 not in warning
+
+
+def test_startup_at_ceiling_loads_normally(monkeypatch, tmp_path) -> None:
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    primary = _ceiling_payload()
+    devices_file.write_bytes(primary)
+
+    devices, recovered, recovery = persistence._load_startup_devices()
+
+    assert len(devices) == 1
+    assert config.socket_json_size([persistence._norm(d) for d in devices]) == config.MAX_RESTORE_CONFIG_BYTES
+    assert (recovered, recovery) == (False, False)
+    assert runtime_state._recovery_reason is None
+    assert devices_file.read_bytes() == primary
+    assert not backup_file.exists()
+
+
+def test_startup_too_many_devices_enters_recovery(monkeypatch, tmp_path) -> None:
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    primary = _devices_json(*(str(i) for i in range(config.MAX_RESTORE_DEVICES + 1))).encode("utf-8")
+    devices_file.write_bytes(primary)
+
+    assert persistence._load_startup_devices() == ([], False, True)
+    assert runtime_state._recovery_reason == "oversize_primary"
+    assert runtime_state._recovery_backup_contents is None
+    assert devices_file.read_bytes() == primary
+    assert not backup_file.exists()
+
+
+def test_startup_oversize_backup_not_repaired(monkeypatch, tmp_path) -> None:
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    primary = b"invalid JSON"
+    backup = _ceiling_payload(1)
+    devices_file.write_bytes(primary)
+    backup_file.write_bytes(backup)
+
+    assert persistence._load_startup_devices() == ([], False, True)
+    assert runtime_state._recovery_reason == "oversize_backup"
+    assert runtime_state._recovery_backup_contents is None
+    assert devices_file.read_bytes() == primary
+    assert backup_file.read_bytes() == backup
+
+
+def test_startup_lone_surrogate_falls_back_to_backup(monkeypatch, tmp_path) -> None:
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    primary = _wrap(_dev(name="\ud800"))
+    backup = _devices_json("backup").encode("utf-8")
+    devices_file.write_text(primary, encoding="utf-8")
+    backup_file.write_bytes(backup)
+
+    with pytest.raises(persistence.ConfigurationValidationError, match="configuration contains invalid Unicode text"):
+        persistence._parse_devices(primary)
+    assert persistence._load_startup_devices() == ([_normalized("backup")], True, False)
+    assert runtime_state._recovery_reason is None
+    assert devices_file.read_bytes() == backup_file.read_bytes() == backup
+
+
+def test_startup_lone_surrogate_in_ignored_field_loads(monkeypatch, tmp_path) -> None:
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    primary = _wrap(_dev(ignored="\ud800"))
+    devices_file.write_text(primary, encoding="utf-8")
+
+    assert persistence._load_startup_devices() == ([_normalized("a")], False, False)
+    assert runtime_state._recovery_reason is None
+    assert devices_file.read_text(encoding="utf-8") == primary
+    assert not backup_file.exists()
+
+
+def test_next_startup_clears_reason(monkeypatch, tmp_path) -> None:
+    devices_file, _ = _storage(monkeypatch, tmp_path)
+    devices_file.write_bytes(_ceiling_payload(1))
+    assert persistence._load_startup_devices() == ([], False, True)
+    assert runtime_state._recovery_reason == "oversize_primary"
+
+    devices_file.write_text(_devices_json("fixed"), encoding="utf-8")
+    assert persistence._load_startup_devices() == ([_normalized("fixed")], False, False)
+    assert runtime_state._recovery_reason is None
 
 
 def test_optional_fields_take_defaults_and_blank_commands_are_dropped() -> None:
