@@ -2048,6 +2048,7 @@ wait_for_dashboard_ready() {
 restore_saved_caddy_state() (
     local record="$1" saved_path current_hash saved_hash published_hash caddyfile app_config validation_caddyfile validate_output
     local restore_caddyfile=false edited_caddyfile=false
+    local import_counts import_count managed_import_count import_comment_line=""
 
     if ! inspect_caddy_state; then
         echo "Error: could not inspect Caddy for rollback recovery."
@@ -2097,16 +2098,38 @@ restore_saved_caddy_state() (
         echo "Next step: restore the saved proxy file and run the installer again."
         return 1
     fi
+    if [ -f "$record/app-config-absent" ] && [ "$edited_caddyfile" = true ]; then
+        import_counts=$(count_caddy_imports "$caddyfile") || return 1
+        read -r import_count managed_import_count <<< "$import_counts"
+        if [ "$import_count" -ne 0 ]; then
+            if [ "$import_count" -ne 1 ] || [ "$managed_import_count" -ne 1 ]; then
+                echo "Error: Caddyfile contains an unowned or duplicate dashboard import."
+                echo "Next step: delete the line '$CADDY_IMPORT_LINE' and run the installer again."
+                return 1
+            fi
+            import_comment_line=$(awk -v comment="$CADDY_IMPORT_COMMENT" -v import_line="$CADDY_IMPORT_LINE" '
+                previous == comment && $0 == import_line { print NR - 1; exit }
+                { previous=$0 }
+            ' "$caddyfile") || return 1
+        fi
+    fi
 
     # Keep relative imports based in the live Caddyfile's directory. Validate
-    # with the saved dashboard snippet before changing either published file.
+    # the stripped Caddyfile or use the saved dashboard snippet before publishing.
     if ! validation_caddyfile=$(mktemp "$(dirname "$CADDY_CONFIG_PATH")/.simple-network-dashboard-validation.XXXXXX"); then
         echo "Error: could not create a Caddy recovery validation file."
         echo "Next step: check disk space and permissions in $(dirname "$CADDY_CONFIG_PATH"), then run the installer again."
         return 1
     fi
     trap 'rm -f -- "$validation_caddyfile"' EXIT
-    if ! sed "s|^import ${CADDY_APP_CONFIG}$|import ${app_config}|" "$caddyfile" > "$validation_caddyfile"; then
+    if [ -n "$import_comment_line" ]; then
+        # Delete just the managed pair, preserving the rest of the edited file.
+        if ! sed -b "${import_comment_line},$((import_comment_line + 1))d" "$caddyfile" > "$validation_caddyfile"; then
+            echo "Error: could not prepare the edited Caddyfile for validation."
+            echo "Next step: check the Caddyfile and run the installer again."
+            return 1
+        fi
+    elif ! sed "s|^import ${CADDY_APP_CONFIG}$|import ${app_config}|" "$caddyfile" > "$validation_caddyfile"; then
         echo "Error: could not prepare the saved Caddy configuration for validation."
         echo "Next step: check the Caddy rollback files and run the installer again."
         return 1
@@ -2118,6 +2141,14 @@ restore_saved_caddy_state() (
         return 1
     fi
     if [ -f "$record/app-config-absent" ]; then
+        if [ -n "$import_comment_line" ] && ! publish_caddyfile "$validation_caddyfile"; then
+            echo "Error: could not remove the dashboard import from $CADDY_CONFIG_PATH."
+            echo "Next step: check disk space and Caddyfile permissions, then run the installer again."
+            return 1
+        fi
+        if [ -n "$import_comment_line" ]; then
+            echo "Note: the dashboard import line was removed from $CADDY_CONFIG_PATH because the restored version does not use Caddy."
+        fi
         if ! rm -f -- "$CADDY_APP_CONFIG"; then
             echo "Error: could not remove $CADDY_APP_CONFIG."
             echo "Next step: check its directory permissions and run the installer again."
@@ -2139,7 +2170,11 @@ restore_saved_caddy_state() (
         return 1
     fi
     if [ "$edited_caddyfile" = true ]; then
-        echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The dashboard proxy is restored and the dashboard still works."
+        if [ -f "$record/app-config-absent" ]; then
+            echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The restored version does not use Caddy."
+        else
+            echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The dashboard proxy is restored and the dashboard still works."
+        fi
         echo "If Caddy's HTTP-to-HTTPS redirect setting needs changing, check the dashboard's auto_https disable_redirects block by hand."
     fi
 )
