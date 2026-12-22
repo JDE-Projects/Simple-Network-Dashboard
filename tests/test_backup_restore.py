@@ -909,13 +909,62 @@ def test_unconfirmed_marker_removal_blocks_writes(client, storage, monkeypatch, 
     assert response.status_code == 500
     assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
     assert not marker.exists()
-    assert {path: path.read_bytes() for path in original_files} == original_files
+    if during_rollback:
+        assert {path: path.read_bytes() for path in original_files} == original_files
+    else:
+        # With no marker on disk a rollback could leave mixed files, so the
+        # fully restored files stay in place.
+        restored = _saved([_device()])
+        assert json.loads((storage / "devices.json").read_bytes()) == restored
+        assert json.loads((storage / "devices.json.bak").read_bytes()) == restored
+        assert json.loads((storage / "settings.json").read_bytes()) == {"auto_update_check": False}
+    after = {path: path.read_bytes() for path in original_files}
     response = post_device(client)
     assert response.status_code == 503
     assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
     assert _restore(client, "apply", _backup()).status_code == 409
     # A restart finds no marker, so startup recovery passes and saves resume.
     assert backup.recover_interrupted() is True
+    assert {path: path.read_bytes() for path in original_files} == after
+
+
+def test_unconfirmed_marker_removal_then_failed_rollback_recovers(client, storage, monkeypatch, original_files):
+    """Marker removal unconfirmed, its write-back fails, then a rollback write fails."""
+    marker = storage / "restore-in-progress"
+    actual_fsync = persistence._fsync_data_directory
+    actual_write = persistence._write_private_payload
+    state = {"marker_seen": False, "fsync_failed": False, "write_back_failed": False}
+
+    def fail_fsync(*args, **kwargs):
+        if marker.exists():
+            state["marker_seen"] = True
+        elif state["marker_seen"] and not state["fsync_failed"]:
+            state["fsync_failed"] = True
+            raise OSError("test fsync failure")
+        return actual_fsync(*args, **kwargs)
+
+    def fail_writes(path, contents, *args, **kwargs):
+        if path == str(marker) and state["fsync_failed"] and not state["write_back_failed"]:
+            state["write_back_failed"] = True
+            raise OSError("test write-back failure")
+        if path == backup.DEVICES_FILE and isinstance(contents, bytes):
+            raise OSError("test rollback write failure")
+        return actual_write(path, contents, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "_fsync_data_directory", fail_fsync)
+        patch.setattr(persistence, "_write_private_payload", fail_writes)
+        response = _restore(client, "apply", _backup())
+    assert state["write_back_failed"]
+    assert response.status_code == 500
+    assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+    # The rollback stopped part way, so the marker must be back on disk.
+    assert json.loads(marker.read_bytes())["stage"] == "ready"
+    assert {path: path.read_bytes() for path in original_files} != original_files
+    assert post_device(client).status_code == 503
+    assert backup.recover_interrupted() is True
+    assert {path: path.read_bytes() for path in original_files} == original_files
+    assert not marker.exists()
 
 
 def _logout_and_login(client):

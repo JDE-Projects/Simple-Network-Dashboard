@@ -328,6 +328,20 @@ def apply(data: dict, store) -> str:
         _log(f"RESTORE FAILED: {type(error).__name__}")
         try:
             if live_writes_started:
+                if not Path(RESTORE_MARKER_FILE).exists():
+                    # The marker's removal was not confirmed and its write-back
+                    # failed. Rolling back without a marker could leave a mix
+                    # of restored and previous files that startup recovery
+                    # cannot see, so put the marker back first. If that fails,
+                    # leave the fully restored files in place: either they
+                    # stay, or the old marker reappears and startup recovery
+                    # puts every previous file back.
+                    try:
+                        _marker("ready", missing, originals[Path(SNMP_CREDENTIALS_FILE).name])
+                    except Exception as marker_error:  # noqa: BLE001 - no marker means no rollback
+                        _log(f"RESTORE MARKER REWRITE FAILED: {type(marker_error).__name__}, "
+                             "restored data left in place")
+                        return BLOCKED
                 _restore_originals(originals)
             elif originals is not None:
                 _verify_originals(originals)
