@@ -18,6 +18,108 @@ def run_shell(tmp_path, body):
     )
 
 
+_CADDY_SAVE_SETUP = r'''
+source ./install.sh
+APP_DIR="$1/app"
+record="$APP_DIR.rollback/caddy"
+mkdir "$APP_DIR.rollback"
+CADDY_CONFIG_PATH="$1/Caddyfile"
+CADDY_APP_CONFIG="$1/dashboard.caddy"
+CADDY_IMPORT_LINE="import $CADDY_APP_CONFIG"
+CADDY_BINARY=caddy
+HTTPS_HOST=dashboard.lan
+HTTPS_PORT=9443
+PORT=3007
+printf ':80 { respond "shared" }\n' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$1/original-caddy"
+stat() { echo 0:0:644; }
+chown() { [ "$1" = root:root ]; }
+mkdir() {
+    [ "$1 $2" = '-p --' ] || return 98
+    command mkdir -p -- "$3"
+}
+chmod() { [ "$1 $2 $3" = "0700 -- $record" ]; }
+caddy() { :; }
+systemctl() { :; }
+sync() { :; }
+ROLLBACK_ACTIVE=true
+'''
+
+
+@pytest.mark.parametrize("had_app", [True, False])
+def test_update_saves_caddy_state_before_publishing(tmp_path, had_app):
+    result = run_shell(tmp_path, _CADDY_SAVE_SETUP + f"\nhad_app={str(had_app).lower()}\n" + r'''
+if [ "$had_app" = true ]; then
+    printf '%s\nreverse_proxy 127.0.0.1:3000\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+    cp "$CADDY_APP_CONFIG" "$1/original-app"
+fi
+install() {
+    [ -f "$record/saved" ] || return 98
+    cmp "$record/Caddyfile" "$CADDY_CONFIG_PATH" || return 98
+    if [ "$had_app" = true ]; then
+        cmp "$record/app-config" "$CADDY_APP_CONFIG" || return 98
+        [ ! -e "$record/app-config-absent" ] || return 98
+    else
+        [ -f "$record/app-config-absent" ] || return 98
+        [ ! -e "$record/app-config" ] || return 98
+    fi
+    command install "$@"
+}
+write_caddy_proxy_config
+cmp "$record/Caddyfile" "$1/original-caddy"
+[ "$(cat "$record/config-path")" = "$CADDY_CONFIG_PATH" ]
+for entry in caddyfile app-config; do
+    if [ "$entry" = caddyfile ]; then path="$CADDY_CONFIG_PATH"; else path="$CADDY_APP_CONFIG"; fi
+    read -r digest rest < "$record/published-$entry.sha256"
+    actual=$(sha256sum "$path")
+    [ "$digest" = "${actual%% *}" ]
+done
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("failed_sync", [1, 2])
+def test_caddy_state_save_failure_publishes_nothing(tmp_path, failed_sync):
+    result = run_shell(tmp_path, _CADDY_SAVE_SETUP + f"\nfailed_sync={failed_sync}\n" + r'''
+printf '%s\nold proxy\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
+cp "$CADDY_APP_CONFIG" "$1/original-app"
+sync_count=0
+sync() { sync_count=$((sync_count + 1)); [ "$sync_count" -ne "$failed_sync" ]; }
+if write_caddy_proxy_config; then exit 10; fi
+cmp "$CADDY_CONFIG_PATH" "$1/original-caddy"
+cmp "$CADDY_APP_CONFIG" "$1/original-app"
+[ ! -e "$record/saved" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Next step:" in result.stdout
+
+
+def test_fresh_install_saves_no_caddy_state(tmp_path):
+    result = run_shell(tmp_path, _CADDY_SAVE_SETUP + r'''
+ROLLBACK_ACTIVE=false
+write_caddy_proxy_config
+[ ! -e "$record" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_second_caddy_save_replaces_previous_record(tmp_path):
+    result = run_shell(tmp_path, _CADDY_SAVE_SETUP + r'''
+write_caddy_proxy_config
+[ -f "$record/app-config-absent" ]
+cp "$CADDY_CONFIG_PATH" "$1/first-caddy"
+cp "$CADDY_APP_CONFIG" "$1/first-app"
+PORT=3008
+write_caddy_proxy_config
+[ -f "$record/saved" ]
+[ ! -e "$record/app-config-absent" ]
+cmp "$record/Caddyfile" "$1/first-caddy"
+cmp "$record/app-config" "$1/first-app"
+grep -q '127.0.0.1:3008' "$CADDY_APP_CONFIG"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("member", [False, True])
 def test_main_creates_root_owned_directories_without_adding_group_member(tmp_path, member):
     result = run_shell(tmp_path, r'''

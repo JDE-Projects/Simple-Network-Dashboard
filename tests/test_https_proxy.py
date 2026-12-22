@@ -328,6 +328,57 @@ configure_ufw_https
     assert result.stdout == ""
 
 
+_FIREWALL_SAVE_SETUP = r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+APP_DIR="$tmp/app"
+mkdir "$APP_DIR.rollback"
+record="$APP_DIR.rollback/ufw"
+ROLLBACK_ACTIVE=true
+HTTPS_PORT=9443
+write_caddy_proxy_config() { :; }
+export_caddy_root_certificate() { :; }
+sync() { :; }
+mkdir() {
+    [ "$1 $2" = '-p --' ] || return 98
+    command mkdir -p -- "$3"
+}
+chmod() { [ "$1 $2" = "0700 --" ] || return 97; }
+ufw() {
+    case "$1:${2:-}" in
+        status:numbered)
+            printf '[ 1] 8443/tcp ALLOW IN Anywhere # %s\n' "$UFW_COMMENT" ;;
+        status:) printf 'Status: %s\n' "$state" ;;
+        allow:9443/tcp)
+            [ -f "$record/saved" ] && [ "$(cat "$record/ports")" = 8443/tcp ] || return 99
+            echo allowed ;;
+        --force:delete) echo deleted ;;
+        *) return 98 ;;
+    esac
+}
+'''
+
+
+def test_update_saves_firewall_ports_before_changing_rules() -> None:
+    result = _run_install(_FIREWALL_SAVE_SETUP + r'''
+state=active
+publish_dashboard_endpoint
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "allowed" in result.stdout
+    assert "deleted" in result.stdout
+
+
+def test_firewall_save_skipped_when_ufw_inactive() -> None:
+    result = _run_install(_FIREWALL_SAVE_SETUP + r'''
+state=inactive
+publish_dashboard_endpoint
+[ ! -e "$record" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == ""
+
+
 def test_ufw_allow_failure_preserves_old_rules_and_caddy_is_rolled_back() -> None:
     result = _run_install(
         r'''
