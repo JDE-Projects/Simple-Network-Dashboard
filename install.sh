@@ -735,7 +735,7 @@ save_caddy_rollback_state() {
     local staged_caddyfile="$5" staged_app_config="$6"
 
     # Invalidate an earlier record before replacing any of its contents.
-    mkdir -p -m 0700 -- "$record" && chown root:root -- "$record" \
+    mkdir -p -- "$record" && chown root:root -- "$record" \
         && chmod 0700 -- "$record" || return 1
     if [ -f "$record/saved" ]; then
         rm -f -- "$record/saved" && sync || return 1
@@ -2489,7 +2489,7 @@ update_application() {
 
 save_ufw_rollback_state() {
     local record="$1"
-    mkdir -p -m 0700 -- "$record" || return 1
+    mkdir -p -- "$record" && chmod 0700 -- "$record" || return 1
     if [ -f "$record/saved" ]; then
         rm -f -- "$record/saved" && sync || return 1
     fi

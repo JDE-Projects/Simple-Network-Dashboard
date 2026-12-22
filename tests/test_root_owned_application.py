@@ -35,8 +35,8 @@ cp "$CADDY_CONFIG_PATH" "$1/original-caddy"
 stat() { echo 0:0:644; }
 chown() { [ "$1" = root:root ]; }
 mkdir() {
-    [ "$1 $2 $3 $4" = '-p -m 0700 --' ] || return 98
-    command mkdir -p -- "$5"
+    [ "$1 $2" = '-p --' ] || return 98
+    command mkdir -p -- "$3"
 }
 chmod() { [ "$1 $2 $3" = "0700 -- $record" ]; }
 caddy() { :; }

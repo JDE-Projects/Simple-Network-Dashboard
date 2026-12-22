@@ -340,9 +340,10 @@ write_caddy_proxy_config() { :; }
 export_caddy_root_certificate() { :; }
 sync() { :; }
 mkdir() {
-    [ "$1 $2 $3 $4" = '-p -m 0700 --' ] || return 98
-    command mkdir -p -- "$5"
+    [ "$1 $2" = '-p --' ] || return 98
+    command mkdir -p -- "$3"
 }
+chmod() { [ "$1 $2" = "0700 --" ] || return 97; }
 ufw() {
     case "$1:${2:-}" in
         status:numbered)
