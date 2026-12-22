@@ -25,6 +25,7 @@ PUBLIC_ORIGIN=""
 CADDY_APP_CONFIG="/etc/caddy/simple-network-dashboard.caddy"
 CADDY_IMPORT_LINE="import ${CADDY_APP_CONFIG}"
 UFW_COMMENT="Simple Network Dashboard HTTPS"
+UFW_DEFAULTS_FILE=/etc/default/ufw
 CADDY_APP_MARKER="# Simple Network Dashboard managed proxy v1"
 CADDY_IMPORT_COMMENT="# Simple Network Dashboard managed Caddy import"
 CADDY_GLOBAL_MARKER="# Simple Network Dashboard managed global options v1"
@@ -973,10 +974,9 @@ configure_ufw_https() {
     fi
 }
 
-# Ports (such as 8443/tcp) of the existing dashboard firewall rules, one per
-# line. The IPv4 and IPv6 lines of one rule give the same port once. Returns 1
-# when the rules cannot be read, which is different from there being none.
-dashboard_ufw_ports() {
+# Existing dashboard firewall rules, one port and address family per line.
+# Returns 1 when the rules cannot be read, which is different from there being none.
+dashboard_ufw_rules() {
     local numbered
     numbered=$(ufw status numbered 2>/dev/null) || return 1
     awk -v comment="$UFW_COMMENT" '
@@ -984,19 +984,18 @@ dashboard_ufw_ports() {
             line=$0
             sub(/^[[:space:]]*\[[^]]*\][[:space:]]*/, "", line)
             split(line, fields, /[[:space:]]+/)
-            if (fields[1] != "") print fields[1]
+            if (fields[1] != "") print fields[1] (fields[2] == "(v6)" ? " (v6)" : "")
         }
     ' <<< "$numbered" | sort -u
 }
 
-# Numbers of dashboard firewall rules whose port is not in the list given as
-# the argument (one port per line, none containing spaces), highest number first.
+# Numbers of dashboard firewall rules outside the recorded list, highest first.
+# Legacy snapshots match by port alone.
 dashboard_ufw_rule_numbers_outside() {
-    local keep numbered
-    keep=$(tr '\n' ' ' <<< "$1")
+    local numbered
     numbered=$(ufw status numbered 2>/dev/null) || return 1
-    awk -v comment="$UFW_COMMENT" -v keep="$keep" '
-        BEGIN { n = split(keep, kept, " "); for (i = 1; i <= n; i++) if (kept[i] != "") allowed[kept[i]] = 1 }
+    awk -v comment="$UFW_COMMENT" -v keep="$1" -v legacy="$UFW_SNAPSHOT_LEGACY" '
+        BEGIN { n = split(keep, kept, "\n"); for (i = 1; i <= n; i++) if (kept[i] != "") allowed[kept[i]] = 1 }
         $0 ~ ("# " comment "[[:space:]]*$") {
             line=$0
             sub(/^[[:space:]]*\[/, "", line)
@@ -1005,22 +1004,25 @@ dashboard_ufw_rule_numbers_outside() {
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", number)
             sub(/^[^]]*\][[:space:]]*/, "", line)
             split(line, fields, /[[:space:]]+/)
-            if (!(fields[1] in allowed)) print number
+            entry=fields[1] (legacy != "true" && fields[2] == "(v6)" ? " (v6)" : "")
+            if (!(entry in allowed)) print number
         }
     ' <<< "$numbered" | sort -rn
 }
 
 UFW_SNAPSHOT_TAKEN=false
-UFW_SNAPSHOT_PORTS=""
+UFW_SNAPSHOT_RULES=""
+UFW_SNAPSHOT_LEGACY=false
 
-# Records the dashboard firewall ports as they are before configure_ufw_https
+# Records the dashboard firewall rules as they are before configure_ufw_https
 # changes anything. Nothing is recorded when ufw is absent or inactive, since
 # configure_ufw_https changes nothing then. Returns 1 when the rules cannot be
 # read, so the firewall is left alone rather than undone to a wrong record.
-snapshot_dashboard_ufw_ports() {
+snapshot_dashboard_ufw_rules() {
     local status
     UFW_SNAPSHOT_TAKEN=false
-    UFW_SNAPSHOT_PORTS=""
+    UFW_SNAPSHOT_RULES=""
+    UFW_SNAPSHOT_LEGACY=false
     if ! command -v ufw &>/dev/null; then
         return 0
     fi
@@ -1031,39 +1033,92 @@ snapshot_dashboard_ufw_ports() {
     if ! grep -q '^Status: active' <<< "$status"; then
         return 0
     fi
-    if ! UFW_SNAPSHOT_PORTS=$(dashboard_ufw_ports); then
-        UFW_SNAPSHOT_PORTS=""
+    if ! UFW_SNAPSHOT_RULES=$(dashboard_ufw_rules); then
+        UFW_SNAPSHOT_RULES=""
         echo "Error: could not read the existing firewall rules, so the firewall was not changed."
         return 1
     fi
     UFW_SNAPSHOT_TAKEN=true
 }
 
-# Puts the dashboard firewall rules back to the recorded ports: missing ones
-# are added again, then rules for other ports are deleted. Returns 1 if any
-# step fails, after trying the rest.
+# Restores missing dashboard rules by port, removes unrecorded rule lines, and
+# verifies both address families for family-specific snapshots. Legacy snapshots
+# restore by port alone. Returns 1 if any step fails, after trying the rest.
 undo_dashboard_ufw_change() {
-    local status=0 current port rule_numbers
+    local status=0 current entry port rule_numbers missing_ports missing extra family
+    local defaults_file="${UFW_DEFAULTS_FILE:-/etc/default/ufw}" ipv6_off=false
     if [ "$UFW_SNAPSHOT_TAKEN" != true ]; then
         return 0
     fi
-    current=$(dashboard_ufw_ports) || current=""
+    if ! current=$(dashboard_ufw_rules); then
+        echo "Error: could not read the firewall rules, so the firewall was not changed."
+        return 1
+    fi
+    if [ "$UFW_SNAPSHOT_LEGACY" = true ]; then
+        current=$(sort -u <<< "${current// (v6)/}")
+    fi
+    missing_ports=$(
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            if ! grep -qxF -- "$entry" <<< "$current"; then
+                printf '%s\n' "${entry%% *}"
+            fi
+        done <<< "$UFW_SNAPSHOT_RULES" | sort -u
+    )
     while IFS= read -r port; do
         [ -n "$port" ] || continue
-        if ! grep -qxF -- "$port" <<< "$current"; then
-            if ! ufw allow "$port" comment "$UFW_COMMENT"; then
-                echo "Error: could not restore the firewall rule for $port."
-                status=1
-            fi
+        if ! ufw allow "$port" comment "$UFW_COMMENT"; then
+            echo "Error: could not restore the firewall rule for $port."
+            status=1
         fi
-    done <<< "$UFW_SNAPSHOT_PORTS"
-    if ! rule_numbers=$(dashboard_ufw_rule_numbers_outside "$UFW_SNAPSHOT_PORTS"); then
+    done <<< "$missing_ports"
+    if ! rule_numbers=$(dashboard_ufw_rule_numbers_outside "$UFW_SNAPSHOT_RULES"); then
         echo "Error: could not read the firewall rules to remove the ones added by the update."
         status=1
     elif ! delete_dashboard_ufw_rule_numbers "$rule_numbers"; then
         echo "Error: could not remove the dashboard firewall rules added by the update."
         status=1
     fi
+    if [ "$UFW_SNAPSHOT_LEGACY" = true ]; then
+        return "$status"
+    fi
+    if ! current=$(dashboard_ufw_rules); then
+        echo "Error: could not read the firewall rules to verify the restored dashboard rules."
+        return 1
+    fi
+    if ! missing=$(comm -23 <(printf '%s\n' "$UFW_SNAPSHOT_RULES" | sort -u) <(printf '%s\n' "$current")) \
+        || ! extra=$(comm -13 <(printf '%s\n' "$UFW_SNAPSHOT_RULES" | sort -u) <(printf '%s\n' "$current")); then
+        echo "Error: could not compare the firewall rules to verify the restored dashboard rules."
+        return 1
+    fi
+    if [ -n "$missing" ] && ! grep -qv ' (v6)$' <<< "$missing" \
+        && grep -Eq "^IPV6=(no|'no'|\"no\")[[:space:]]*$" "$defaults_file" 2>/dev/null; then
+        ipv6_off=true
+    fi
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        port="${entry%% *}"
+        family=IPv4
+        if [[ "$entry" == *" (v6)" ]]; then
+            family=IPv6
+        fi
+        if [ "$ipv6_off" = true ]; then
+            echo "Note: IPv6 is turned off in $defaults_file, so the IPv6 firewall rule for $port was not restored."
+        else
+            echo "Error: the firewall rule for $port ($family) is still missing."
+            status=1
+        fi
+    done <<< "$missing"
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        port="${entry%% *}"
+        family=IPv4
+        if [[ "$entry" == *" (v6)" ]]; then
+            family=IPv6
+        fi
+        echo "Error: the firewall rule for $port ($family) is still open."
+        status=1
+    done <<< "$extra"
     return "$status"
 }
 
@@ -2192,19 +2247,41 @@ restore_saved_caddy_state() (
 
 restore_saved_ufw_state() {
     local record="$1" port status
-    if ! UFW_SNAPSHOT_PORTS=$(cat "$record/ports"); then
-        echo "Error: could not read $record/ports."
-        echo "Next step: restore the saved firewall port record and run the installer again."
-        return 1
-    fi
-    # An empty file is a valid snapshot with no dashboard rules.
-    while IFS= read -r port || [ -n "$port" ]; do
-        if [[ ! "$port" =~ ^[0-9]+/tcp$ ]]; then
-            echo "Error: malformed firewall rule in $record/ports: '$port'."
-            echo "Next step: correct the saved record to contain one TCP port per line (for example, 8443/tcp), then run the installer again."
+    if [ -e "$record/rules" ]; then
+        UFW_SNAPSHOT_LEGACY=false
+        if ! UFW_SNAPSHOT_RULES=$(cat "$record/rules"); then
+            echo "Error: could not read $record/rules."
+            echo "Next step: restore the saved firewall rule record and run the installer again."
             return 1
         fi
-    done < "$record/ports"
+        # An empty file is a valid snapshot with no dashboard rules.
+        while IFS= read -r port || [ -n "$port" ]; do
+            if [[ ! "$port" =~ ^[0-9]+/tcp(\ \(v6\))?$ ]]; then
+                echo "Error: malformed firewall rule in $record/rules: '$port'."
+                echo "Next step: correct the saved record to contain one TCP rule per line (for example, 8443/tcp or 8443/tcp (v6)), then run the installer again."
+                return 1
+            fi
+        done < "$record/rules"
+    elif [ -e "$record/ports" ]; then
+        UFW_SNAPSHOT_LEGACY=true
+        if ! UFW_SNAPSHOT_RULES=$(cat "$record/ports"); then
+            echo "Error: could not read $record/ports."
+            echo "Next step: restore the saved firewall port record and run the installer again."
+            return 1
+        fi
+        # An empty file is a valid snapshot with no dashboard rules.
+        while IFS= read -r port || [ -n "$port" ]; do
+            if [[ ! "$port" =~ ^[0-9]+/tcp$ ]]; then
+                echo "Error: malformed firewall rule in $record/ports: '$port'."
+                echo "Next step: correct the saved record to contain one TCP port per line (for example, 8443/tcp), then run the installer again."
+                return 1
+            fi
+        done < "$record/ports"
+    else
+        echo "Error: neither $record/rules nor $record/ports exists."
+        echo "Next step: restore the saved firewall rule record and run the installer again."
+        return 1
+    fi
     if ! command -v ufw &>/dev/null; then
         echo "Note: ufw is missing, so firewall rollback was skipped."
         return 0
@@ -2539,10 +2616,10 @@ save_ufw_rollback_state() {
     if [ -f "$record/saved" ]; then
         rm -f -- "$record/saved" && sync || return 1
     fi
-    if [ -n "$UFW_SNAPSHOT_PORTS" ]; then
-        printf '%s\n' "$UFW_SNAPSHOT_PORTS" > "$record/ports" || return 1
+    if [ -n "$UFW_SNAPSHOT_RULES" ]; then
+        printf '%s\n' "$UFW_SNAPSHOT_RULES" > "$record/rules" || return 1
     else
-        : > "$record/ports" || return 1
+        : > "$record/rules" || return 1
     fi
     sync && touch "$record/saved" || return 1
     if ! sync; then
@@ -2567,7 +2644,7 @@ publish_dashboard_endpoint() {
         fi
         return 1
     fi
-    if ! snapshot_dashboard_ufw_ports; then
+    if ! snapshot_dashboard_ufw_rules; then
         FAILURE_CAUSE="the dashboard firewall rules could not be read"
         if ! rollback_caddy_proxy_config; then
             echo "Error: Caddy rollback after the firewall read failure was incomplete."

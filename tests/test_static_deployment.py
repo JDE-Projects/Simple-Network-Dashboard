@@ -1037,7 +1037,7 @@ UFW_RC=0
 CADDY_DISCARD_RC=0
 write_caddy_proxy_config() { echo caddy-write >> "$tmp/late.log"; return "$CADDY_RC"; }
 export_caddy_root_certificate() { echo cert-export >> "$tmp/late.log"; return "$CERT_RC"; }
-snapshot_dashboard_ufw_ports() { echo ufw-snapshot >> "$tmp/late.log"; return "$SNAPSHOT_RC"; }
+snapshot_dashboard_ufw_rules() { echo ufw-snapshot >> "$tmp/late.log"; return "$SNAPSHOT_RC"; }
 configure_ufw_https() { echo ufw-configure >> "$tmp/late.log"; return "$UFW_RC"; }
 undo_dashboard_ufw_change() { echo ufw-undo >> "$tmp/late.log"; }
 rollback_caddy_proxy_config() { echo caddy-rollback >> "$tmp/late.log"; }
@@ -1219,7 +1219,7 @@ def test_main_flow_orders_publication_and_cleanup_after_the_update() -> None:
     assert (
         publish.index("write_caddy_proxy_config")
         < publish.index("export_caddy_root_certificate")
-        < publish.index("snapshot_dashboard_ufw_ports")
+        < publish.index("snapshot_dashboard_ufw_rules")
         < publish.index("configure_ufw_https")
     )
 
@@ -1983,21 +1983,33 @@ check test ! -e "$tmp/systemctl.log"
 # ---------------------------------------------------------------------------
 
 _FAKE_UFW = r"""
-tmp=$(mktemp -d) || exit 78
-trap 'rm -rf -- "$tmp"' EXIT
 UFW_STATE=active
 UFW_STATUS_RC=0
 UFW_NUMBERED_RC=0
 UFW_ALLOW_RC=0
 UFW_DELETE_RC=0
+FAKE_IPV6=yes
 : > "$tmp/ufw.rules"
 : > "$tmp/ufw.log"
 add_rule() {
   printf '%s                   ALLOW IN    Anywhere                   # %s\n' "$1" "$2" >> "$tmp/ufw.rules"
 }
+add_dashboard_half() {
+  local line
+  if [ "${2:-}" = v6 ]; then
+    line="$1 (v6)              ALLOW IN    Anywhere (v6)              # $UFW_COMMENT"
+  else
+    line="$1                   ALLOW IN    Anywhere                   # $UFW_COMMENT"
+  fi
+  if ! grep -Fxq -- "$line" "$tmp/ufw.rules"; then
+    printf '%s\n' "$line" >> "$tmp/ufw.rules"
+  fi
+}
 add_dashboard_rule() {
-  add_rule "$1" "$UFW_COMMENT"
-  printf '%s (v6)              ALLOW IN    Anywhere (v6)              # %s\n' "$1" "$UFW_COMMENT" >> "$tmp/ufw.rules"
+  add_dashboard_half "$1"
+  if [ "$FAKE_IPV6" = yes ]; then
+    add_dashboard_half "$1" v6
+  fi
 }
 ufw() {
   printf 'ufw %s\n' "$*" >> "$tmp/ufw.log"
@@ -2023,25 +2035,197 @@ ufw() {
   esac
 }
 check() { "$@" || { echo "CHECK FAILED: $*" >&2; exit 90; }; }
-ports() { dashboard_ufw_ports | tr '\n' ' '; }
+ports() { dashboard_ufw_rules | tr '\n' ' '; }
 """
+
+_FIREWALL_UNDO_SETUP = r"""
+tmp=$(mktemp -d) || exit 78
+trap 'rm -rf -- "$tmp"' EXIT
+""" + _FAKE_UFW
+
+
+def test_firewall_undo_completes_a_half_removed_rule() -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+add_dashboard_rule 8443/tcp
+snapshot_dashboard_ufw_rules
+sed -i '/^8443\/tcp (v6)/d' "$tmp/ufw.rules"
+check undo_dashboard_ufw_change
+check test "$(grep -c '^8443/tcp ' "$tmp/ufw.rules")" -eq 2
+check test "$(grep -c '^8443/tcp (v6)' "$tmp/ufw.rules")" -eq 1
+check test "$(grep -c '^ufw allow 8443/tcp ' "$tmp/ufw.log")" -eq 1
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_firewall_undo_completes_a_half_removed_ipv4_rule() -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+add_dashboard_rule 8443/tcp
+snapshot_dashboard_ufw_rules
+sed -i '/^8443\/tcp *ALLOW/d' "$tmp/ufw.rules"
+check undo_dashboard_ufw_change
+check test "$(grep -c '^8443/tcp ' "$tmp/ufw.rules")" -eq 2
+check test "$(grep -c '^8443/tcp *ALLOW' "$tmp/ufw.rules")" -eq 1
+check test "$(grep -c '^ufw allow 8443/tcp ' "$tmp/ufw.log")" -eq 1
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_firewall_undo_removes_ipv6_rule_added_to_a_kept_port() -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+add_dashboard_half 8443/tcp
+snapshot_dashboard_ufw_rules
+HTTPS_PORT=8443
+check configure_ufw_https
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) "
+check undo_dashboard_ufw_change
+check test "$(ports)" = "8443/tcp "
+check test "$(wc -l < "$tmp/ufw.rules")" -eq 1
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_firewall_undo_ipv6_only_snapshot() -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+add_dashboard_half 8443/tcp v6
+snapshot_dashboard_ufw_rules
+HTTPS_PORT=9443
+check configure_ufw_https
+check test "$(ports)" = "9443/tcp 9443/tcp (v6) "
+check undo_dashboard_ufw_change
+check test "$(ports)" = "8443/tcp (v6) "
+check test "$(wc -l < "$tmp/ufw.rules")" -eq 1
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_firewall_undo_reports_rule_still_missing() -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+add_dashboard_rule 8443/tcp
+snapshot_dashboard_ufw_rules
+sed -i '/^8443\/tcp (v6)/d' "$tmp/ufw.rules"
+FAKE_IPV6=no
+UFW_DEFAULTS_FILE="$tmp/ufw.defaults"
+printf 'IPV6=yes\n' > "$UFW_DEFAULTS_FILE"
+if undo_dashboard_ufw_change; then exit 10; else check test "$?" -eq 1; fi
+check test "$(ports)" = "8443/tcp "
+check test "$(grep -c '^ufw allow 8443/tcp ' "$tmp/ufw.log")" -eq 1
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error: the firewall rule for 8443/tcp (IPv6) is still missing." in result.stdout
+
+
+@pytest.mark.parametrize("setting", ["no", "'no'", '"no"'])
+def test_firewall_undo_notes_ipv6_turned_off(setting: str) -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+add_dashboard_rule 8443/tcp
+snapshot_dashboard_ufw_rules
+sed -i '/^8443\/tcp (v6)/d' "$tmp/ufw.rules"
+FAKE_IPV6=no
+UFW_DEFAULTS_FILE="$tmp/ufw.defaults"
+printf '%s\n' "IPV6=@SETTING@" > "$UFW_DEFAULTS_FILE"
+check undo_dashboard_ufw_change
+check test "$(ports)" = "8443/tcp "
+check test "$(grep -c '^ufw allow 8443/tcp ' "$tmp/ufw.log")" -eq 1
+""".replace('IPV6=@SETTING@', 'IPV6=' + setting.replace('"', '\\"')))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Note: IPv6 is turned off in " in result.stdout
+    assert ", so the IPv6 firewall rule for 8443/tcp was not restored." in result.stdout
+
+
+def test_interrupted_update_restores_firewall_rules_record() -> None:
+    result = _run_update(_FAKE_UFW + r"""
+create_rollback_point
+mkdir "$ROLLBACK/ufw"
+printf '8443/tcp\n8443/tcp (v6)\n' > "$ROLLBACK/ufw/rules"
+touch "$ROLLBACK/ufw/saved"
+add_dashboard_half 8443/tcp
+add_dashboard_rule 9443/tcp
+check restore_previous_installation
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) "
+check test "$(wc -l < "$tmp/ufw.rules")" -eq 2
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recovery_with_legacy_ports_record_keeps_port_level_behavior() -> None:
+    result = _run_update(_FAKE_UFW + r"""
+create_rollback_point
+mkdir "$ROLLBACK/ufw"
+printf '8443/tcp\n' > "$ROLLBACK/ufw/ports"
+touch "$ROLLBACK/ufw/saved"
+add_dashboard_half 8443/tcp v6
+add_dashboard_rule 9443/tcp
+check restore_previous_installation
+check test "$(ports)" = "8443/tcp (v6) "
+check test "$(wc -l < "$tmp/ufw.rules")" -eq 1
+if grep -q '^ufw allow' "$tmp/ufw.log"; then exit 11; fi
+check test ! -e "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recovery_rejects_malformed_firewall_rules_record() -> None:
+    result = _run_update(r"""
+create_rollback_point
+mkdir "$ROLLBACK/ufw"
+printf '8443/tcp\n8443/tcp (v4)\n' > "$ROLLBACK/ufw/rules"
+touch "$ROLLBACK/ufw/saved"
+ufw() { exit 10; }
+check_not restore_previous_installation
+check test -d "$ROLLBACK"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ufw/rules" in result.stdout
+    assert "Next step:" in result.stdout
+
+
+def test_failed_firewall_recovery_keeps_rollback_record() -> None:
+    result = _run_update(_FAKE_UFW + r"""
+create_rollback_point
+mkdir "$ROLLBACK/ufw"
+printf '8443/tcp\n8443/tcp (v6)\n' > "$ROLLBACK/ufw/rules"
+touch "$ROLLBACK/ufw/saved"
+add_dashboard_rule 9443/tcp
+UFW_ALLOW_RC=1
+check_not restore_previous_installation
+check test "$(grep -c '^ufw allow 8443/tcp ' "$tmp/ufw.log")" -eq 1
+check test -f "$ROLLBACK/ufw/saved"
+check content_is "$ROLLBACK/ufw/rules" "8443/tcp
+8443/tcp (v6)"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error: could not restore the firewall rule for 8443/tcp." in result.stdout
+
+
+def test_save_ufw_rollback_state_writes_rules_file() -> None:
+    result = _run_install(_FIREWALL_UNDO_SETUP + r"""
+UFW_SNAPSHOT_RULES="8443/tcp
+8443/tcp (v6)"
+record="$tmp/record"
+check save_ufw_rollback_state "$record"
+check test "$(cat "$record/rules")" = "$UFW_SNAPSHOT_RULES"
+check test -f "$record/saved"
+check test ! -e "$record/ports"
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_firewall_undo_removes_a_port_added_by_the_update() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 add_rule 22/tcp ""
 add_dashboard_rule 8443/tcp
-snapshot_dashboard_ufw_ports
+snapshot_dashboard_ufw_rules
 HTTPS_PORT=9443
 UFW_DELETE_RC=1
 if configure_ufw_https; then exit 10; fi
 UFW_DELETE_RC=0
-check test "$(ports)" = "8443/tcp 9443/tcp "
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) 9443/tcp 9443/tcp (v6) "
 : > "$tmp/ufw.log"
 undo_dashboard_ufw_change
-check test "$(ports)" = "8443/tcp "
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) "
 check grep -q '22/tcp' "$tmp/ufw.rules"
 if grep -q '^ufw allow' "$tmp/ufw.log"; then exit 11; fi
 """
@@ -2052,16 +2236,16 @@ if grep -q '^ufw allow' "$tmp/ufw.log"; then exit 11; fi
 
 def test_firewall_undo_readds_a_port_the_update_removed() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 add_rule 22/tcp ""
 add_dashboard_rule 8443/tcp
-snapshot_dashboard_ufw_ports
+snapshot_dashboard_ufw_rules
 HTTPS_PORT=9443
 configure_ufw_https
-check test "$(ports)" = "9443/tcp "
+check test "$(ports)" = "9443/tcp 9443/tcp (v6) "
 undo_dashboard_ufw_change
-check test "$(ports)" = "8443/tcp "
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) "
 check grep -q '22/tcp' "$tmp/ufw.rules"
 check test "$(grep -c '8443/tcp' "$tmp/ufw.rules")" -eq 2
 check test "$(grep -c '9443/tcp' "$tmp/ufw.rules")" -eq 0
@@ -2074,10 +2258,10 @@ check grep -q 'ufw allow 8443/tcp comment Simple Network Dashboard HTTPS' "$tmp/
 
 def test_firewall_undo_failure_is_reported_and_returns_one() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 add_dashboard_rule 8443/tcp
-snapshot_dashboard_ufw_ports
+snapshot_dashboard_ufw_rules
 HTTPS_PORT=9443
 configure_ufw_https
 UFW_ALLOW_RC=1
@@ -2092,15 +2276,15 @@ if undo_dashboard_ufw_change; then exit 10; fi
 @pytest.mark.parametrize("failing", ["UFW_STATUS_RC", "UFW_NUMBERED_RC"])
 def test_firewall_snapshot_failure_is_reported_and_undo_keeps_existing_rules(failing: str) -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + f"""
 add_dashboard_rule 8443/tcp
 {failing}=1
-if snapshot_dashboard_ufw_ports; then exit 10; fi
+if snapshot_dashboard_ufw_rules; then exit 10; fi
 {failing}=0
 check test "$UFW_SNAPSHOT_TAKEN" = false
 undo_dashboard_ufw_change
-check test "$(ports)" = "8443/tcp "
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) "
 """
     )
 
@@ -2110,7 +2294,7 @@ check test "$(ports)" = "8443/tcp "
 
 def test_firewall_change_stops_when_its_rules_cannot_be_read() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 add_dashboard_rule 8443/tcp
 HTTPS_PORT=9443
@@ -2122,16 +2306,20 @@ if configure_ufw_https; then exit 10; fi
     assert result.returncode == 0, result.stderr
 
 
-def test_firewall_undo_reports_rules_it_cannot_read() -> None:
+def test_firewall_undo_changes_nothing_when_first_read_fails() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 add_dashboard_rule 8443/tcp
-snapshot_dashboard_ufw_ports
+snapshot_dashboard_ufw_rules
 HTTPS_PORT=9443
 configure_ufw_https
+: > "$tmp/ufw.log"
+cp "$tmp/ufw.rules" "$tmp/expected-rules"
 UFW_NUMBERED_RC=1
-if undo_dashboard_ufw_change; then exit 10; fi
+if undo_dashboard_ufw_change; then exit 10; else check test "$?" -eq 1; fi
+check cmp "$tmp/ufw.rules" "$tmp/expected-rules"
+if grep -Eq '^ufw (allow|--force)' "$tmp/ufw.log"; then exit 11; fi
 """
     )
 
@@ -2141,17 +2329,17 @@ if undo_dashboard_ufw_change; then exit 10; fi
 
 def test_firewall_undo_does_nothing_when_ufw_is_inactive() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 add_dashboard_rule 8443/tcp
 UFW_STATE=inactive
-snapshot_dashboard_ufw_ports
+snapshot_dashboard_ufw_rules
 HTTPS_PORT=9443
 configure_ufw_https
 : > "$tmp/ufw.log"
 undo_dashboard_ufw_change
 check test ! -s "$tmp/ufw.log"
-check test "$(ports)" = "8443/tcp "
+check test "$(ports)" = "8443/tcp 8443/tcp (v6) "
 """
     )
 
@@ -2160,13 +2348,13 @@ check test "$(ports)" = "8443/tcp "
 
 def test_firewall_undo_does_nothing_when_ufw_is_missing() -> None:
     result = _run_install(
-        _FAKE_UFW
+        _FIREWALL_UNDO_SETUP
         + r"""
 command() {
   if [ "$1" = -v ] && [ "$2" = ufw ]; then return 1; fi
   builtin command "$@"
 }
-snapshot_dashboard_ufw_ports
+snapshot_dashboard_ufw_rules
 undo_dashboard_ufw_change
 check test ! -s "$tmp/ufw.log"
 """
