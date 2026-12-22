@@ -1,6 +1,23 @@
 """Application configuration constants."""
 
+import json
 import os
+
+
+def encode_socket_json(value) -> tuple[str, int]:
+    """Return the outbound JSON text and its UTF-8 byte size."""
+    encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    try:
+        size = len(encoded.encode("utf-8"))
+    except UnicodeEncodeError:
+        # Legacy saved configurations may contain lone surrogates.
+        encoded = json.dumps(value, ensure_ascii=True, allow_nan=False)
+        size = len(encoded.encode("utf-8"))
+    return encoded, size
+
+
+def socket_json_size(value) -> int:
+    return encode_socket_json(value)[1]
 
 
 def _ws_revalidate_seconds() -> float:
@@ -36,8 +53,12 @@ TERM_UNACKED_MAX_BYTES = 512 * 1024  # terminal output bytes awaiting a browser 
 TERM_ACK_STALL_SECONDS = 20  # seconds without terminal acknowledgement progress before one run temporarily resumes reading
 TERM_HISTORY_MAX_LINES = 1500  # complete terminal history lines kept for page refresh
 TERM_HISTORY_MAX_LINE_CHARS = 4096  # character cap for one terminal history line, dropping excess input
-TERM_INIT_HISTORY_MAX_CHARS = 1_048_576  # encoded size cap for the whole terminal list in one init frame, oldest history dropped first, kept well under SOCKET_QUEUE_MAX_BYTES
-MAX_CONFIG_BYTES = 1_048_576  # cap on all saved device configuration as sent over the socket, kept well under SOCKET_QUEUE_MAX_BYTES with room for terminal history and back-to-back broadcasts
+TERM_INIT_HISTORY_MAX_CHARS = 1_048_576  # UTF-8 bytes as sent for the whole init terminal list, oldest history dropped first
+MAX_CONFIG_BYTES = 1_048_576  # UTF-8 bytes as sent for all saved device configuration
+# 1.25 MiB init devices + 1 MiB history + 1.25 MiB queued devices leave
+# about 0.5 MiB for other fields and framing under SOCKET_QUEUE_MAX_BYTES.
+MAX_RESTORE_CONFIG_BYTES = 1_310_720  # normalized device list, UTF-8 bytes as sent
+MAX_RESTORE_DEVICES = 1000
 TERM_DEFAULT_COLS = 120  # columns used when the browser provides no terminal size
 TERM_DEFAULT_ROWS = 30  # rows used when the browser provides no terminal size
 TERM_MIN_COLS = 20  # smallest accepted terminal column count

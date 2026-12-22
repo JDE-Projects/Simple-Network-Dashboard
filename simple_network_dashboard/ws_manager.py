@@ -1,6 +1,5 @@
 import asyncio
 import collections
-import json
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -42,9 +41,9 @@ class _WSManager:
         self._closing: set[asyncio.Task] = set()  # keeps close tasks alive until done
         self._encode_failure_reports: dict[str, float] = {}
 
-    def _encode(self, msg: dict) -> Optional[str]:
+    def _encode(self, msg: dict) -> Optional[tuple[str, int]]:
         try:
-            return json.dumps(msg, allow_nan=False)
+            return config.encode_socket_json(msg)
         except (TypeError, ValueError) as error:
             message_type = str(msg.get("type", "unknown"))
             now = _monotonic()
@@ -81,11 +80,12 @@ class _WSManager:
         if data is None:
             self._close_socket(ws)
             return
-        if state.queued_bytes + len(data) > config.SOCKET_QUEUE_MAX_BYTES:
+        encoded, size = data
+        if state.queued_bytes + size > config.SOCKET_QUEUE_MAX_BYTES:
             self._close_socket(ws)
             return
-        state.queue.appendleft((data, None))
-        state.queued_bytes += len(data)
+        state.queue.appendleft((encoded, size, None))
+        state.queued_bytes += size
         state.ready = True
         state.event.set()
 
@@ -121,15 +121,16 @@ class _WSManager:
         except Exception:
             pass
 
-    def _enqueue(self, ws: WebSocket, data: str, still_current: Callable[[], bool] = None):
+    def _enqueue(self, ws: WebSocket, data: tuple[str, int], still_current: Callable[[], bool] = None):
         state = self._states.get(ws)
         if state is None:
             return
-        if state.queued_bytes + len(data) > config.SOCKET_QUEUE_MAX_BYTES:
+        encoded, size = data
+        if state.queued_bytes + size > config.SOCKET_QUEUE_MAX_BYTES:
             self._close_socket(ws)
             return
-        state.queue.append((data, still_current))
-        state.queued_bytes += len(data)
+        state.queue.append((encoded, size, still_current))
+        state.queued_bytes += size
         if state.ready:
             state.event.set()
 
@@ -141,8 +142,8 @@ class _WSManager:
                     state.event.clear()
                     continue
                 while state.queue:
-                    data, still_current = state.queue.popleft()
-                    state.queued_bytes -= len(data)
+                    data, size, still_current = state.queue.popleft()
+                    state.queued_bytes -= size
                     try:
                         current = still_current is None or still_current()
                     except Exception:

@@ -7,7 +7,6 @@ use the capacity reserved for it."""
 
 import asyncio
 import collections
-import json
 import threading
 
 from simple_network_dashboard import config
@@ -34,12 +33,11 @@ class DeliveryQueue:
 
     def push(self, msg: dict):
         """Queue a non-terminal message without blocking its caller."""
-        data = json.dumps(msg)
+        size = config.socket_json_size(msg)
         with self._condition:
             if self._shutdown or not self._loop or self._loop.is_closed():
                 return
             was_empty = not self.queue
-            size = len(data)
             self.queue.append((msg, size))
             self.bytes += size
             if was_empty:
@@ -48,8 +46,7 @@ class DeliveryQueue:
     def push_terminal(self, msg: dict, should_continue) -> bool:
         """Queue terminal output, waiting for capacity. Never call this while
         holding a device lock: it can wait as long as the browser is slow."""
-        data = json.dumps(msg)
-        size = len(data)
+        size = config.socket_json_size(msg)
         with self._condition:
             while True:
                 if self._shutdown or not should_continue():

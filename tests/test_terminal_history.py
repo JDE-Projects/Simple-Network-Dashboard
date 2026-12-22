@@ -75,11 +75,14 @@ def test_trim_keeps_newest_lines_and_partial_within_shared_budget():
     assert terminals[1]["lines"] == ["x" * 10]
 
 
-def test_trim_counts_escaped_size_of_non_ascii_text():
+def test_trim_counts_utf8_size_of_non_ascii_text():
+    import json
     from simple_network_dashboard.terminal_history import trim_to_budget
     terminals = [{"lines": ["é" * 10, "é" * 10], "partial": ""}]
     trim_to_budget(terminals, 100)
-    assert terminals[0]["lines"] == ["é" * 10]
+    assert terminals[0]["lines"] == ["é" * 10, "é" * 10]
+    assert len(json.dumps(terminals, ensure_ascii=False).encode("utf-8")) <= 100
+    assert len(json.dumps(terminals)) > 100
 
 
 def test_trim_keeps_end_of_unfinished_line_past_its_share():
@@ -103,7 +106,7 @@ def test_trim_holds_total_budget_and_keeps_every_terminal():
         for index in range(10)
     ]
     trim_to_budget(terminals, 20_000)
-    assert len(json.dumps(terminals)) <= 20_000
+    assert len(json.dumps(terminals, ensure_ascii=False).encode("utf-8")) <= 20_000
     assert [terminal["device_id"] for terminal in terminals] == [f"dev_{index}" for index in range(10)]
     assert all(terminal["partial"] and set(terminal["partial"]) == {emoji} for terminal in terminals)
 

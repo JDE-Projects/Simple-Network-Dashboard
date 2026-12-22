@@ -158,6 +158,7 @@ def _start_app_server(
     with_device: bool = False,
     auto_update_check: bool = False,
     extra_env: dict[str, str] | None = None,
+    automatic_restart: bool = False,
 ):
     """Shared body for the app_server fixtures: start uvicorn on fresh storage."""
     data_dir = tmp_path / "data"
@@ -194,14 +195,24 @@ def _start_app_server(
     )
     if extra_env:
         env.update(extra_env)
-    process = subprocess.Popen(
-        [sys.executable, str(LAUNCHER)],
-        cwd=str(REPO_ROOT),
-        env=env,
-    )
+    if automatic_restart:
+        env["SND_TEST_AUTOMATIC_RESTART"] = "1"
+
+    def launch():
+        return subprocess.Popen([sys.executable, str(LAUNCHER)], cwd=str(REPO_ROOT), env=env)
+
+    process = launch()
+
+    def restart():
+        # Act as the service supervisor after a real restore requests shutdown.
+        nonlocal process
+        assert process.wait(timeout=15) == 0
+        process = launch()
+        _wait_for_server(base_url, process)
+
     try:
         _wait_for_server(base_url, process)
-        yield base_url
+        yield (base_url, restart) if automatic_restart else base_url
     finally:
         process.terminate()
         try:
@@ -226,6 +237,12 @@ def app_server(tmp_path: Path, request) -> str:
 def app_server_with_device(tmp_path: Path) -> str:
     """Like app_server, but devices.json is seeded with one device already."""
     yield from _start_app_server(tmp_path, with_device=True)
+
+
+@pytest.fixture
+def restartable_app_server(tmp_path: Path):
+    """Simulate a service supervisor while retaining the real saved data."""
+    yield from _start_app_server(tmp_path, automatic_restart=True)
 
 
 @pytest.fixture
