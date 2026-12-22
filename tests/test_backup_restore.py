@@ -30,7 +30,10 @@ from simple_network_dashboard.config import (
     MAX_NAME_LEN,
     MAX_REQUEST_BODY_BYTES,
     MAX_RESTORE_BODY_BYTES,
+    MAX_RESTORE_CONFIG_BYTES,
+    MAX_RESTORE_DEVICES,
     MAX_USERNAME_LEN,
+    socket_json_size,
 )
 from tests import test_snmp_settings
 from tests.app_files import app_modules
@@ -167,13 +170,13 @@ def test_round_trip_within_limits(client, storage, monkeypatch):
 def test_round_trip_oversized_legacy_config(storage, snmp_app, monkeypatch):
     commands = [{**COMMAND, "command": "x"} for _ in range(140)]
     devices = [_device(1, commands=commands), _device(2, commands=commands)]
-    remaining = 1_081_342 - len(json.dumps(devices))
+    remaining = 1_081_342 - socket_json_size(devices)
     for device in devices:
         for command in device["commands"]:
             length = min(remaining, MAX_COMMAND_LEN - 1)
             command["command"] += "x" * length
             remaining -= length
-    assert len(json.dumps(devices)) == 1_081_342 > MAX_CONFIG_BYTES
+    assert MAX_CONFIG_BYTES < socket_json_size(devices) == 1_081_342 < MAX_RESTORE_CONFIG_BYTES
     _write(storage / "devices.json", _saved(devices))
     start, _ = snmp_app
     with start() as client:
@@ -221,6 +224,95 @@ def test_download_too_large_to_restore_warns(client, storage):
     assert downloaded.json()["devices"] == devices
     assert "cannot restore" in downloaded.headers["X-Backup-Warning"]
     assert _restore(client, "check", downloaded.content).status_code == 413
+
+
+def _accented_devices(command_count):
+    return [_device(index, commands=[{**COMMAND, "command": "é" * 4000} for _ in range(count)],
+                    node_exporter=False)
+            for index, count in enumerate((command_count // 2, command_count - command_count // 2))]
+
+
+def _whitespace_command_names():
+    device = _device(commands=[])
+    device["commands"] = [{**COMMAND, "name": " ", "command": "a" * 24}] * 15_000
+    once = persistence._norm(device)
+    assert socket_json_size([once]) < MAX_RESTORE_CONFIG_BYTES
+    assert socket_json_size([persistence._norm(once)]) > MAX_RESTORE_CONFIG_BYTES
+    return [device]
+
+
+@pytest.mark.parametrize("case", ["tiny_commands", "accented_commands", "whitespace_names"])
+def test_restore_refuses_oversized_normalized_devices(client, storage, case):
+    assert post_device(client, commands=[COMMAND]).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": True})
+    if case == "tiny_commands":
+        device = _device(commands=[])
+        device["commands"] = [{"command": "a"}] * 123_000
+        devices = [device]
+    elif case == "accented_commands":
+        devices = _accented_devices(200)
+    else:
+        devices = _whitespace_command_names()
+    body = json.dumps(_backup(devices), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(body) < MAX_RESTORE_BODY_BYTES
+    assert socket_json_size([persistence._norm(persistence._norm(device)) for device in devices]) > MAX_RESTORE_CONFIG_BYTES
+    before = _snapshot(storage)
+    for action in ("check", "apply"):
+        response = _restore(client, action, body)
+        assert response.status_code == 400
+        assert response.json() == {"ok": False, "error": (
+            "This backup is too large to restore: its devices and saved commands are over 1.25 MB. "
+            "Remove saved commands or devices from the file and try again.")}
+        assert _snapshot(storage) == before
+
+
+def test_restore_device_ceiling(client, storage):
+    assert post_device(client, commands=[COMMAND]).json()["ok"]
+    _write(storage / "settings.json", {"auto_update_check": True})
+    devices = [_device(index, commands=[]) for index in range(MAX_RESTORE_DEVICES + 1)]
+    assert socket_json_size(devices) < MAX_RESTORE_CONFIG_BYTES
+    before = _snapshot(storage)
+    for action in ("check", "apply"):
+        response = _restore(client, action, _backup(devices))
+        assert response.status_code == 400
+        assert response.json() == {"ok": False, "error": (
+            "This backup is too large to restore: it has more than 1,000 devices. "
+            "Remove saved commands or devices from the file and try again.")}
+        assert _snapshot(storage) == before
+    devices.pop()
+    response = _restore(client, "check", _backup(devices))
+    assert response.status_code == 200
+    assert "more than 250 devices" in response.json()["summary"]["warnings"][0]
+    assert _restore(client, "apply", _backup(devices)).json() == {"ok": True, "restart": "manual"}
+    assert json.loads((storage / "devices.json").read_bytes()) == _saved(devices)
+
+
+def test_restore_accepts_accented_config_between_limits(client, storage):
+    devices = _accented_devices(135)
+    assert MAX_CONFIG_BYTES < socket_json_size(devices) < MAX_RESTORE_CONFIG_BYTES
+    body = json.dumps(_backup(devices), ensure_ascii=False).encode("utf-8")
+    response = _restore(client, "check", body)
+    assert response.status_code == 200
+    assert "total size over 1 MB" in response.json()["summary"]["warnings"][0]
+    assert _restore(client, "apply", body).json() == {"ok": True, "restart": "manual"}
+    assert json.loads((storage / "devices.json").read_bytes()) == _saved(devices)
+
+
+@pytest.mark.parametrize("case, wording", [
+    ("size", "cannot be restored"), ("count", "cannot be restored"), ("allowed", "can be restored"),
+    ("whitespace_names", "cannot be restored"),
+])
+def test_download_warning_for_restore_ceiling(case, wording):
+    if case == "count":
+        devices = [_device(index, commands=[]) for index in range(MAX_RESTORE_DEVICES + 1)]
+    elif case == "whitespace_names":
+        devices = _whitespace_command_names()
+    else:
+        devices = _accented_devices(200 if case == "size" else 135)
+    data = _backup(devices)
+    body_size = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert body_size < MAX_RESTORE_BODY_BYTES
+    assert wording in backup.download_warning(data, body_size)
 
 
 @pytest.mark.parametrize("fields", [

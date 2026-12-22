@@ -24,7 +24,7 @@ def _commands(count: int, size: int = BIG) -> list:
 
 
 def _size(devices: list) -> int:
-    return len(json.dumps(devices))
+    return config.socket_json_size(devices)
 
 
 def _near_cap_devices() -> list:
@@ -190,15 +190,16 @@ def test_cap_boundary_is_inclusive(monkeypatch) -> None:
     assert main._config_too_large(devices) is True
 
 
-def test_size_counts_escaped_non_ascii_text(monkeypatch) -> None:
-    """Non-ASCII characters count at their escaped size, as sent on the socket."""
-    monkeypatch.setattr(runtime_state, "_devices_cache", _make_devices(1))
+def test_size_counts_utf8_non_ascii_text(tmp_path, monkeypatch) -> None:
+    """Accented commands fit when their UTF-8 bytes are under the cap."""
+    client = _authenticated_client(tmp_path, monkeypatch)
+    _stub_storage(monkeypatch, _make_devices(1))
     devices = [persistence._norm(d) for d in _make_devices(1)]
     devices[0]["commands"] = [{"name": "c", "command": "é" * 4000, "sudo": False, "confirm": ""}
                               for _ in range(50)]
-    assert len(json.dumps(devices, ensure_ascii=False)) < config.MAX_CONFIG_BYTES
-    assert _size(devices) > config.MAX_CONFIG_BYTES
-    assert main._config_too_large(devices) is True
+    assert _size(devices) < config.MAX_CONFIG_BYTES < len(json.dumps(devices))
+    assert main._config_too_large(devices) is False
+    assert _put(client, devices[0]["id"], devices[0]["commands"])["ok"] is True
 
 
 def test_startup_warns_when_saved_configuration_is_over_cap(monkeypatch, capsys) -> None:

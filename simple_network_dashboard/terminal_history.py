@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections import deque
-import json
 
 from simple_network_dashboard import config
 
 
 def _escaped_size(text: str) -> int:
-    """Return the characters `text` takes inside a JSON string, without quotes."""
-    return len(json.dumps(text)) - 2
+    """Return the UTF-8 bytes `text` takes inside a JSON string, without quotes."""
+    return config.socket_json_size(text) - 2
 
 
 def _keep_end(text: str, room: int) -> str:
@@ -27,24 +26,24 @@ def _keep_end(text: str, room: int) -> str:
 
 def trim_to_budget(terminals: list[dict], budget: int) -> list[dict]:
     """Trim history so the terminal list, measured as sent over the WebSocket,
-    fits within `budget` characters shared evenly.
+    fits within `budget` UTF-8 bytes shared evenly.
 
     Each share pays for the terminal's own fields, then the end of its
     unfinished line, then its newest complete lines. The fields are never
     dropped, because the page treats a terminal missing from the list as
     finished. They could only exceed the budget by themselves with thousands
-    of terminals open, far past MAX_DEVICES."""
+    of terminals open, past MAX_RESTORE_DEVICES."""
     if not terminals:
         return terminals
     share = (budget - 2) // len(terminals)  # 2 for the list's brackets
     for terminal in terminals:
         fields = {**terminal, "lines": [], "partial": ""}
-        room = share - len(json.dumps(fields)) - 2  # 2 for the separator
+        room = share - config.socket_json_size(fields) - 2  # 2 for the separator
         terminal["partial"] = _keep_end(terminal["partial"], room)
         used = _escaped_size(terminal["partial"])
         kept = 0
         for line in reversed(terminal["lines"]):
-            used += len(json.dumps(line)) + 2
+            used += config.socket_json_size(line) + 2
             if used > room:
                 break
             kept += 1

@@ -64,6 +64,7 @@ from simple_network_dashboard.config import (
     WS_POLICY_VIOLATION_CODE,
     WS_RELEASE_GRACE_SECONDS,
     WS_REVALIDATE_SECONDS,
+    socket_json_size,
     _ws_revalidate_seconds,  # noqa: F401 - re-exported so tests can call main._ws_revalidate_seconds
     _CONTENT_SECURITY_POLICY,
     _PUBLIC_PATHS,
@@ -228,7 +229,7 @@ async def lifespan(app: FastAPI):
     if os.path.exists(DEVICES_FILE) and not os.access(DEVICES_FILE, os.W_OK):
         runtime_state._storage_warning = True
         print(f"WARNING: {DEVICES_FILE} is not writable. Device and command changes will NOT be saved.", flush=True)
-    config_size = len(json.dumps(runtime_state._devices_cache))
+    config_size = socket_json_size(runtime_state._devices_cache)
     if config_size > MAX_CONFIG_BYTES:
         msg = (f"WARNING: saved configuration is {config_size} bytes, over the {MAX_CONFIG_BYTES} byte "
                "limit. Saves that add to it are refused, and browsers may fail to load the dashboard. "
@@ -973,10 +974,10 @@ def _config_too_large(devices: list) -> bool:
     A save that is smaller than the current configuration is always allowed,
     so a configuration that is already over the cap can be trimmed back down.
     """
-    new_size = len(json.dumps(devices))
+    new_size = socket_json_size(devices)
     if new_size <= MAX_CONFIG_BYTES:
         return False
-    current_size = len(json.dumps(runtime_state._devices_cache))
+    current_size = socket_json_size(runtime_state._devices_cache)
     if new_size < current_size:
         return False
     msg = (f"SAVE REJECTED: configuration would be {new_size} bytes, over the "

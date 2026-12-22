@@ -9,6 +9,8 @@ from playwright.sync_api import expect
 
 from simple_network_dashboard import APP_VERSION
 from simple_network_dashboard.config import APP_NAME, BACKUP_FORMAT
+from tests.browser.conftest import DASHBOARD_PASSWORD
+from tests.test_backup_restore import _accented_devices, _backup
 
 pytestmark = pytest.mark.browser
 
@@ -234,6 +236,32 @@ def test_automatic_restore_waits_for_new_boot_and_reloads(logged_in_page):
         pending[0].fulfill(json={"ok": True, "restart": "automatic"})
     expect(page.locator("#backupModal")).to_be_hidden()
     expect(page.locator("#restartOverlay")).to_be_hidden()
+
+
+def test_restore_accented_config_between_limits_reloads_page(_chromium_available, page, restartable_app_server):
+    base_url, restart = restartable_app_server
+    page.goto(f"{base_url}/login")
+    page.fill("#password", DASHBOARD_PASSWORD)
+    page.click("#submit")
+    page.wait_for_url(f"{base_url}/")
+    expect(page.locator("#aboutVersion")).to_have_text(re.compile(r"^Version \S"))
+    devices = _accented_devices(135)
+    body = json.dumps(_backup(devices), ensure_ascii=False).encode("utf-8")
+    _open(page).get_by_role("tab", name="Restore").click()
+    _choose_file(page, body)
+    expect(page.locator("#restoreSummary")).to_contain_text("total size over 1 MB")
+    expect(page.locator("#backupRestoreApply")).to_be_visible()
+    # The real restore endpoint refuses restarts for the first 15 seconds.
+    page.wait_for_timeout(15_000)
+    with page.expect_response(_APPLY_API) as response:
+        _confirm(page)
+    assert response.value.json() == {"ok": True, "restart": "automatic"}
+    with page.expect_event("load", timeout=30_000):
+        restart()
+    for device in devices:
+        expect(page.locator(f'[data-card="{device["id"]}"]')).to_be_visible(timeout=15_000)
+    expect(page.locator("#restartOverlay")).to_be_hidden()
+    assert page.evaluate("DEVICES") == devices
 
 
 def test_manual_restore_shows_persistent_message(logged_in_page):

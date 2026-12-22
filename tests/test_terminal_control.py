@@ -708,5 +708,6 @@ def test_worst_case_history_init_frame_fits_socket_queue():
         session.history._lines.append("é" * config.TERM_HISTORY_MAX_LINE_CHARS)
     terminals = manager.owner_terminal_snapshot("owner")
     assert terminals[0]["lines"] and terminals[0]["lines"][-1] == "é" * config.TERM_HISTORY_MAX_LINE_CHARS
-    assert len(json.dumps({"type": "init", "ssh_terminals": terminals})) < config.SOCKET_QUEUE_MAX_BYTES // 2
+    encoded = json.dumps({"type": "init", "ssh_terminals": terminals}, ensure_ascii=False)
+    assert len(encoded.encode("utf-8")) < config.SOCKET_QUEUE_MAX_BYTES // 2
     _stop(session)

@@ -6,6 +6,7 @@ import threading
 import time
 
 from simple_network_dashboard import config, main
+from simple_network_dashboard.delivery_queue import DeliveryQueue
 from simple_network_dashboard.ssh_manager import SSHManager, _Session
 from simple_network_dashboard.terminal_history import trim_to_budget
 from simple_network_dashboard.ws_manager import _WSManager
@@ -69,6 +70,21 @@ def test_worker_pushes_reach_broadcast_in_order_without_merging():
     assert asyncio.run(exercise()) == [
         {"type": "one"}, {"type": "two"}, {"type": "three"},
     ]
+
+
+def test_delivery_queue_counts_utf8_bytes(monkeypatch):
+    message = {"data": "é" * 10}
+    size = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
+    monkeypatch.setattr(config, "DELIVERY_QUEUE_MAX_BYTES", 80)
+    queue = DeliveryQueue(None, None)
+    queue._loop = _OpenLoop()
+    queue.push(message)
+    assert queue.bytes == size
+    attempts = iter((True, False))
+    assert queue.push_terminal(message, lambda: next(attempts)) is True
+    assert list(queue.queue) == [(message, size), (message, size)]
+    assert queue.bytes == 2 * size
+    assert 2 * len(json.dumps(message)) > 80
 
 
 def test_terminal_byte_and_item_limits_reserve_capacity_for_non_terminal(monkeypatch):
@@ -280,6 +296,41 @@ def test_init_precedes_held_broadcasts_and_cached_metrics():
     ]
 
 
+def test_socket_queues_and_sends_utf8_bytes():
+    async def exercise():
+        manager = _WSManager()
+        socket = _Socket()
+        sent = []
+        pending_bytes = []
+        delivered = asyncio.Event()
+
+        async def record(data):
+            sent.append(data)
+            pending_bytes.append(state.queued_bytes)
+            if len(sent) == 2:
+                delivered.set()
+
+        socket.send_text = record
+        await manager.connect(socket)
+        init = {"type": "init", "text": "é"}
+        broadcast = {"type": "devices", "text": "é😀"}
+        await manager.send_init(socket, init)
+        state = manager._states[socket]
+        init_size = len(json.dumps(init, ensure_ascii=False).encode("utf-8"))
+        assert state.queued_bytes == init_size
+        await manager.broadcast(broadcast)
+        broadcast_size = len(json.dumps(broadcast, ensure_ascii=False).encode("utf-8"))
+        assert state.queued_bytes == init_size + broadcast_size
+        await asyncio.wait_for(delivered.wait(), 1)
+        assert state.queued_bytes == 0
+        assert pending_bytes == [broadcast_size, 0]
+        assert sent == [json.dumps(msg, ensure_ascii=False) for msg in (init, broadcast)]
+        assert socket.closed == []
+        manager.drop(socket)
+
+    asyncio.run(exercise())
+
+
 def test_a_failed_delivery_does_not_stop_later_messages():
     async def exercise():
         delivered, logged = [], []
@@ -331,6 +382,59 @@ def test_init_frame_with_config_and_history_at_their_caps_is_delivered():
     assert len(socket.frames) == 2
 
 
+def test_init_and_devices_broadcast_fit_at_restore_ceiling():
+    from simple_network_dashboard.persistence import _norm
+
+    devices = [_norm({"id": f"dev_{index:012x}", "name": "Device", "host": "192.0.2.1",
+                      "username": "tester", "commands": [{"name": "Command", "command": "é"}]})
+               for index in range(config.MAX_RESTORE_DEVICES)]
+    remaining = config.MAX_RESTORE_CONFIG_BYTES - config.socket_json_size(devices)
+    for device in devices:
+        extra = min(remaining, 2 * (config.MAX_COMMAND_LEN - 1))
+        device["commands"][0]["command"] += "é" * (extra // 2) + "x" * (extra % 2)
+        remaining -= extra
+    assert config.socket_json_size(devices) == config.MAX_RESTORE_CONFIG_BYTES
+    ids = [device["id"] for device in devices]
+    terminals = [
+        {"device_id": device_id, "run_id": "r" * 22, "cols": 120, "rows": 30,
+         "label": "Command", "lines": [], "partial": "é" * config.TERM_HISTORY_MAX_LINE_CHARS,
+         "fullscreen": False, "seq": 1}
+        for device_id in ids
+    ]
+    trim_to_budget(terminals, config.TERM_INIT_HISTORY_MAX_CHARS)
+    history_size = config.socket_json_size(terminals)
+    assert config.TERM_INIT_HISTORY_MAX_CHARS - 4096 < history_size <= config.TERM_INIT_HISTORY_MAX_CHARS
+    frame = {
+        "type": "init", "devices": devices, "version": main.APP_VERSION, "boot_id": "b" * 32,
+        "ssh_connected": ids, "ssh_running": ids, "ssh_terminals": terminals, "ssh_locked": ids,
+        "debug": False, "debug_failed": False, "auto_update_check": True, "update": None,
+        "storage_warning": None, "recovery_mode": False, "restore_recovery_failed": False,
+        "recovery_retry_available": False, "recovered_notice": None,
+    }
+    broadcast = {"type": "devices", "devices": devices}
+    expected_bytes = sum(len(json.dumps(msg, ensure_ascii=False).encode("utf-8"))
+                         for msg in (frame, broadcast))
+    assert expected_bytes < config.SOCKET_QUEUE_MAX_BYTES
+
+    async def exercise():
+        manager = _WSManager()
+        socket = _Socket()
+        await manager.connect(socket)
+        await manager.send_init(socket, frame)
+        await manager.broadcast(broadcast)
+        assert manager._states[socket].queued_bytes == expected_bytes
+        for _ in range(100):
+            if len(socket.frames) == 2:
+                break
+            await asyncio.sleep(0)
+        assert socket.frames == [frame, broadcast]
+        assert socket.closed == []
+        assert manager._states[socket].queued_bytes == 0
+        manager.drop(socket)
+
+    asyncio.run(exercise())
+
+
 def test_init_frame_with_many_long_unfinished_lines_and_config_at_cap_is_delivered():
     config_at_cap = [{"id": "d", "name": "n", "commands": []}]
     filler = config.MAX_CONFIG_BYTES - len(json.dumps(config_at_cap)) - 20
@@ -344,7 +448,7 @@ def test_init_frame_with_many_long_unfinished_lines_and_config_at_cap_is_deliver
     assert len(json.dumps(terminals)) > config.SOCKET_QUEUE_MAX_BYTES
 
     trim_to_budget(terminals, config.TERM_INIT_HISTORY_MAX_CHARS)
-    assert len(json.dumps(terminals)) <= config.TERM_INIT_HISTORY_MAX_CHARS
+    assert len(json.dumps(terminals, ensure_ascii=False).encode("utf-8")) <= config.TERM_INIT_HISTORY_MAX_CHARS
     frame = {"type": "init", "devices": config_at_cap, "ssh_terminals": terminals}
 
     async def exercise():
