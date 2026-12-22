@@ -1055,7 +1055,7 @@ undo_dashboard_ufw_change() {
         return 1
     fi
     if [ "$UFW_SNAPSHOT_LEGACY" = true ]; then
-        current=$(sed 's/ (v6)$//' <<< "$current" | sort -u)
+        current=$(sort -u <<< "${current// (v6)/}")
     fi
     missing_ports=$(
         while IFS= read -r entry; do
