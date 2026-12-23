@@ -36,6 +36,7 @@ APP_DIR="$TEST_ROOT/app"
 UNIT_DEST="$TEST_ROOT/unit"
 INSTALL_STATE_DIR="$TEST_ROOT/etc"
 INSTALL_STATE="$INSTALL_STATE_DIR/install-state"
+UNINSTALL_MARKER="$INSTALL_STATE_DIR/uninstalling"
 MOCK_USER=false
 MOCK_GROUP=false
 MOCK_UID=999
@@ -60,6 +61,10 @@ getent() {{
 }}
 stat() {{ printf '%s\\n' "$MOCK_STAT"; }}
 chown() {{ :; }}
+sync() {{
+    case "$1" in "$INSTALL_STATE_DIR"/.uninstalling.*) return 0 ;; esac
+    command sync "$@"
+}}
 chmod() {{ :; }}
 groupadd() {{ MOCK_GROUP=true; }}
 useradd() {{ MOCK_USER=true; }}

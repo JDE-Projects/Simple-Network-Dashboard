@@ -8,6 +8,7 @@ SERVICE_NAME="simple-network-dashboard"
 RESET_COMMAND="/usr/local/sbin/snd-reset-password"
 RESET_COMMAND_MARKER="# Simple Network Dashboard managed password reset command v1"
 INSTALL_STATE="/etc/simple-network-dashboard/install-state"
+UNINSTALL_MARKER="/etc/simple-network-dashboard/uninstalling"
 CADDY_APP_CONFIG="/etc/caddy/simple-network-dashboard.caddy"
 CADDY_IMPORT_LINE="import ${CADDY_APP_CONFIG}"
 UFW_COMMENT="Simple Network Dashboard HTTPS"
@@ -21,6 +22,96 @@ CADDY_CONFIG_DIR="/etc/caddy"
 # How long apt-get waits for another package manager (such as Ubuntu's daily
 # automatic update) to release its lock before giving up, in seconds.
 APT_LOCK_WAIT_SECONDS=300
+# dpkg keeps pending work here; files in it mean a package job was cut off.
+DPKG_UPDATES_DIR="/var/lib/dpkg/updates"
+
+# True when an earlier package job was cut off and dpkg needs
+# "dpkg --configure -a" before apt will remove anything: either dpkg has
+# unfinished work queued, or a package is left half-installed or
+# half-configured.
+dpkg_was_interrupted() {
+    local audit_output
+
+    if [ -d "$DPKG_UPDATES_DIR" ] \
+        && [ -n "$(find "$DPKG_UPDATES_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+        return 0
+    fi
+    audit_output=$(dpkg --audit 2>/dev/null) || true
+    [ -n "$audit_output" ]
+}
+
+read_uninstall_marker() {
+    local metadata contents
+    local -a lines
+
+    [ -f "$UNINSTALL_MARKER" ] && [ ! -L "$UNINSTALL_MARKER" ] || return 1
+    metadata=$(stat -c '%u:%g:%a' "$UNINSTALL_MARKER") || return 1
+    [ "$metadata" = "0:0:600" ] || return 1
+    contents=$(cat -- "$UNINSTALL_MARKER") || return 1
+    mapfile -t lines <<< "$contents" || return 1
+    [ "${#lines[@]}" -eq 2 ] \
+        && [[ "${lines[0]}" =~ ^caddy_intent=(remove|keep)$ ]] \
+        && [[ "${lines[1]}" =~ ^account_deletion=(pending|started)$ ]] || return 1
+    RECORDED_CADDY_INTENT="${lines[0]#caddy_intent=}"
+    ACCOUNT_DELETION="${lines[1]#account_deletion=}"
+}
+
+write_uninstall_marker() {
+    local state_dir="${UNINSTALL_MARKER%/*}" staged
+
+    if [ ! -e "$state_dir" ] && [ ! -L "$state_dir" ]; then
+        mkdir -m 0755 -- "$state_dir" && chown root:root -- "$state_dir" \
+            && chmod 0755 -- "$state_dir" || return 1
+    fi
+    [ -d "$state_dir" ] && [ ! -L "$state_dir" ] || return 1
+    staged=$(mktemp "$state_dir/.uninstalling.XXXXXX") || return 1
+    if ! printf 'caddy_intent=%s\naccount_deletion=%s\n' "$1" "$2" > "$staged" \
+        || ! chown root:root -- "$staged" || ! chmod 0600 -- "$staged" \
+        || ! sync "$staged" || ! mv -f -T -- "$staged" "$UNINSTALL_MARKER"; then
+        if ! rm -f -- "$staged"; then
+            echo "Error: remove the unused marker staging file by hand: $staged"
+        fi
+        return 1
+    fi
+    # Flush the rename and, if newly created, the state directory's entry.
+    sync || return 1
+}
+
+report_unfinished_uninstall() {
+    local path
+
+    if [ ! -e "$UNINSTALL_MARKER" ] && [ ! -L "$UNINSTALL_MARKER" ]; then
+        return 0
+    fi
+    echo "The uninstall is not finished. The marker remains at $UNINSTALL_MARKER."
+    for path in "$APP_DIR" "$APP_DIR.rollback" "$APP_DIR.rollback.discard" \
+        "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/$SERVICE_NAME.service" \
+        "$RESET_COMMAND" "$INSTALL_STATE" "$CADDY_APP_CONFIG"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            echo "Remaining path: $path"
+        fi
+    done
+    if [ "${CADDY_REMOVAL_STATUS:-}" = failed ] || [ "${CADDY_INTENT:-keep}" = remove ]; then
+        for path in "$CADDY_HOME" "$CADDY_CONFIG_DIR" "$CADDY_APT_SOURCE" "$CADDY_APT_KEYRING"; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+                echo "Remaining Caddy path: $path"
+            fi
+        done
+    fi
+    if [ "${DPKG_INTERRUPTED:-false}" = true ]; then
+        echo "First repair the interrupted package system: sudo dpkg --configure -a"
+    fi
+    echo "Fix the problem above, then run from this release package folder:"
+    if [ "${CADDY_REMOVAL_STATUS:-}" = failed ] \
+        || { [ "${CADDY_INTENT:-${RECORDED_CADDY_INTENT:-keep}}" = remove ] \
+            && [ "${CADDY_REMOVAL_STATUS:-}" != incomplete ] \
+            && [ "${CADDY_REMOVAL_STATUS:-}" != removed ] \
+            && [ "${CADDY_REMOVAL_STATUS:-}" != absent ]; }; then
+        echo "  sudo bash uninstall.sh --yes --remove-caddy"
+    else
+        echo "  sudo bash uninstall.sh --yes"
+    fi
+}
 
 is_owned_caddy_app_config() {
     local metadata
@@ -159,6 +250,15 @@ publish_caddyfile() {
     fi
 }
 
+reload_caddy_on_resume() {
+    if [ "${MARKER_EXISTED:-false}" = true ] && systemctl is-active --quiet caddy; then
+        if ! systemctl reload caddy; then
+            echo "Error: Caddy reload failed while resuming cleanup of ${CADDY_CONFIG_PATH:-$CADDY_CONFIG_DIR}."
+            return 1
+        fi
+    fi
+}
+
 remove_dashboard_caddy_integration() {
     local config_dir staged_caddyfile backup_caddyfile backup_app_config had_app_config=false import_counts import_count managed_import_count validate_output
     local restore_failed=false leftover_only=false global_block block_end app_config_moved=false
@@ -168,7 +268,8 @@ remove_dashboard_caddy_integration() {
         return 1
     fi
     if [ ! -e "$CADDY_APP_CONFIG" ] && ! command -v caddy &>/dev/null; then
-        return 0
+        reload_caddy_on_resume
+        return $?
     fi
     if ! inspect_caddy_for_cleanup; then
         return 1
@@ -183,14 +284,14 @@ remove_dashboard_caddy_integration() {
     if [ "$managed_import_count" -eq 0 ] && [ ! -e "$CADDY_APP_CONFIG" ]; then
         leftover_only=true
         case "$global_block" in
-            absent) return 0 ;;
+            absent) reload_caddy_on_resume; return $? ;;
             changed)
                 echo "Caddy's global options block added by the dashboard was kept because it has been changed."
-                return 0
+                reload_caddy_on_resume; return $?
                 ;;
             shared)
                 echo "Caddy's global options block added by the dashboard was kept because other Caddy configuration remains."
-                return 0
+                reload_caddy_on_resume; return $?
                 ;;
         esac
     fi
@@ -231,7 +332,7 @@ remove_dashboard_caddy_integration() {
         fi
     fi
     if [ "$leftover_only" = true ] && [ "$global_block" != removed ]; then
-        return 0
+        reload_caddy_on_resume; return $?
     fi
     # Caddy's output is shown only when the check fails. On success it is
     # routine log chatter, plus a "not formatted" warning about the temporary
@@ -330,15 +431,15 @@ resolve_caddy_removal_intent() {
 
     CADDY_INTENT=keep
     if [ "$CADDY_REMOVAL_ELIGIBLE" != true ]; then
-        if [ "$REMOVE_CADDY_REQUESTED" = true ]; then
+        if [ "$REMOVE_CADDY_REQUESTED" = true ] || [ "${RECORDED_CADDY_INTENT:-keep}" = remove ]; then
             echo "Caddy will be kept because there is no record that this dashboard installed it."
         fi
         return 0
     fi
 
-    if [ "$REMOVE_CADDY_REQUESTED" = true ]; then
+    if [ "$REMOVE_CADDY_REQUESTED" = true ] || [ "${RECORDED_CADDY_INTENT:-keep}" = remove ]; then
         CADDY_INTENT=remove
-    elif [ "$AUTO_YES" = false ]; then
+    elif [ "${MARKER_EXISTED:-false}" = false ] && [ "$AUTO_YES" = false ]; then
         # A closed or non-interactive input stream defaults to keeping Caddy.
         if ! read -r -p "This dashboard installed the Caddy web server. Remove Caddy and its certificate store too? It will be kept if anything else still uses it. [y/N] " remove_caddy_answer; then
             remove_caddy_answer="n"
@@ -473,7 +574,11 @@ remove_dashboard_caddy() {
         | { grep -v -E '^userdel: caddy mail spool \(.*\) not found[[:space:]]*$' || true; }
     purge_status=${PIPESTATUS[0]}
     if [ "$purge_status" -ne 0 ]; then
-        echo "Error: Caddy cleanup incomplete: the Caddy package was not removed; its certificate store at $CADDY_HOME and Caddy apt source files were left in place."
+        echo "Error: Caddy cleanup incomplete: the Caddy package was not removed; its certificate store at $CADDY_HOME and Caddy apt source files ($CADDY_APT_SOURCE, $CADDY_APT_KEYRING) were left in place."
+        if dpkg_was_interrupted; then
+            DPKG_INTERRUPTED=true
+            echo "The package system was interrupted, so apt cannot remove packages until it is repaired with: sudo dpkg --configure -a"
+        fi
         return 1
     fi
 
@@ -484,7 +589,7 @@ remove_dashboard_caddy() {
 
     # rm -f treats an already-absent file as success.
     if ! rm -f -- "$CADDY_APT_SOURCE" "$CADDY_APT_KEYRING"; then
-        echo "Error: one or more Caddy apt source files could not be removed."
+        echo "Error: one or more Caddy apt source files could not be removed: $CADDY_APT_SOURCE $CADDY_APT_KEYRING"
         failures="${failures:+$failures, }apt source files"
     fi
 
@@ -625,39 +730,62 @@ classify_uninstall_account_state() {
 
 remove_install_state() {
     if [ -f "$INSTALL_STATE" ] || [ -L "$INSTALL_STATE" ]; then
-        rm -f "$INSTALL_STATE"
-    fi
-    # Remove the dashboard-owned state directory once its record is gone, but
-    # only when it is empty so unexpected contents are left for inspection.
-    local state_dir
-    state_dir=$(dirname "$INSTALL_STATE")
-    if [ -d "$state_dir" ]; then
-        rmdir "$state_dir" 2>/dev/null || true
+        rm -f "$INSTALL_STATE" || return 1
     fi
 }
 
 remove_snd_identities_if_verified() {
     SND_IDENTITIES_REMOVED=false
     classify_uninstall_account_state
+    local group_entry group_status=0 user_status=0
     if [ "$REMOVE_SND_IDENTITIES" != true ]; then
-        echo "Retaining snd user and group because ${RETAIN_SND_REASON}."
-        return 0
+        if [ "${ACCOUNT_DELETION:-pending}" != started ] \
+            || { [ ! -e "$INSTALL_STATE" ] && [ ! -L "$INSTALL_STATE" ]; }; then
+            echo "Retaining snd user and group because ${RETAIN_SND_REASON}."
+            return 0
+        fi
+        getent passwd snd >/dev/null || user_status=$?
+        if [ "$CADDY_INSTALL_STATE_READ_SUCCEEDED" != true ] || [ "$user_status" -ne 2 ] || id snd &>/dev/null; then
+            echo "Error: cannot resume snd account cleanup because ${RETAIN_SND_REASON}. Record retained at $INSTALL_STATE."
+            return 1
+        fi
+    else
+        if ! write_uninstall_marker "${RECORDED_CADDY_INTENT:-keep}" started; then
+            echo "Error: could not mark snd account deletion as started at $UNINSTALL_MARKER. The snd identities were not removed."
+            return 1
+        fi
+        ACCOUNT_DELETION=started
+        # No -r: the account was created with --no-create-home. userdel may
+        # remove the group too. Filter only its notice about remaining members.
+        if ! userdel snd 2> >(grep -v -F 'not removed because it has other members' >&2); then
+            echo "Error: could not remove the verified snd user; the installation record was retained at $INSTALL_STATE."
+            return 1
+        fi
     fi
-
-    # No -r: the account was created with --no-create-home. userdel removes the
-    # snd group with the user when it has no other members. While another user
-    # is still a member, userdel keeps the group and says so; groupdel removes
-    # it next, so that one notice is filtered out.
-    if ! userdel snd 2> >(grep -v -F 'not removed because it has other members' >&2); then
-        echo "Error: could not remove the verified snd user; the installation record was retained."
+    group_entry=$(getent group snd) || group_status=$?
+    if [ "$group_status" -eq 0 ]; then
+        if [ "$(printf '%s\n' "$group_entry" | awk -F: 'NF >= 3 { print $3; exit }')" != "$RECORDED_SND_GID" ]; then
+            echo "Error: the snd group GID does not match the ownership record at $INSTALL_STATE. The group and record were retained."
+            return 1
+        fi
+        if ! groupdel snd; then
+            echo "Error: snd user was removed but the snd group remains; the installation record was retained at $INSTALL_STATE."
+            return 1
+        fi
+    elif [ "$group_status" -ne 2 ]; then
+        echo "Error: could not check the remaining snd group; the installation record was retained at $INSTALL_STATE."
         return 1
     fi
-    if getent group snd >/dev/null && ! groupdel snd; then
-        echo "Error: snd user was removed but the snd group remains; the installation record was retained."
+    if ! sync; then
+        echo "Error: could not flush snd account deletion. The record was retained at $INSTALL_STATE."
         return 1
     fi
-    if ! remove_install_state; then
-        echo "Error: snd identities were removed but the installation record could not be removed."
+    # Keep the provenance record until any Caddy leftovers have been cleared.
+    # On a rerun, the started marker allows the already-deleted identities.
+    if [ "${CADDY_REMOVAL_STATUS:-}" = incomplete ]; then
+        echo "The installation record at $INSTALL_STATE was retained until Caddy cleanup finishes."
+    elif ! remove_install_state; then
+        echo "Error: snd identities were removed but the installation record could not be safely removed: $INSTALL_STATE."
         return 1
     fi
     SND_IDENTITIES_REMOVED=true
@@ -826,28 +954,44 @@ report_discarded_rollback_folder() {
     discard_dir=$(discarded_rollback_dir_path)
     if [ -d "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
         echo "The unfinished update's recovery was cancelled, so the application folder may hold a half-finished update."
-        echo "The previous version's saved copy is at $discard_dir. The installer will not restore from it, and deletes it the next time it runs."
-        echo "Fix the problem above and run the uninstaller again to finish the removal."
+        echo "The previous version's saved copy is at $discard_dir. The uninstall is not finished."
+        echo "Fix the problem above and run the uninstaller again to remove the saved copy: sudo bash uninstall.sh --yes"
     fi
 }
 
 main() {
 if ! require_root; then
+    report_unfinished_uninstall
     return 1
+fi
+
+parse_uninstall_flags "$@"
+MARKER_EXISTED=false
+RECORDED_CADDY_INTENT=keep
+ACCOUNT_DELETION=pending
+CADDY_REMOVAL_STATUS=""
+if [ -e "$UNINSTALL_MARKER" ] || [ -L "$UNINSTALL_MARKER" ]; then
+    MARKER_EXISTED=true
+    if ! read_uninstall_marker; then
+        echo "Error: unsafe, malformed or unreadable uninstall marker: $UNINSTALL_MARKER. Nothing was removed."
+        echo "Inspect and repair the marker before retrying: sudo ls -l -- \"$UNINSTALL_MARKER\""
+        report_unfinished_uninstall
+        exit 1
+    fi
 fi
 
 INSTALL_USER="${SUDO_USER:-$(logname 2>/dev/null || id -un)}"
 BACKUP_OWNER="$INSTALL_USER"
 BACKUP_GROUP=$(id -gn "$BACKUP_OWNER") || {
     echo "Error: could not determine the sudo user's backup group."
+    report_unfinished_uninstall
     exit 1
 }
 
 # Decide account deletion before any removal mutation.
 classify_uninstall_account_state
 
-# Parse flags and resolve the optional Caddy removal before the summary.
-parse_uninstall_flags "$@"
+# Resolve the optional Caddy removal before the summary.
 resolve_caddy_removal_eligibility
 resolve_caddy_removal_intent
 CADDY_PARTLY_REMOVED=false
@@ -863,6 +1007,7 @@ fi
 if ! rollback_folder_is_safe_to_remove; then
     echo "Error: ${APP_DIR}.rollback or ${APP_DIR}.rollback.discard is not a normal folder, so it was not touched. Nothing was removed."
     echo "Inspect it, remove it yourself, and run the uninstaller again."
+    report_unfinished_uninstall
     exit 1
 fi
 
@@ -906,9 +1051,14 @@ if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ] || command -v cadd
         else
             echo "Or, if nothing else uses Caddy, remove it completely. This deletes /etc/caddy (including any other sites) and the certificates in /var/lib/caddy:"
             echo "  sudo apt-get purge caddy"
+            if [ "$MARKER_EXISTED" = true ]; then
+                echo "If purge leaves $CADDY_APP_CONFIG, remove that leftover file by hand before retrying."
+                echo "  sudo rm -- \"$CADDY_APP_CONFIG\""
+            fi
             echo "  sudo bash uninstall.sh --yes --remove-caddy"
         fi
     fi
+    report_unfinished_uninstall
     exit 1
 fi
 
@@ -930,6 +1080,8 @@ echo "  - private runtime data: $DATA_DIR"
 echo "  - debug logs: $LOG_DIR"
 if [ "$REMOVE_SND_IDENTITIES" = true ]; then
     echo "  - verified service account and group: snd"
+elif [ "$ACCOUNT_DELETION" = started ] && [ "${CADDY_INSTALL_STATE_READ_SUCCEEDED:-false}" = true ]; then
+    echo "  - service account and group: resume interrupted cleanup if remaining IDs match"
 else
     echo "  - service account and group: retained because ${RETAIN_SND_REASON}"
 fi
@@ -981,6 +1133,7 @@ if [ "$HAS_CONFIG" = true ]; then
             || ! backup_private_config \
             || ! finalize_private_backup_dir; then
             echo "Error: configuration backup could not be completed safely. Nothing was removed."
+            report_unfinished_uninstall
             exit 1
         fi
 
@@ -999,13 +1152,29 @@ if [ "$AUTO_YES" = false ]; then
     if ! read -r -p "Remove Simple Network Dashboard now? [y/N] " CONFIRM; then
         echo "No confirmation received on a non-interactive input stream. Nothing was removed."
         echo "For an unattended removal, re-run with: sudo bash uninstall.sh --yes"
+        report_unfinished_uninstall
         exit 1
     fi
     CONFIRM="${CONFIRM:-n}"
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
         echo "Aborted. Nothing was removed."
+        report_unfinished_uninstall
         exit 0
     fi
+fi
+
+if [ "$CADDY_INTENT" = remove ]; then
+    RECORDED_CADDY_INTENT=remove
+fi
+if ! write_uninstall_marker "$RECORDED_CADDY_INTENT" "$ACCOUNT_DELETION"; then
+    echo "Error: could not write uninstall marker at $UNINSTALL_MARKER. Nothing was removed."
+    if [ "$CADDY_INTENT" = remove ]; then
+        echo "Check the state directory, then run sudo bash uninstall.sh --yes --remove-caddy from this release package folder."
+    else
+        echo "Check the state directory, then run sudo bash uninstall.sh --yes from this release package folder."
+    fi
+    report_unfinished_uninstall
+    exit 1
 fi
 
 # Cancel an unfinished update's recovery before anything is removed, so the
@@ -1013,6 +1182,7 @@ fi
 if ! detach_rollback_folder; then
     echo "Error: could not set aside ${APP_DIR}.rollback. Nothing was removed."
     echo "Inspect it with: ls -la -- \"${APP_DIR}.rollback\" \"${APP_DIR}.rollback.discard\""
+    report_unfinished_uninstall
     exit 1
 fi
 
@@ -1024,6 +1194,7 @@ fi
 if ! remove_dashboard_caddy_integration; then
     echo "Error: dashboard Caddy integration cleanup failed. Application files were not removed."
     report_discarded_rollback_folder
+    report_unfinished_uninstall
     exit 1
 fi
 UFW_CLEANUP_FAILED=false
@@ -1041,18 +1212,41 @@ echo "Removing Simple Network Dashboard..."
 
 # Stop service
 if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-    systemctl stop "$SERVICE_NAME"
+    if ! systemctl stop "$SERVICE_NAME"; then
+        echo "Error: could not stop $SERVICE_NAME. Check with: systemctl status $SERVICE_NAME"
+        report_unfinished_uninstall
+        exit 1
+    fi
 fi
 
 # Disable service
 if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
-    systemctl disable "$SERVICE_NAME" --quiet
+    if ! systemctl disable "$SERVICE_NAME" --quiet; then
+        echo "Error: could not disable $SERVICE_NAME. Check with: systemctl status $SERVICE_NAME"
+        report_unfinished_uninstall
+        exit 1
+    fi
 fi
 
 # Remove service file
 if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
-    rm "/etc/systemd/system/$SERVICE_NAME.service"
-    systemctl daemon-reload
+    if ! rm "/etc/systemd/system/$SERVICE_NAME.service"; then
+        echo "Error: could not remove /etc/systemd/system/$SERVICE_NAME.service."
+        report_unfinished_uninstall
+        exit 1
+    fi
+fi
+if [ ! -e "/etc/systemd/system/$SERVICE_NAME.service" ] \
+    && [ ! -L "/etc/systemd/system/$SERVICE_NAME.service" ]; then
+    if ! systemctl daemon-reload; then
+        echo "Error: systemd daemon-reload failed after removing /etc/systemd/system/$SERVICE_NAME.service."
+        report_unfinished_uninstall
+        exit 1
+    fi
+else
+    echo "Error: /etc/systemd/system/$SERVICE_NAME.service remains. Inspect and remove it by hand before retrying."
+    report_unfinished_uninstall
+    exit 1
 fi
 systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
 
@@ -1060,23 +1254,37 @@ systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
 if ! remove_owned_reset_command; then
     echo "Error: could not remove the verified dashboard password-reset command. Application files were not removed."
     report_discarded_rollback_folder
+    report_unfinished_uninstall
     exit 1
 fi
 
 if [ -d "$APP_DIR" ]; then
-    rm -rf "$APP_DIR"
+    if ! rm -rf "$APP_DIR"; then
+        echo "Error: could not remove $APP_DIR."
+        report_unfinished_uninstall
+        exit 1
+    fi
 fi
 if ! remove_rollback_folder; then
     echo "Error: could not remove the leftover update rollback folder. Run the uninstaller again, or remove ${APP_DIR}.rollback.discard yourself."
+    report_unfinished_uninstall
     exit 1
 fi
 
 # Remove private state only after the optional backup above completes.
 if [ -d "$DATA_DIR" ]; then
-    rm -rf "$DATA_DIR"
+    if ! rm -rf "$DATA_DIR"; then
+        echo "Error: could not remove $DATA_DIR."
+        report_unfinished_uninstall
+        exit 1
+    fi
 fi
 if [ -d "$LOG_DIR" ]; then
-    rm -rf "$LOG_DIR"
+    if ! rm -rf "$LOG_DIR"; then
+        echo "Error: could not remove $LOG_DIR."
+        report_unfinished_uninstall
+        exit 1
+    fi
 fi
 
 CADDY_REMOVAL_STATUS=kept
@@ -1144,6 +1352,7 @@ if [ "$CADDY_REMOVAL_STATUS" = failed ]; then
 elif ! remove_snd_identities_if_verified; then
     echo ""
     echo "Application files were removed, but snd account cleanup was incomplete."
+    report_unfinished_uninstall
     exit 1
 fi
 
@@ -1171,13 +1380,25 @@ case "$CADDY_REMOVAL_STATUS" in
         ;;
     failed)
         echo "Caddy was not removed; see the error above. The snd account and the installation"
-        echo "record were kept, so the uninstaller can finish removing Caddy. If another"
-        echo "package manager was running, wait for it to finish. Then run the uninstaller again:"
+        echo "record were kept, so the uninstaller can finish removing Caddy."
+        if [ "${DPKG_INTERRUPTED:-false}" = true ]; then
+            echo "The package system was left interrupted. Repair it first with:"
+            echo "  sudo dpkg --configure -a"
+            echo "Then run the uninstaller again:"
+        else
+            echo "If another package manager was running, wait for it to finish. Then run the uninstaller again:"
+        fi
         echo "  sudo bash uninstall.sh --yes --remove-caddy"
         ;;
     incomplete)
         echo "Caddy was removed, but some of its files were left in place; see the error above."
+        for leftover in "$CADDY_HOME" "$CADDY_CONFIG_DIR" "$CADDY_APT_SOURCE" "$CADDY_APT_KEYRING"; do
+            if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+                echo "Caddy leftover: $leftover"
+            fi
+        done
         echo "Remove them by hand."
+        echo "Then run from this release package folder: sudo bash uninstall.sh --yes"
         ;;
 esac
 echo ""
@@ -1192,8 +1413,25 @@ if [ -n "$BACKUP_DIR" ]; then
     echo ""
     echo "Config backup: $BACKUP_DIR"
 fi
-if [ "$UFW_CLEANUP_FAILED" = true ] || [ "$CADDY_REMOVAL_STATUS" = failed ] \
-    || [ "$CADDY_REMOVAL_STATUS" = incomplete ]; then
+if [ "$CADDY_REMOVAL_STATUS" = failed ] || [ "$CADDY_REMOVAL_STATUS" = incomplete ]; then
+    report_unfinished_uninstall
+    exit 1
+fi
+if ! sync; then
+    echo "Error: could not flush the removal to disk."
+    report_unfinished_uninstall
+    exit 1
+fi
+if ! rm -f -- "$UNINSTALL_MARKER"; then
+    echo "Error: could not clear the uninstall marker at $UNINSTALL_MARKER."
+    report_unfinished_uninstall
+    exit 1
+fi
+# Leave any unexpected state files in place.
+if ! rmdir "${UNINSTALL_MARKER%/*}" 2>/dev/null && [ -d "${UNINSTALL_MARKER%/*}" ]; then
+    echo "The state directory remains at ${UNINSTALL_MARKER%/*}. Inspect its contents with: sudo ls -la -- \"${UNINSTALL_MARKER%/*}\""
+fi
+if [ "$UFW_CLEANUP_FAILED" = true ]; then
     exit 1
 fi
 }

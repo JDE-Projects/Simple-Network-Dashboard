@@ -2470,7 +2470,7 @@ test -z "$(report_discarded_rollback_folder)"
     assert result.returncode == 0, result.stderr
     assert "Cancelled the unfinished update's recovery" in result.stdout
     assert "The previous version's saved copy is at" in result.stdout
-    assert ".rollback.discard. The installer will not restore from it" in result.stdout
+    assert ".rollback.discard. The uninstall is not finished." in result.stdout
     assert "Removed the leftover update rollback folder" in result.stdout
 
 
