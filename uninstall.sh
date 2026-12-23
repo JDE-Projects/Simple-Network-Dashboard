@@ -729,26 +729,76 @@ remove_owned_reset_command() {
 }
 
 # An unfinished update can leave a saved copy of the old version beside the
-# application folder. It is a root-owned directory the installer creates; a
-# symbolic link or other file at that path is never followed or deleted.
-rollback_folder_is_safe_to_remove() {
-    local rollback_dir="${APP_DIR}.rollback"
-
-    if [ ! -e "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
-        return 0
-    fi
-    [ -d "$rollback_dir" ] && [ ! -L "$rollback_dir" ]
+# application folder, which the next install uses to put the old version
+# back. Once removal is confirmed, uninstall renames it to the discard path
+# in one step, so a cut-off uninstall never leaves the installer a folder to
+# restore from. Both are root-owned directories; a symbolic link or other file
+# at either path is never followed or deleted.
+rollback_dir_path() {
+    printf '%s\n' "${APP_DIR}.rollback"
 }
 
-remove_rollback_folder() {
-    local rollback_dir="${APP_DIR}.rollback"
+discarded_rollback_dir_path() {
+    printf '%s\n' "${APP_DIR}.rollback.discard"
+}
+
+path_is_absent_or_real_dir() {
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        return 0
+    fi
+    [ -d "$1" ] && [ ! -L "$1" ]
+}
+
+rollback_folder_is_safe_to_remove() {
+    path_is_absent_or_real_dir "$(rollback_dir_path)" \
+        && path_is_absent_or_real_dir "$(discarded_rollback_dir_path)"
+}
+
+# Called after the removal is confirmed and before anything is removed.
+detach_rollback_folder() {
+    local rollback_dir discard_dir
 
     if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
         return 1
     fi
-    if [ -d "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
-        rm -rf -- "$rollback_dir" || return 1
-        echo "Removed the leftover update rollback folder: $rollback_dir"
+    rollback_dir=$(rollback_dir_path)
+    discard_dir=$(discarded_rollback_dir_path)
+    if [ ! -d "$rollback_dir" ] || [ -L "$rollback_dir" ]; then
+        return 0
+    fi
+    # A copy discarded by an earlier, cut-off uninstall is older than this one.
+    if [ -d "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
+        rm -rf -- "$discard_dir" || return 1
+    fi
+    mv -T -- "$rollback_dir" "$discard_dir" || return 1
+    sync || return 1
+    echo "Cancelled the unfinished update's recovery. Its saved copy of the previous version is at $discard_dir until removal finishes."
+}
+
+remove_rollback_folder() {
+    local path
+
+    if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
+        return 1
+    fi
+    for path in "$(rollback_dir_path)" "$(discarded_rollback_dir_path)"; do
+        if [ -d "$path" ] && [ ! -L "$path" ]; then
+            rm -rf -- "$path" || return 1
+            echo "Removed the leftover update rollback folder: $path"
+        fi
+    done
+}
+
+# The application folder left beside a discarded copy may be a half-finished
+# update, so a stopped uninstall says where the previous version's copy went.
+report_discarded_rollback_folder() {
+    local discard_dir
+
+    discard_dir=$(discarded_rollback_dir_path)
+    if [ -d "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
+        echo "The unfinished update's recovery was cancelled, so the application folder may hold a half-finished update."
+        echo "The previous version's saved copy is at $discard_dir. The installer will not restore from it, and deletes it the next time it runs."
+        echo "Fix the problem above and run the uninstaller again to finish the removal."
     fi
 }
 
@@ -782,7 +832,7 @@ fi
 # Checked before the summary so an unsafe path stops the run before anything
 # is removed.
 if ! rollback_folder_is_safe_to_remove; then
-    echo "Error: ${APP_DIR}.rollback is not a normal folder, so it was not touched. Nothing was removed."
+    echo "Error: ${APP_DIR}.rollback or ${APP_DIR}.rollback.discard is not a normal folder, so it was not touched. Nothing was removed."
     echo "Inspect it, remove it yourself, and run the uninstaller again."
     exit 1
 fi
@@ -843,6 +893,9 @@ echo "  - systemd service: $SERVICE_NAME"
 echo "  - application directory: $APP_DIR (including venv)"
 if [ -e "${APP_DIR}.rollback" ] || [ -L "${APP_DIR}.rollback" ]; then
     echo "  - leftover update rollback folder: ${APP_DIR}.rollback"
+fi
+if [ -e "${APP_DIR}.rollback.discard" ] || [ -L "${APP_DIR}.rollback.discard" ]; then
+    echo "  - rollback folder discarded by an earlier uninstall: ${APP_DIR}.rollback.discard"
 fi
 echo "  - private runtime data: $DATA_DIR"
 echo "  - debug logs: $LOG_DIR"
@@ -926,6 +979,14 @@ if [ "$AUTO_YES" = false ]; then
     fi
 fi
 
+# Cancel an unfinished update's recovery before anything is removed, so the
+# next install cannot put back what this uninstall has already taken away.
+if ! detach_rollback_folder; then
+    echo "Error: could not set aside ${APP_DIR}.rollback. Nothing was removed."
+    echo "Inspect it with: ls -la -- \"${APP_DIR}.rollback\" \"${APP_DIR}.rollback.discard\""
+    exit 1
+fi
+
 # Remove only the dashboard-owned proxy integration and labelled firewall
 # rules before application files are touched. A failed Caddy cleanup leaves
 # the installation in place for an administrator to inspect and retry. A
@@ -933,6 +994,7 @@ fi
 # firewall steps are printed as the uninstaller exits, which is then non-zero.
 if ! remove_dashboard_caddy_integration; then
     echo "Error: dashboard Caddy integration cleanup failed. Application files were not removed."
+    report_discarded_rollback_folder
     exit 1
 fi
 UFW_CLEANUP_FAILED=false
@@ -968,6 +1030,7 @@ systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
 # Remove app directory
 if ! remove_owned_reset_command; then
     echo "Error: could not remove the verified dashboard password-reset command. Application files were not removed."
+    report_discarded_rollback_folder
     exit 1
 fi
 
@@ -975,7 +1038,7 @@ if [ -d "$APP_DIR" ]; then
     rm -rf "$APP_DIR"
 fi
 if ! remove_rollback_folder; then
-    echo "Error: could not remove ${APP_DIR}.rollback. Remove it yourself."
+    echo "Error: could not remove the leftover update rollback folder. Run the uninstaller again, or remove ${APP_DIR}.rollback.discard yourself."
     exit 1
 fi
 
