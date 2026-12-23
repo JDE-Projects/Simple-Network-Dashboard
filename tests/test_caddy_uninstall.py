@@ -108,9 +108,9 @@ def test_uninstall_failed_publication_and_caddyfile_restore_keeps_backup() -> No
         + r'''
 cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
 cp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
-cp() {
+mv() {
     [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1
-    command cp "$@"
+    command mv "$@"
 }
 if remove_dashboard_caddy_integration > "$TEST_ROOT/output"; then exit 10; fi
 cat "$TEST_ROOT/output"
@@ -654,14 +654,13 @@ caddy() {{
     if [ -s "$3" ]; then echo unexpected-staged-content >&2; return 1; fi
     [ "$failure" != validate ]
 }}
-cp() {{
+mv() {{
     if [ "$failure" = publish ] && [ "${{@: -1}}" = "$CADDY_CONFIG_PATH" ] \\
         && [[ "${{@: -2:1}}" != *-backup.* ]]; then
-        # Simulate a failed publication after a partial write.
-        printf 'partial' > "$CADDY_CONFIG_PATH"
+        # Simulate a failed publication of the cleaned Caddyfile.
         return 1
     fi
-    command cp "$@"
+    command mv "$@"
 }}
 systemctl() {{
     [ "$1" = reload ] || return 1

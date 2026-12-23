@@ -441,13 +441,16 @@ def test_phase_two_uses_official_caddy_repository_and_https_output() -> None:
 def test_fresh_caddy_install_uses_prerequisites_and_reinspects() -> None:
     result = _run_install(
         r'''
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
 CADDY_STATE=fresh
 apt-get() { printf 'apt %s\n' "$*"; }
 curl() { printf 'curl %s\n' "$*"; }
 gpg() { cat >/dev/null; }
 chmod() { :; }
 install() { :; }
-inspect_caddy_state() { CADDY_STATE=compatible; CADDY_BINARY=caddy; }
+printf 'stock\n' > "$tmp/Caddyfile"
+inspect_caddy_state() { CADDY_STATE=compatible; CADDY_BINARY=caddy; CADDY_CONFIG_PATH="$tmp/Caddyfile"; }
 install_caddy_if_fresh
 '''
     )
@@ -504,12 +507,12 @@ curl() { : > "${@: -1}"; }
 gpg() { :; }
 chmod() { :; }
 printf ':80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n' > "$tmp/Caddyfile"
-install() {
-    if [ "$5" = "$tmp/Caddyfile" ]; then cp -- "$4" "$5"; fi
-}
+install() { :; }
 inspect_caddy_state() { CADDY_STATE=compatible; CADDY_BINARY=caddy; CADDY_CONFIG_PATH="$tmp/Caddyfile"; }
 install_caddy_if_fresh
 cat "$tmp/Caddyfile"
+leftovers=("$tmp"/.simple-network-dashboard-Caddyfile-*)
+[ ! -e "${leftovers[0]}" ] || echo leftover-temp-file
 rm -rf "$tmp"
 '''
     )
@@ -615,9 +618,9 @@ def test_proxy_failed_publication_and_caddyfile_restore_keeps_backups() -> None:
         _CADDY_PUBLICATION_SETUP
         + r'''
 cp "$CADDY_CONFIG_PATH" "$tmp/original-caddy"
-cp() {
+mv() {
     [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1
-    command cp "$@"
+    command mv "$@"
 }
 if write_caddy_proxy_config > "$tmp/output"; then exit 10; fi
 cat "$tmp/output"
@@ -730,6 +733,136 @@ cmp "$tmp/target" "$tmp/original"
     assert "Error:" in result.stdout
 
 
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+def test_publish_caddyfile_replaces_by_rename_and_cleans_up(script: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    result = run(
+        r"""
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+printf 'original\n' > "$CADDY_CONFIG_PATH"
+printf 'replacement\n' > "$tmp/source"
+mv() { printf 'mv %s\n' "${@: -1}"; command mv "$@"; }
+publish_caddyfile "$tmp/source"
+cmp "$CADDY_CONFIG_PATH" "$tmp/source"
+leftovers=("$tmp"/.simple-network-dashboard-Caddyfile-*)
+[ ! -e "${leftovers[0]}" ]
+"""
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mv " in result.stdout
+    assert "Note:" not in result.stdout
+
+
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+@pytest.mark.parametrize("step", ["copy", "rename", "flush"])
+def test_failed_publish_caddyfile_keeps_original_whole(script: str, step: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    failure = {
+        "copy": 'cp() { [ "${@: -2:1}" != "$tmp/source" ] || return 1; command cp "$@"; }',
+        "rename": 'mv() { return 1; }',
+        "flush": 'sync() { return 1; }',
+    }[step]
+    result = run(
+        r"""
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+printf 'original\n' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$tmp/original"
+printf 'replacement\n' > "$tmp/source"
+"""
+        + failure
+        + r"""
+if publish_caddyfile "$tmp/source"; then exit 10; fi
+cmp "$CADDY_CONFIG_PATH" "$tmp/original"
+leftovers=("$tmp"/.simple-network-dashboard-Caddyfile-*)
+[ ! -e "${leftovers[0]}" ]
+"""
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error:" in result.stdout
+
+
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+def test_failed_final_flush_after_rename_is_reported(script: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    result = run(
+        r"""
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+printf 'original\n' > "$CADDY_CONFIG_PATH"
+printf 'replacement\n' > "$tmp/source"
+sync_count=0
+sync() { sync_count=$((sync_count + 1)); [ "$sync_count" -lt 2 ]; }
+if publish_caddyfile "$tmp/source"; then exit 10; fi
+cmp "$CADDY_CONFIG_PATH" "$tmp/source"
+"""
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "could not flush the new Caddyfile to disk" in result.stdout
+
+
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+def test_publish_caddyfile_notes_other_hard_links(script: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    result = run(
+        r"""
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+printf 'original\n' > "$CADDY_CONFIG_PATH"
+ln "$CADDY_CONFIG_PATH" "$tmp/second-name" || exit 77
+[ "$(stat -c %h "$CADDY_CONFIG_PATH")" -gt 1 ] || exit 77
+printf 'replacement\n' > "$tmp/source"
+publish_caddyfile "$tmp/source"
+cmp "$CADDY_CONFIG_PATH" "$tmp/source"
+"""
+    )
+
+    if result.returncode == 77:
+        pytest.skip("This file system cannot make hard links")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Note: the Caddyfile had other hard links" in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux file modes are required")
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+def test_publish_caddyfile_keeps_owner_mode_and_access_list(script: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    result = run(
+        r"""
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+printf 'original\n' > "$CADDY_CONFIG_PATH"
+chmod 0640 "$CADDY_CONFIG_PATH"
+has_acl=false
+if command -v setfacl >/dev/null && setfacl -m u:root:r "$CADDY_CONFIG_PATH" 2>/dev/null; then
+    has_acl=true
+fi
+before_owner=$(stat -c '%u:%g' "$CADDY_CONFIG_PATH")
+before_mode=$(stat -c %a "$CADDY_CONFIG_PATH")
+printf 'replacement\n' > "$tmp/source"
+chmod 0600 "$tmp/source"
+publish_caddyfile "$tmp/source"
+cmp "$CADDY_CONFIG_PATH" "$tmp/source"
+[ "$(stat -c '%u:%g' "$CADDY_CONFIG_PATH")" = "$before_owner" ]
+[ "$(stat -c %a "$CADDY_CONFIG_PATH")" = "$before_mode" ]
+if [ "$has_acl" = true ]; then
+    getfacl -c "$CADDY_CONFIG_PATH" | grep -Fxq 'user:root:r--'
+fi
+"""
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Linux file modes are required")
 def test_proxy_publication_preserves_restricted_caddyfile_mode() -> None:
     result = _run_install(
@@ -752,10 +885,13 @@ def test_failed_proxy_publication_restore_preserves_restricted_caddyfile_mode() 
         + r'''
 chmod 0640 "$CADDY_CONFIG_PATH"
 cp "$CADDY_CONFIG_PATH" "$tmp/original"
-cp() {
-    command cp "$@" || return 1
-    if [ "${@: -1}" = "$CADDY_CONFIG_PATH" ] && [[ "${@: -2:1}" == */.simple-network-dashboard-Caddyfile.* ]]; then
-        return 1
+rename_count=0
+mv() {
+    command mv "$@" || return 1
+    if [ "${@: -1}" = "$CADDY_CONFIG_PATH" ]; then
+        rename_count=$((rename_count + 1))
+        # The new Caddyfile lands, then publication reports failure.
+        [ "$rename_count" -ne 1 ] || return 1
     fi
 }
 if write_caddy_proxy_config; then exit 10; fi
@@ -837,12 +973,12 @@ install() {{
     if [ "$publish_count" -eq {failed_publication} ]; then return 1; fi
     command cp "${{@: -2:1}}" "${{@: -1}}"
 }}
-cp() {{
+mv() {{
     if [ "${{@: -1}}" = "$CADDY_CONFIG_PATH" ]; then
         publish_count=$((publish_count + 1))
         if [ "$publish_count" -eq {failed_publication} ]; then return 1; fi
     fi
-    command cp "$@"
+    command mv "$@"
 }}
 if write_caddy_proxy_config; then exit 10; fi
 cmp "$CADDY_CONFIG_PATH" "$tmp/original"
@@ -979,9 +1115,9 @@ caddy() { :; }
 install() {
     command cp "${@: -2:1}" "${@: -1}"
 }
-cp() {
+mv() {
     [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1
-    command cp "$@"
+    command mv "$@"
 }
 if write_caddy_proxy_config; then exit 10; fi
 rm -rf "$tmp"
