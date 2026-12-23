@@ -885,10 +885,13 @@ def test_failed_proxy_publication_restore_preserves_restricted_caddyfile_mode() 
         + r'''
 chmod 0640 "$CADDY_CONFIG_PATH"
 cp "$CADDY_CONFIG_PATH" "$tmp/original"
-cp() {
-    command cp "$@" || return 1
-    if [ "${@: -1}" = "$CADDY_CONFIG_PATH" ] && [[ "${@: -2:1}" == */.simple-network-dashboard-Caddyfile.* ]]; then
-        return 1
+rename_count=0
+mv() {
+    command mv "$@" || return 1
+    if [ "${@: -1}" = "$CADDY_CONFIG_PATH" ]; then
+        rename_count=$((rename_count + 1))
+        # The new Caddyfile lands, then publication reports failure.
+        [ "$rename_count" -ne 1 ] || return 1
     fi
 }
 if write_caddy_proxy_config; then exit 10; fi
