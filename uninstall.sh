@@ -22,6 +22,23 @@ CADDY_CONFIG_DIR="/etc/caddy"
 # How long apt-get waits for another package manager (such as Ubuntu's daily
 # automatic update) to release its lock before giving up, in seconds.
 APT_LOCK_WAIT_SECONDS=300
+# dpkg keeps pending work here; files in it mean a package job was cut off.
+DPKG_UPDATES_DIR="/var/lib/dpkg/updates"
+
+# True when an earlier package job was cut off and dpkg needs
+# "dpkg --configure -a" before apt will remove anything: either dpkg has
+# unfinished work queued, or a package is left half-installed or
+# half-configured.
+dpkg_was_interrupted() {
+    local audit_output
+
+    if [ -d "$DPKG_UPDATES_DIR" ] \
+        && [ -n "$(find "$DPKG_UPDATES_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+        return 0
+    fi
+    audit_output=$(dpkg --audit 2>/dev/null) || true
+    [ -n "$audit_output" ]
+}
 
 read_uninstall_marker() {
     local metadata contents
@@ -80,6 +97,9 @@ report_unfinished_uninstall() {
                 echo "Remaining Caddy path: $path"
             fi
         done
+    fi
+    if [ "${DPKG_INTERRUPTED:-false}" = true ]; then
+        echo "First repair the interrupted package system: sudo dpkg --configure -a"
     fi
     echo "Fix the problem above, then run from this release package folder:"
     if [ "${CADDY_REMOVAL_STATUS:-}" = failed ] \
@@ -555,6 +575,10 @@ remove_dashboard_caddy() {
     purge_status=${PIPESTATUS[0]}
     if [ "$purge_status" -ne 0 ]; then
         echo "Error: Caddy cleanup incomplete: the Caddy package was not removed; its certificate store at $CADDY_HOME and Caddy apt source files ($CADDY_APT_SOURCE, $CADDY_APT_KEYRING) were left in place."
+        if dpkg_was_interrupted; then
+            DPKG_INTERRUPTED=true
+            echo "The package system was interrupted, so apt cannot remove packages until it is repaired with: sudo dpkg --configure -a"
+        fi
         return 1
     fi
 
@@ -1356,8 +1380,14 @@ case "$CADDY_REMOVAL_STATUS" in
         ;;
     failed)
         echo "Caddy was not removed; see the error above. The snd account and the installation"
-        echo "record were kept, so the uninstaller can finish removing Caddy. If another"
-        echo "package manager was running, wait for it to finish. Then run the uninstaller again:"
+        echo "record were kept, so the uninstaller can finish removing Caddy."
+        if [ "${DPKG_INTERRUPTED:-false}" = true ]; then
+            echo "The package system was left interrupted. Repair it first with:"
+            echo "  sudo dpkg --configure -a"
+            echo "Then run the uninstaller again:"
+        else
+            echo "If another package manager was running, wait for it to finish. Then run the uninstaller again:"
+        fi
         echo "  sudo bash uninstall.sh --yes --remove-caddy"
         ;;
     incomplete)

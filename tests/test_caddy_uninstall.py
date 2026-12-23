@@ -709,3 +709,65 @@ if caddy_config_is_safe_to_remove; then exit 10; fi
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
     assert "no record that this dashboard installed it" in result.stdout
+
+
+# A purge cut off by a power loss leaves dpkg needing "dpkg --configure -a";
+# until then every apt removal fails, so rerunning alone would loop.
+@pytest.mark.parametrize("cause", ["updates", "audit"])
+def test_interrupted_dpkg_purge_failure_names_the_repair(cause: str) -> None:
+    result = _run_shell(
+        f"""
+DPKG_UPDATES_DIR="$TEST_ROOT/updates"
+mkdir -p "$DPKG_UPDATES_DIR"
+[ '{cause}' = updates ] && : > "$DPKG_UPDATES_DIR/0001"
+dpkg() {{ [ '{cause}' = audit ] && echo "caddy  half-configured"; return 0; }}
+apt-get() {{ return 100; }}
+caddy_owned_dir_is_safe() {{ :; }}
+systemctl() {{ return 1; }}
+if remove_dashboard_caddy; then exit 10; fi
+printf 'status=%s interrupted=%s\\n' "$CADDY_REMOVAL_STATUS" "$DPKG_INTERRUPTED"
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "sudo dpkg --configure -a" in result.stdout
+    assert result.stdout.endswith("status=failed interrupted=true\n")
+
+
+def test_ordinary_purge_failure_does_not_claim_dpkg_interrupted() -> None:
+    result = _run_shell(
+        """
+DPKG_UPDATES_DIR="$TEST_ROOT/updates"
+mkdir -p "$DPKG_UPDATES_DIR"
+dpkg() { return 0; }
+apt-get() { return 100; }
+caddy_owned_dir_is_safe() { :; }
+systemctl() { return 1; }
+if remove_dashboard_caddy; then exit 10; fi
+printf 'status=%s interrupted=%s\\n' "$CADDY_REMOVAL_STATUS" "${DPKG_INTERRUPTED:-false}"
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "dpkg --configure -a" not in result.stdout
+    assert result.stdout.endswith("status=failed interrupted=false\n")
+
+
+def test_unfinished_uninstall_report_puts_dpkg_repair_first() -> None:
+    result = _run_shell(
+        """
+UNINSTALL_MARKER="$TEST_ROOT/uninstalling"
+: > "$UNINSTALL_MARKER"
+APP_DIR="$TEST_ROOT/app" DATA_DIR="$TEST_ROOT/data" LOG_DIR="$TEST_ROOT/logs"
+INSTALL_STATE="$TEST_ROOT/install-state" CADDY_APP_CONFIG="$TEST_ROOT/app.caddy"
+CADDY_HOME="$TEST_ROOT/caddy-home" CADDY_CONFIG_DIR="$TEST_ROOT/caddy-config"
+CADDY_REMOVAL_STATUS=failed
+DPKG_INTERRUPTED=true
+report_unfinished_uninstall
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    repair = result.stdout.index("sudo dpkg --configure -a")
+    rerun = result.stdout.index("sudo bash uninstall.sh --yes --remove-caddy")
+    assert repair < rerun
