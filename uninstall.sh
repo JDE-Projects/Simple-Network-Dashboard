@@ -121,13 +121,42 @@ inspect_caddy_for_cleanup() {
     fi
 }
 
-# Copy in place to keep the administrator's ownership and permissions.
+# Replace the Caddyfile atomically: stage the new content beside it with the
+# same owner, group, permissions, and access lists, then rename it over the
+# live file, flushing to disk before and after, so a power cut leaves the old
+# or new file whole. A second hard link to the Caddyfile keeps the old content.
 publish_caddyfile() {
+    local config_dir staged link_count
+
     if [ ! -f "$CADDY_CONFIG_PATH" ] || [ -L "$CADDY_CONFIG_PATH" ]; then
         echo "Error: Caddyfile path is not a regular file: $CADDY_CONFIG_PATH"
         return 1
     fi
-    cp -T -- "$1" "$CADDY_CONFIG_PATH"
+    config_dir=$(dirname -- "$CADDY_CONFIG_PATH")
+    staged=$(mktemp "$config_dir/.simple-network-dashboard-Caddyfile-publish.XXXXXX") || {
+        echo "Error: could not stage the new Caddyfile beside $CADDY_CONFIG_PATH"
+        return 1
+    }
+    if ! cp -T -- "$1" "$staged" \
+        || ! sync \
+        || ! cp --attributes-only --preserve=mode,ownership -T -- "$CADDY_CONFIG_PATH" "$staged"; then
+        rm -f -- "$staged"
+        echo "Error: could not stage the new Caddyfile beside $CADDY_CONFIG_PATH"
+        return 1
+    fi
+    link_count=$(stat -c %h -- "$CADDY_CONFIG_PATH" 2>/dev/null) || link_count=1
+    if ! mv -f -T -- "$staged" "$CADDY_CONFIG_PATH"; then
+        rm -f -- "$staged"
+        echo "Error: could not replace the Caddyfile: $CADDY_CONFIG_PATH"
+        return 1
+    fi
+    if [ "$link_count" -gt 1 ]; then
+        echo "Note: the Caddyfile had other hard links; they still hold the previous content: $CADDY_CONFIG_PATH"
+    fi
+    if ! sync; then
+        echo "Error: could not flush the new Caddyfile to disk: $CADDY_CONFIG_PATH"
+        return 1
+    fi
 }
 
 remove_dashboard_caddy_integration() {
