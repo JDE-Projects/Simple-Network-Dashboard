@@ -367,6 +367,26 @@ def test_download_warning_for_restore_ceiling(case, wording):
     assert wording in backup.download_warning(data, body_size)
 
 
+def test_backup_download_with_broken_text(client, storage):
+    devices = [_device(name="bad \udc80 name")]
+    for name in ("devices.json", "devices.json.bak"):
+        _write(storage / name, _saved(devices))
+    response = client.get("/api/backup")
+    assert response.status_code == 200
+    assert response.content.isascii()
+    assert b"\\udc80" in response.content
+    assert response.json()["devices"] == devices
+    assert "cannot be restored because your saved devices.json holds broken text" in (
+        response.headers["x-backup-warning"])
+    assert _restore(client, "check", response.content).json() == {
+        "ok": False, "error": "Invalid Unicode text in backup."}
+
+
+def test_download_body_matches_json_response():
+    data = _backup(_accented_devices(2))
+    assert backup.download_body(data) == (main.JSONResponse(data).body, False)
+
+
 @pytest.mark.parametrize("fields", [
     {"name": 42}, {"metrics_port": 0}, {"extra": True},
     {"commands": [{**COMMAND, "extra": True}]}, {"node_exporter": "true"},
