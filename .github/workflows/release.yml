@@ -5,7 +5,7 @@ on:
     tags: ['v*']
 jobs:
   release:
-    uses: JDE-Projects/Build-Tools/.github/workflows/release-tarball.yml@c0440e680d7b6fac5b7d83d9504654ff93540d08 # Build-Tools (CI checks + dev-pins, runtime-lock, release-version, shellcheck, README.txt; RC tags kept as draft prereleases)
+    uses: JDE-Projects/Build-Tools/.github/workflows/release-tarball.yml@c2f7f24c45f6228ff7149d8b44578626ba874d3d # Build-Tools (CI checks + dev-pins, runtime-lock, release-version, shellcheck, README.txt; RC tags kept as draft prereleases)
     permissions:
       id-token: write
       attestations: write
