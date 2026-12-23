@@ -1291,13 +1291,18 @@ trap 'rm -rf -- "$tmp"' EXIT
 APP_DIR="$tmp/app"
 DATA_DIR="$tmp/data"
 LOG_DIR="$tmp/logs"
+UNINSTALL_MARKER="$tmp/state/uninstalling"
+INSTALL_STATE="$tmp/state/install-state"
+chown() { :; }
+sync() { :; }
+stat() { printf '0:0:600\n'; }
 mkdir -p "$APP_DIR" "$DATA_DIR" "$LOG_DIR"
 require_root() { :; }
 id() { echo tester; }
 classify_uninstall_account_state() { REMOVE_SND_IDENTITIES=false; RETAIN_SND_REASON="this is a test"; }
 has_private_config() { return 1; }
 remove_dashboard_caddy_integration() { :; }
-systemctl() { return 1; }
+systemctl() { [ "$1" = daemon-reload ]; }
 remove_owned_reset_command() { :; }
 remove_snd_identities_if_verified() { SND_IDENTITIES_REMOVED=false; }
 '''
@@ -1322,11 +1327,18 @@ has_private_config() { return 0; }
 create_private_backup_dir() { echo backup-made; }
 backup_private_config() { :; }
 finalize_private_backup_dir() { :; }
-stat() { printf '0:0:644\n'; }
+stat() {
+    if [ "${@: -1}" = "$UNINSTALL_MARKER" ]; then printf '0:0:600\n'; else printf '0:0:644\n'; fi
+}
 # Restrict command lookup while retaining the tools needed for the test.
 rm_binary=$(command -v rm)
 date_binary=$(command -v date)
 head_binary=$(command -v head)
+# Marker operations use real tools, even with Caddy lookup restricted.
+for marker_tool in mkdir mktemp chmod mv rmdir cat; do
+    marker_binary=$(command -v "$marker_tool")
+    eval "$marker_tool() { \"$marker_binary\" \"\$@\"; }"
+done
 PATH="$tmp"
 rm() { "$rm_binary" "$@"; }
 date() { "$date_binary" "$@"; }

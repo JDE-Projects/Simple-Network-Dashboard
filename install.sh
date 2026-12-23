@@ -8,6 +8,7 @@ SERVICE_NAME="simple-network-dashboard"
 UNIT_DEST="/etc/systemd/system/${SERVICE_NAME}.service"
 INSTALL_STATE_DIR="/etc/simple-network-dashboard"
 INSTALL_STATE="${INSTALL_STATE_DIR}/install-state"
+UNINSTALL_MARKER="/etc/simple-network-dashboard/uninstalling"
 MIN_PYTHON_MAJOR=3
 MIN_PYTHON_MINOR=11
 PORT_MIN=3000
@@ -1779,9 +1780,8 @@ refuse_legacy_rollback_folder() {
     return 1
 }
 
-# A cut-off uninstall can leave the saved copy it set aside. The installer
-# never restores from it, so it is only removed. A failed removal or an
-# unexpected item at that path is reported and does not stop the install.
+# Older uninstallers could leave a discarded saved copy without a marker.
+# A failed removal or unexpected item at that legacy path is reported.
 remove_discarded_rollback_folder() {
     local discard_dir
 
@@ -2727,6 +2727,12 @@ publish_dashboard_endpoint() {
 main() {
 if [ "$EUID" -ne 0 ]; then
     echo "Run with sudo: sudo bash install.sh"
+    exit 1
+fi
+
+if [ -e "$UNINSTALL_MARKER" ] || [ -L "$UNINSTALL_MARKER" ]; then
+    echo "Error: an earlier uninstall did not finish. Marker: $UNINSTALL_MARKER. Nothing was changed."
+    echo "Finish it by running sudo bash uninstall.sh --yes from this release package folder."
     exit 1
 fi
 
