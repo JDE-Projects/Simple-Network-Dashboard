@@ -58,6 +58,9 @@ MAX_CONFIG_BYTES = 1_048_576  # UTF-8 bytes as sent for all saved device configu
 # 1.25 MiB init devices + 1 MiB history + 1.25 MiB queued devices leave
 # about 0.5 MiB for other fields and framing under SOCKET_QUEUE_MAX_BYTES.
 MAX_RESTORE_CONFIG_BYTES = 1_310_720  # normalized device list, UTF-8 bytes as sent
+# On-disk ceiling for devices.json and devices.json.bak, well above the restore
+# ceiling because saves are indented and ASCII-escaped.
+MAX_STARTUP_FILE_BYTES = 16 * 1024 * 1024
 MAX_RESTORE_DEVICES = 1000
 TERM_DEFAULT_COLS = 120  # columns used when the browser provides no terminal size
 TERM_DEFAULT_ROWS = 30  # rows used when the browser provides no terminal size

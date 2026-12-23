@@ -863,6 +863,13 @@ async def download_backup():
         return JSONResponse({"ok": False, "error": "A restore is in progress."}, status_code=503)
     try:
         data = backup.download()
+    except persistence.ConfigurationTooLargeError as error:
+        backup._log(f"BACKUP REFUSED: saved configuration file is {error.size} bytes")
+        return JSONResponse({"ok": False, "error": (
+            "Your saved devices.json is too large to back up from the dashboard. "
+            "Copy devices.json from the server directly, or remove devices or saved commands "
+            "from it and restart the dashboard."
+        )}, status_code=500)
     except Exception as error:  # noqa: BLE001 - never expose saved file contents in errors
         backup._log(f"BACKUP FAILED: {type(error).__name__}")
         return JSONResponse({"ok": False, "error": "Could not read the saved backup data."}, status_code=500)

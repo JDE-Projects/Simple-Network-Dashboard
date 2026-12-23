@@ -1594,3 +1594,116 @@ def test_validation_failure_reason_names_structure_and_hides_contents() -> None:
     reason = persistence._configuration_failure_reason(caught.value)
     assert reason == "the primary configuration has an unsupported structure"
     assert "secret-value" not in reason
+
+
+def guard_file_reads(monkeypatch, paths, maximum):
+    """Record opens and enforce a byte limit on every read of the named files."""
+    paths = {Path(path) for path in paths}
+    opened, reads = [], []
+    real_open, real_path_open = builtins.open, Path.open
+
+    class GuardedFile:
+        def __init__(self, file, path):
+            self.file = file
+            self.path = path
+
+        def __enter__(self):
+            self.file.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.file.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+        @property
+        def buffer(self):
+            return GuardedFile(self.file.buffer, self.path)
+
+        def read(self, size=-1):
+            if not 0 <= size <= maximum:
+                pytest.fail(f"Unbounded read of {self.path}: {size}")
+            reads.append((self.path, size))
+            return self.file.read(size)
+
+    def guarded(opener, path, mode="r", *args, **kwargs):
+        file = opener(path, mode, *args, **kwargs)
+        if isinstance(path, (str, Path)) and Path(path) in paths and "r" in mode:
+            opened.append(Path(path))
+            return GuardedFile(file, Path(path))
+        return file
+
+    monkeypatch.setattr(builtins, "open", lambda *args, **kwargs: guarded(real_open, *args, **kwargs))
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: guarded(real_path_open, *args, **kwargs))
+    return opened, reads
+
+
+@pytest.mark.parametrize("oversize_source", ["primary", "backup"])
+def test_startup_file_ceiling(monkeypatch, tmp_path, capsys, oversize_source):
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    ceiling = 4096
+    monkeypatch.setattr(persistence, "MAX_STARTUP_FILE_BYTES", ceiling)
+    huge = b"private" * ceiling
+    primary = huge if oversize_source == "primary" else b"{invalid"
+    backup = huge if oversize_source == "backup" else _devices_json("backup").encode()
+    devices_file.write_bytes(primary)
+    backup_file.write_bytes(backup)
+    with monkeypatch.context() as patch:
+        opened, reads = guard_file_reads(patch, [devices_file, backup_file], ceiling + 1)
+        assert persistence._load_startup_devices() == ([], False, True)
+    assert opened == ([devices_file] if oversize_source == "primary" else [devices_file, backup_file])
+    assert all(path != (devices_file if oversize_source == "primary" else backup_file) for path, _ in reads)
+    assert runtime_state._recovery_reason == f"oversize_{oversize_source}"
+    assert runtime_state._recovery_backup_contents is None
+    assert devices_file.read_bytes() == primary
+    assert backup_file.read_bytes() == backup
+    output = capsys.readouterr().out
+    assert f"Saved {oversize_source} configuration" in output
+    assert f"{len(huge)} bytes" in output
+    assert "recovery mode is active" in output
+    assert "both saved files are kept as they are" in output
+    assert "private" not in output
+
+
+def test_startup_file_ceiling_boundary_and_bounded_reads(monkeypatch, tmp_path):
+    devices_file, backup_file = _storage(monkeypatch, tmp_path)
+    ceiling = 4096
+    monkeypatch.setattr(persistence, "MAX_STARTUP_FILE_BYTES", ceiling)
+    payload = _devices_json("boundary").encode().ljust(ceiling, b" ")
+    devices_file.write_bytes(payload)
+    opened, reads = guard_file_reads(monkeypatch, [devices_file, backup_file], ceiling + 1)
+    assert persistence._load_startup_devices() == ([_normalized("boundary")], False, False)
+    assert opened == [devices_file]
+    assert reads == [(devices_file, ceiling + 1)]
+    devices_file.write_bytes(payload + b" ")
+    with pytest.raises(persistence.ConfigurationTooLargeError) as caught:
+        persistence._read_bounded_text(str(devices_file))
+    assert caught.value.size == ceiling + 1
+    assert reads == [(devices_file, ceiling + 1)]
+
+
+def test_startup_file_ceiling_catches_growth_after_fstat(monkeypatch, tmp_path, capsys):
+    devices_file, _ = _storage(monkeypatch, tmp_path)
+    ceiling = 4096
+    monkeypatch.setattr(persistence, "MAX_STARTUP_FILE_BYTES", ceiling)
+    devices_file.write_bytes(b"[]")
+    real_fstat = os.fstat
+    grew = False
+
+    def grow_after_stat(fd):
+        nonlocal grew
+        info = real_fstat(fd)
+        if not grew:
+            grew = True
+            with devices_file.open("ab") as file:
+                file.write(b" " * (ceiling + 100))
+        return info
+
+    monkeypatch.setattr(persistence.os, "fstat", grow_after_stat)
+    _, reads = guard_file_reads(monkeypatch, [devices_file], ceiling + 1)
+    assert persistence._load_startup_devices() == ([], False, True)
+    assert grew
+    assert runtime_state._recovery_reason == "oversize_primary"
+    assert f"{ceiling + 102} bytes" in capsys.readouterr().out
+    assert reads == [(devices_file, ceiling + 1)]
