@@ -248,3 +248,25 @@ def test_startup_is_quiet_when_saved_configuration_is_under_cap(monkeypatch, cap
     with TestClient(main.app, base_url="https://testserver"):
         pass
     assert "byte limit" not in capsys.readouterr().out
+
+
+def test_restore_ceiling_ascii_escaped_save_fits_startup_file_ceiling(tmp_path, monkeypatch):
+    devices = persistence.restart_normalized(_make_devices(1))
+    devices[0]["commands"] = _commands(200, 1)
+    remaining = config.MAX_RESTORE_CONFIG_BYTES - _size(devices)
+    for command in devices[0]["commands"]:
+        count = min(remaining // 2, config.MAX_COMMAND_LEN - 1)
+        command["command"] += "é" * count
+        remaining -= count * 2
+        if remaining == 1 and len(command["command"]) < config.MAX_COMMAND_LEN:
+            command["command"] += "x"
+            remaining -= 1
+    assert remaining == 0
+    assert _size(persistence.restart_normalized(devices)) == config.MAX_RESTORE_CONFIG_BYTES
+    payload = json.dumps({"_app": config.APP_NAME, "devices": devices}, indent=2).encode("ascii")
+    assert config.MAX_STARTUP_FILE_BYTES == 16 * 1024 * 1024
+    assert config.MAX_RESTORE_CONFIG_BYTES < len(payload) < config.MAX_STARTUP_FILE_BYTES
+    devices_file = tmp_path / "devices.json"
+    devices_file.write_bytes(payload)
+    monkeypatch.setattr(persistence, "DEVICES_FILE", str(devices_file))
+    assert persistence._load_startup_devices() == (devices, False, False)

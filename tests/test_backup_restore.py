@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import copy
+import errno
 import json
 import time
 from contextlib import asynccontextmanager
@@ -38,6 +39,7 @@ from simple_network_dashboard.config import (
 from tests import test_snmp_settings
 from tests.app_files import app_modules
 from tests.test_device_commands import _csrf_headers
+from tests.test_private_storage import guard_file_reads
 from tests.test_snmp_settings import (
     COMMAND,
     CUSTOM_SETTINGS,
@@ -1391,3 +1393,146 @@ def test_restart_automatic_and_manual(client, monkeypatch, automatic, handler_se
     assert calls == (["shutdown"] if available else [])
     assert main._restarting
     assert post_device(client).status_code == 503
+
+
+def test_backup_download_refuses_oversize_file(client, storage, monkeypatch, capsys):
+    ceiling = 4096
+    monkeypatch.setattr(persistence, "MAX_STARTUP_FILE_BYTES", ceiling)
+    path = storage / "devices.json"
+    payload = b"private" * ceiling
+    path.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        opened, reads = guard_file_reads(patch, [path], ceiling + 1)
+        response = client.get("/api/backup")
+    assert response.status_code == 500
+    assert response.json() == {"ok": False, "error": (
+        "Your saved devices.json is too large to back up from the dashboard. "
+        "Copy devices.json from the server directly, or remove devices or saved commands "
+        "from it and restart the dashboard."
+    )}
+    assert opened == [path]
+    assert reads == []
+    assert path.read_bytes() == payload
+    output = capsys.readouterr().out
+    assert f"BACKUP REFUSED: saved configuration file is {len(payload)} bytes" in output
+    assert "private" not in output
+
+
+@pytest.fixture
+def large_originals(storage, monkeypatch):
+    monkeypatch.setattr(persistence, "MAX_STARTUP_FILE_BYTES", 4096)
+    # Each non-SNMP original spans multiple copy chunks and is over the
+    # patched startup file ceiling. Include distinct binary contents.
+    originals = {
+        storage / name: bytes([index, 255]) * (persistence._COPY_CHUNK_BYTES + 13)
+        for index, name in enumerate(("devices.json", "devices.json.bak", "settings.json"), 1)
+    }
+    originals[storage / "snmp-credentials.json"] = b'{"devices": {}}'
+    for path, contents in originals.items():
+        path.write_bytes(contents)
+    return originals
+
+
+def test_restore_streams_large_originals(storage, large_originals, monkeypatch):
+    non_snmp = [path for path in large_originals if path.name != "snmp-credentials.json"]
+    previous = storage / "pre-restore"
+    with monkeypatch.context() as patch:
+        _, reads = guard_file_reads(patch, non_snmp, persistence._COPY_CHUNK_BYTES)
+        assert backup.apply(_backup(), main._snmp_store) == backup.APPLIED
+    for path in non_snmp:
+        assert (previous / path.name).read_bytes() == large_originals[path]
+        assert sum(source == path for source, _ in reads) >= 3
+    assert json.loads((storage / "devices.json").read_bytes()) == _saved(_backup()["devices"])
+    assert not (previous / "snmp-credentials.json").exists()
+    assert not (storage / "restore-in-progress").exists()
+
+
+def test_restore_rolls_back_large_originals(storage, large_originals, monkeypatch):
+    actual_write = persistence._write_private_payload
+    failed = False
+
+    def fail_after_write(path, contents, *args, **kwargs):
+        nonlocal failed
+        actual_write(path, contents, *args, **kwargs)
+        if path == backup.SETTINGS_FILE and not failed:
+            assert (storage / "devices.json").stat().st_size != len(large_originals[storage / "devices.json"])
+            failed = True
+            raise OSError("test live write failure")
+
+    # Scan reads during rollback as well as during the initial snapshot.
+    non_snmp = [path for path in large_originals if path.name != "snmp-credentials.json"]
+    snapshots = [storage / "pre-restore" / path.name for path in non_snmp]
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "_write_private_payload", fail_after_write)
+        _, reads = guard_file_reads(patch, non_snmp + snapshots, persistence._COPY_CHUNK_BYTES)
+        assert backup.apply(_backup(), main._snmp_store) == backup.ROLLED_BACK
+    assert failed
+    assert {path: path.read_bytes() for path in large_originals} == large_originals
+    assert all(any(path == source for source, _ in reads) for path in snapshots)
+    assert not (storage / "restore-in-progress").exists()
+
+
+def test_restore_partial_snapshot_failure_keeps_large_live_files(storage, large_originals, monkeypatch):
+    actual_copy = persistence._copy_chunks
+    copies = []
+
+    def fail_second_copy(source, destination):
+        copies.append(Path(source.name).name)
+        if len(copies) == 2:
+            destination.write(source.read(persistence._COPY_CHUNK_BYTES))
+            raise OSError("test partial snapshot failure")
+        actual_copy(source, destination)
+
+    monkeypatch.setattr(persistence, "_copy_chunks", fail_second_copy)
+    assert backup.apply(_backup(), main._snmp_store) == backup.ROLLED_BACK
+    assert copies == ["devices.json", "devices.json.bak"]
+    assert {path: path.read_bytes() for path in large_originals} == large_originals
+    assert (storage / "pre-restore" / "devices.json.bak").stat().st_size == persistence._COPY_CHUNK_BYTES
+    assert not (storage / "restore-in-progress").exists()
+
+
+@pytest.mark.parametrize("missing_snapshot", [False, True])
+def test_interrupted_restore_streams_large_originals(storage, large_originals, monkeypatch, missing_snapshot):
+    previous = storage / "pre-restore"
+    previous.mkdir()
+    marker = storage / "restore-in-progress"
+    snmp = storage / "snmp-credentials.json"
+    _write(marker, {"stage": "ready", "missing": [],
+                    "snmp_copy": base64.b64encode(large_originals[snmp]).decode("ascii")})
+    for path, contents in large_originals.items():
+        if path != snmp and (not missing_snapshot or path.name != "settings.json"):
+            (previous / path.name).write_bytes(contents)
+        path.write_bytes(b"interrupted restore")
+    live_before = {path: path.read_bytes() for path in large_originals}
+    paths = [path for path in large_originals if path != snmp]
+    with monkeypatch.context() as patch:
+        _, reads = guard_file_reads(patch, paths + [previous / path.name for path in paths],
+                                    persistence._COPY_CHUNK_BYTES)
+        assert backup.recover_interrupted() is not missing_snapshot
+    assert {path: path.read_bytes() for path in large_originals} == (
+        live_before if missing_snapshot else large_originals)
+    assert marker.exists() is missing_snapshot
+    if missing_snapshot:
+        assert reads == []
+    else:
+        assert all(any(source == previous / path.name for source, _ in reads) for path in paths)
+
+
+def test_restore_snapshot_disk_full_keeps_large_live_files(storage, large_originals, monkeypatch):
+    actual_open = persistence._open_private_file
+    writes = []
+
+    def disk_full(contents):
+        writes.append(len(contents))
+        raise OSError(errno.ENOSPC, "test disk full")
+
+    def open_snapshot(path, *args, **kwargs):
+        file = actual_open(path, *args, **kwargs)
+        monkeypatch.setattr(file.buffer, "write", disk_full)
+        return file
+
+    monkeypatch.setattr(persistence, "_open_private_file", open_snapshot)
+    assert backup.apply(_backup(), main._snmp_store) == backup.ROLLED_BACK
+    assert writes == [persistence._COPY_CHUNK_BYTES]
+    assert {path: path.read_bytes() for path in large_originals} == large_originals
+    assert not (storage / "restore-in-progress").exists()

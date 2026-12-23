@@ -45,7 +45,7 @@ def _log(message: str) -> None:
 
 def download() -> dict:
     try:
-        saved = json.loads(Path(DEVICES_FILE).read_text(encoding="utf-8"))
+        saved = json.loads(persistence._read_bounded_text(DEVICES_FILE))
     except FileNotFoundError:
         if Path(f"{DEVICES_FILE}.bak").exists():
             raise
@@ -280,15 +280,15 @@ def _copy_originals(originals: dict) -> None:
     directory = Path(PRE_RESTORE_DIR)
     directory.mkdir(mode=0o700, exist_ok=True)
     _remove_snmp_copy()
-    for name, contents in originals.items():
+    for name, live_path in _paths().items():
         if name == Path(SNMP_CREDENTIALS_FILE).name:
             continue
-        path = directory / name
-        if contents is None:
-            path.unlink(missing_ok=True)
+        snapshot = originals[name]
+        if snapshot is None:
+            (directory / name).unlink(missing_ok=True)
         else:
-            with persistence._open_private_file(str(path)) as file:
-                file.buffer.write(contents)
+            with live_path.open("rb") as source, persistence._open_private_file(str(snapshot)) as file:
+                persistence._copy_chunks(source, file.buffer)
                 file.flush()
                 os.fsync(file.fileno())
     persistence._fsync_data_directory(str(directory))
@@ -301,6 +301,8 @@ def _restore_originals(originals: dict) -> None:
             contents = originals[name]
             if contents is None:
                 path.unlink(missing_ok=True)
+            elif isinstance(contents, Path):
+                persistence._write_private_payload(str(path), b"", source_file=contents)
             else:
                 persistence._write_private_payload(str(path), contents)
         except Exception as error:  # noqa: BLE001 - attempt every remaining rollback file
@@ -312,8 +314,39 @@ def _restore_originals(originals: dict) -> None:
 
 
 def _verify_originals(originals: dict) -> None:
-    if any(_read_optional(path) != originals[name] for name, path in _paths().items()):
-        raise OSError("Restore verification failed")
+    for name, path in _paths().items():
+        contents = originals[name]
+        if isinstance(contents, Path):
+            with path.open("rb") as live, contents.open("rb") as snapshot:
+                while True:
+                    chunk = live.read(persistence._COPY_CHUNK_BYTES)
+                    if chunk != snapshot.read(persistence._COPY_CHUNK_BYTES):
+                        raise OSError("Restore verification failed")
+                    if not chunk:
+                        break
+        elif contents is None:
+            try:
+                with path.open("rb"):
+                    raise OSError("Restore verification failed")
+            except FileNotFoundError:
+                pass
+        elif _read_optional(path) != contents:
+            raise OSError("Restore verification failed")
+
+
+def _snapshot_originals() -> dict:
+    """Record missing files and snapshot destinations, retaining only SNMP bytes."""
+    originals = {}
+    for name, path in _paths().items():
+        if name == Path(SNMP_CREDENTIALS_FILE).name:
+            originals[name] = _read_optional(path)
+        else:
+            try:
+                with path.open("rb"):
+                    originals[name] = Path(PRE_RESTORE_DIR) / name
+            except FileNotFoundError:
+                originals[name] = None
+    return originals
 
 
 def _remove_snmp_copy() -> None:
@@ -339,7 +372,7 @@ def apply(data: dict, store) -> str:
     originals = None
     live_writes_started = False
     try:
-        originals = {name: _read_optional(path) for name, path in _paths().items()}
+        originals = _snapshot_originals()
         missing = [name for name, contents in originals.items() if contents is None]
         _marker("copying", missing)
         _copy_originals(originals)
@@ -370,8 +403,8 @@ def apply(data: dict, store) -> str:
                              "restored data left in place")
                         return BLOCKED
                 _restore_originals(originals)
-            elif originals is not None:
-                _verify_originals(originals)
+            # Before live writes start, a partial snapshot is not needed for
+            # rollback. The original live files have not been modified.
             if originals is not None:
                 _remove_marker()
         except Exception as rollback_error:  # noqa: BLE001 - retain marker on any rollback failure
@@ -406,8 +439,12 @@ def recover_interrupted() -> bool:
                         originals[name] = None
                     elif name == snmp_name and "snmp_copy" in record:
                         originals[name] = base64.b64decode(record["snmp_copy"], validate=True)
-                    else:
+                    elif name == snmp_name:
                         originals[name] = (Path(PRE_RESTORE_DIR) / name).read_bytes()
+                    else:
+                        snapshot = Path(PRE_RESTORE_DIR) / name
+                        with snapshot.open("rb"):
+                            originals[name] = snapshot
                 _restore_originals(originals)
             elif stage != "copying":
                 raise ValueError("Invalid restore marker")

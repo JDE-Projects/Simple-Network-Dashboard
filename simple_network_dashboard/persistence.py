@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import tempfile
+from pathlib import Path
 
 from simple_network_dashboard import debug_log, runtime_state
 from simple_network_dashboard.config import (
@@ -10,10 +12,34 @@ from simple_network_dashboard.config import (
     MAX_METRICS_PORT,
     MAX_RESTORE_CONFIG_BYTES,
     MAX_RESTORE_DEVICES,
+    MAX_STARTUP_FILE_BYTES,
     MIN_METRICS_PORT,
     SNMP_DEFAULT_PORT,
     socket_json_size,
 )
+
+_COPY_CHUNK_BYTES = 1024 * 1024
+
+
+class ConfigurationTooLargeError(OSError):
+    """A saved configuration exceeds the on-disk byte ceiling."""
+
+    def __init__(self, size: int):
+        self.size = size
+        super().__init__(f"Saved configuration file is {size} bytes")
+
+
+def _read_bounded_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as file:
+        size = os.fstat(file.fileno()).st_size
+        if size > MAX_STARTUP_FILE_BYTES:
+            raise ConfigurationTooLargeError(size)
+        # Limit bytes before decoding, including if the file has grown.
+        contents = file.buffer.read(MAX_STARTUP_FILE_BYTES + 1)
+        if len(contents) > MAX_STARTUP_FILE_BYTES:
+            raise ConfigurationTooLargeError(max(len(contents), os.fstat(file.fileno()).st_size))
+    # Preserve the universal newline handling of the previous text reads.
+    return contents.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
 class ConfigurationValidationError(ValueError):
@@ -130,6 +156,16 @@ def _startup_over_restore_limit(devices: list, source: str) -> bool:
     return True
 
 
+def _startup_over_file_limit(error: ConfigurationTooLargeError, source: str) -> None:
+    runtime_state._recovery_reason = f"oversize_{source}"
+    print(
+        f"WARNING: Saved {source} configuration exceeds the on-disk ceiling "
+        f"({error.size} bytes). "
+        "Configuration recovery mode is active; both saved files are kept as they are.",
+        flush=True,
+    )
+
+
 def _load_startup_devices() -> tuple[list, bool, bool]:
     """Load the primary once, repairing it from a valid backup when possible.
 
@@ -139,13 +175,17 @@ def _load_startup_devices() -> tuple[list, bool, bool]:
     runtime_state._recovery_backup_contents = None
     runtime_state._recovery_reason = None
     try:
-        with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-            devices = _parse_devices(f.read())
+        devices = _parse_devices(_read_bounded_text(DEVICES_FILE))
+    except ConfigurationTooLargeError as error:
+        _startup_over_file_limit(error, "primary")
+        return [], False, True
     except Exception as primary_error:
         try:
-            with open(f"{DEVICES_FILE}.bak", "r", encoding="utf-8") as f:
-                backup_contents = f.read()
+            backup_contents = _read_bounded_text(f"{DEVICES_FILE}.bak")
             devices = _parse_devices(backup_contents)
+        except ConfigurationTooLargeError as error:
+            _startup_over_file_limit(error, "backup")
+            return [], False, True
         except Exception as backup_error:
             if isinstance(primary_error, FileNotFoundError) and isinstance(
                 backup_error, FileNotFoundError
@@ -161,9 +201,7 @@ def _load_startup_devices() -> tuple[list, bool, bool]:
         if _startup_over_restore_limit(devices, "backup"):
             return [], False, True
         try:
-            _replace_primary_from_backup(backup_contents)
-            with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-                _parse_devices(f.read())
+            _restore_and_verify_primary(backup_contents)
         except Exception as repair_error:
             runtime_state._recovery_backup_contents = backup_contents
             print(
@@ -254,13 +292,22 @@ def _fsync_data_directory(directory: str | None = None) -> None:
             os.close(fd)
 
 
-def _write_private_payload(path: str, contents: str | bytes, on_replaced=None) -> None:
-    """Durably replace one private configuration file with an exact payload."""
+def _copy_chunks(source, destination) -> None:
+    shutil.copyfileobj(source, destination, length=_COPY_CHUNK_BYTES)
+
+
+def _write_private_payload(
+    path: str, contents: str | bytes, on_replaced=None, *, source_file: Path | None = None,
+) -> None:
+    """Durably replace a private file, streaming from source_file when supplied."""
     temp_path = None
     try:
         temp_path, f = _open_private_temp_file()
         with f:
-            if isinstance(contents, bytes):
+            if source_file is not None:
+                with source_file.open("rb") as source:
+                    _copy_chunks(source, f.buffer)
+            elif isinstance(contents, bytes):
                 f.buffer.write(contents)
             else:
                 f.write(contents)
@@ -287,8 +334,7 @@ def _replace_primary_from_backup(contents: str) -> None:
 def _restore_and_verify_primary(contents: str) -> None:
     """Restore an already-validated payload and prove the replacement can load."""
     _replace_primary_from_backup(contents)
-    with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-        _parse_devices(f.read())
+    _parse_devices(_read_bounded_text(DEVICES_FILE))
 
 
 def _save(devices: list) -> bool:
