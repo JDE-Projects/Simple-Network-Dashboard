@@ -1750,6 +1750,30 @@ refuse_legacy_rollback_folder() {
     return 1
 }
 
+# A cut-off uninstall can leave the saved copy it set aside. The installer
+# never restores from it, so it is only removed. A failed removal or an
+# unexpected item at that path is reported and does not stop the install.
+remove_discarded_rollback_folder() {
+    local discard_dir
+
+    if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
+        return 0
+    fi
+    discard_dir="${APP_DIR}.rollback.discard"
+    if [ ! -e "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
+        return 0
+    fi
+    if [ -L "$discard_dir" ] || [ ! -d "$discard_dir" ]; then
+        echo "Warning: $discard_dir is not a normal folder, so it was left alone. Inspect it with: ls -la -- \"$discard_dir\""
+        return 0
+    fi
+    if rm -rf -- "$discard_dir"; then
+        echo "Removed the saved copy an interrupted uninstall set aside: $discard_dir"
+    else
+        echo "Warning: could not remove $discard_dir, which an interrupted uninstall set aside. Remove it yourself: sudo rm -r -- \"$discard_dir\""
+    fi
+}
+
 resume_leftover_rollback_folder() {
     local rollback_dir marker
     rollback_dir=$(rollback_dir_path)
@@ -2689,6 +2713,7 @@ fi
 if ! parse_install_arguments "$@"; then
     exit 1
 fi
+remove_discarded_rollback_folder
 if ! resume_leftover_rollback_folder; then
     exit 1
 fi

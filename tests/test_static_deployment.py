@@ -2417,3 +2417,124 @@ test -f "$APP_DIR.rollback"
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def _run_uninstall_functions(body: str) -> subprocess.CompletedProcess[str]:
+    if BASH is None:
+        pytest.skip("Bash is required to exercise the uninstaller")
+    return subprocess.run(
+        [
+            BASH, "--noprofile", "--norc", "-c",
+            "source ./uninstall.sh\n"
+            "tmp=$(mktemp -d) || exit 78\n"
+            "trap 'rm -rf -- \"$tmp\"' EXIT\n"
+            'APP_DIR="$tmp/app"\n' + body,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_uninstaller_refuses_a_discard_path_that_is_not_a_folder() -> None:
+    result = _run_uninstall_functions(r'''
+mkdir -p "$APP_DIR" "$APP_DIR.rollback"
+printf notadir > "$APP_DIR.rollback.discard"
+if rollback_folder_is_safe_to_remove; then exit 10; fi
+rm -- "$APP_DIR.rollback.discard"
+ln -s "$APP_DIR" "$APP_DIR.rollback.discard" 2>/dev/null || exit 0
+if [ -L "$APP_DIR.rollback.discard" ] && rollback_folder_is_safe_to_remove; then exit 11; fi
+''')
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_uninstaller_sets_rollback_folder_aside_replacing_an_older_discard() -> None:
+    result = _run_uninstall_functions(r'''
+mkdir -p "$APP_DIR" "$APP_DIR.rollback/app" "$APP_DIR.rollback.discard"
+printf current > "$APP_DIR.rollback/app/marker"
+printf older > "$APP_DIR.rollback.discard/older"
+detach_rollback_folder
+test ! -e "$APP_DIR.rollback"
+test "$(cat "$APP_DIR.rollback.discard/app/marker")" = current
+test ! -e "$APP_DIR.rollback.discard/older"
+detach_rollback_folder
+report_discarded_rollback_folder
+remove_rollback_folder
+test ! -e "$APP_DIR.rollback.discard"
+test -d "$APP_DIR"
+test -z "$(report_discarded_rollback_folder)"
+''')
+
+    assert result.returncode == 0, result.stderr
+    assert "Cancelled the unfinished update's recovery" in result.stdout
+    assert "The previous version's saved copy is at" in result.stdout
+    assert ".rollback.discard. The installer will not restore from it" in result.stdout
+    assert "Removed the leftover update rollback folder" in result.stdout
+
+
+def test_uninstaller_reports_discarded_copy_when_caddy_cleanup_stops_it() -> None:
+    uninstaller = (ROOT / "uninstall.sh").read_text(encoding="utf-8")
+    main_body = uninstaller[uninstaller.index("\nmain() {"):]
+    for failure in (
+        "dashboard Caddy integration cleanup failed. Application files were not removed.",
+        "could not remove the verified dashboard password-reset command.",
+    ):
+        after = main_body[main_body.index(failure):]
+        assert after.index("report_discarded_rollback_folder") < after.index("exit 1")
+
+
+def test_uninstaller_sets_rollback_folder_aside_before_any_removal() -> None:
+    uninstaller = (ROOT / "uninstall.sh").read_text(encoding="utf-8")
+    main_body = uninstaller[uninstaller.index("\nmain() {"):]
+    detach = main_body.index("if ! detach_rollback_folder; then")
+    assert main_body.index('read -r -p "Remove Simple Network Dashboard now? [y/N] "') < detach
+    assert detach < main_body.index("if ! remove_dashboard_caddy_integration; then")
+    assert detach < main_body.index("if ! remove_dashboard_ufw_rules; then")
+    assert detach < main_body.index('systemctl stop "$SERVICE_NAME"')
+    assert main_body.index("if ! rollback_folder_is_safe_to_remove; then") < detach
+
+
+def test_installer_ignores_a_rollback_folder_an_uninstall_set_aside() -> None:
+    result = _run_update(r'''
+detect_existing_installation
+check create_rollback_point
+check test -f "$ROLLBACK/app/@PACKAGE@/old.py"
+check test -d "$ROLLBACK/app"
+command mkdir -p "$ROLLBACK/caddy" "$ROLLBACK/ufw"
+touch "$ROLLBACK/caddy/saved" "$ROLLBACK/ufw/saved"
+( source ./uninstall.sh; APP_DIR="$tmp/app"; detach_rollback_folder ) || exit 92
+check test ! -e "$ROLLBACK"
+: > "$tmp/systemctl.log"
+# Exit 10 means it returned to the install instead of restoring and exiting.
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 10
+check test ! -e "$APP_DIR/@PACKAGE@/old.py"
+check content_is "$APP_DIR.rollback.discard/app/@PACKAGE@/old.py" old-package
+check test ! -s "$tmp/systemctl.log"
+remove_discarded_rollback_folder
+check test ! -e "$APP_DIR.rollback.discard"
+check test -d "$APP_DIR"
+'''.replace("@PACKAGE@", PACKAGE))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "put back" not in result.stdout
+    assert "Removed the saved copy an interrupted uninstall set aside" in result.stdout
+
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    main_body = installer[installer.index("\nmain() {"):]
+    assert main_body.index("\nremove_discarded_rollback_folder\n") < main_body.index(
+        "if ! resume_leftover_rollback_folder; then"
+    )
+
+
+def test_installer_leaves_an_unexpected_discard_path_and_carries_on() -> None:
+    result = _run_update(r'''
+printf notadir > "$APP_DIR.rollback.discard"
+check remove_discarded_rollback_folder
+check content_is "$APP_DIR.rollback.discard" notadir
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "is not a normal folder, so it was left alone" in result.stdout
