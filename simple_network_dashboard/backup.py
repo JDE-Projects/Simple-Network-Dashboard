@@ -81,7 +81,25 @@ def _limit_reasons(devices: list) -> list[str]:
     return reasons
 
 
-def download_warning(data: dict, body_size: int) -> str | None:
+def download_body(data: dict) -> tuple[bytes, bool]:
+    """Return the backup file bytes and whether the data holds broken text.
+
+    A hand-edited devices.json can hold a lone surrogate, which UTF-8 cannot
+    carry. Such text is sent as a JSON escape so the download still works.
+    """
+    options = {"allow_nan": False, "separators": (",", ":")}
+    try:
+        return json.dumps(data, ensure_ascii=False, **options).encode("utf-8"), False
+    except UnicodeEncodeError:
+        return json.dumps(data, ensure_ascii=True, **options).encode("utf-8"), True
+
+
+def download_warning(data: dict, body_size: int, broken_text: bool = False) -> str | None:
+    if broken_text:
+        return ("This backup cannot be restored because your saved devices.json holds broken "
+                "text, most likely from editing it by hand. Fix or remove that text in "
+                "devices.json and devices.json.bak on the server, restart the dashboard, "
+                "then download a new backup.")
     if body_size > MAX_RESTORE_BODY_BYTES:
         return ("This dashboard cannot restore this backup file because it is over "
                 f"{MAX_RESTORE_BODY_BYTES / 1024**2:g} MB. "
