@@ -1537,7 +1537,7 @@ check test ! -e "$ROLLBACK"
 check content_is "$APP_DIR/venv/marker" new-venv
 """)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Removed the saved copy left by a finished update." in result.stdout
+    assert "Cleared the saved copy left by a finished update." in result.stdout
 
 
 def test_resume_ready_before_move_discards_saved_copy_and_continues() -> None:
@@ -2470,7 +2470,7 @@ test -z "$(report_discarded_rollback_folder)"
 
     assert result.returncode == 0, result.stderr
     assert "Cancelled the unfinished update's recovery" in result.stdout
-    assert "The previous version's saved copy is at" in result.stdout
+    assert "The previous version's saved copy, or what is left of it, is at" in result.stdout
     assert ".rollback.discard. The uninstall is not finished." in result.stdout
     assert "Removed the leftover update rollback folder" in result.stdout
 
@@ -2521,21 +2521,159 @@ check test -d "$APP_DIR"
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "put back" not in result.stdout
-    assert "Removed the saved copy an interrupted uninstall set aside" in result.stdout
+    assert "Removed a discarded saved copy left by an earlier install or uninstall" in result.stdout
 
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     main_body = installer[installer.index("\nmain() {"):]
-    assert main_body.index("\nremove_discarded_rollback_folder\n") < main_body.index(
+    assert main_body.index("\nif ! remove_discarded_rollback_folder; then\n    exit 1\n") < main_body.index(
         "if ! resume_leftover_rollback_folder; then"
     )
 
 
-def test_installer_leaves_an_unexpected_discard_path_and_carries_on() -> None:
+def test_installer_stops_at_an_unexpected_discard_path() -> None:
     result = _run_update(r'''
 printf notadir > "$APP_DIR.rollback.discard"
-check remove_discarded_rollback_folder
+if remove_discarded_rollback_folder; then exit 10; fi
 check content_is "$APP_DIR.rollback.discard" notadir
+check content_is "$APP_DIR/venv/marker" old-venv
 ''')
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "is not a normal folder, so it was left alone" in result.stdout
+    assert "The installed dashboard was not changed." in result.stdout
+    assert "Next step: inspect it with sudo ls -la" in result.stdout
+
+
+def test_installer_stops_when_a_discarded_copy_cannot_be_deleted() -> None:
+    result = _run_update(r'''
+command mkdir "$APP_DIR.rollback.discard"
+rm() { return 1; }
+if remove_discarded_rollback_folder; then exit 10; fi
+unset -f rm
+check test -d "$APP_DIR.rollback.discard"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The installed dashboard was not changed." in result.stdout
+
+
+# Stands in for a power cut: the delete of a saved copy removes its recovery
+# files and part of the application, then the run ends.
+_CUT_OFF_DELETE = r'''
+rm() {
+  local target="${@: -1}" item
+  case "$target" in
+    "$ROLLBACK"|"$ROLLBACK.discard")
+      for item in landed restoring manifest app/venv/marker; do
+        if [ -e "$target/$item" ]; then command rm -- "$target/$item"; fi
+      done
+      exit 77
+      ;;
+  esac
+  command rm "$@"
+}
+'''
+
+_NEXT_RUN_CONTINUES = r'''
+unset -f rm
+check test ! -e "$ROLLBACK"
+check test -d "$ROLLBACK.discard"
+: > "$tmp/systemctl.log"
+# Exit 10 means it returned to the install instead of restoring and exiting.
+if (remove_discarded_rollback_folder && resume_leftover_rollback_folder && exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 10
+check test ! -e "$ROLLBACK.discard"
+check test ! -s "$tmp/systemctl.log"
+'''
+
+
+def test_cut_off_delete_after_a_good_update_keeps_the_new_version() -> None:
+    result = _run_update(_LATE_STUBS + _main_tail() + r'''
+run_update
+check test "$rc" -eq 0
+''' + _CUT_OFF_DELETE + r'''
+if (main_tail); then cut_rc=0; else cut_rc=$?; fi
+check test "$cut_rc" -eq 77
+''' + _NEXT_RUN_CONTINUES + r'''
+check content_is "$APP_DIR/venv/marker" new-venv
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "put back" not in result.stdout
+
+
+def test_cut_off_delete_after_an_undone_update_does_not_block_the_next_run() -> None:
+    result = _run_update(_CUT_OFF_DELETE + r'''
+PIP_RC=1
+if (run_update); then cut_rc=0; else cut_rc=$?; fi
+check test "$cut_rc" -eq 77
+''' + _NEXT_RUN_CONTINUES + r'''
+check content_is "$APP_DIR/venv/marker" old-venv
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cut_off_delete_of_a_finished_leftover_does_not_restore_it() -> None:
+    result = _run_update(r'''
+run_update
+check test "$rc" -eq 0
+touch "$ROLLBACK/landed"
+''' + _CUT_OFF_DELETE + r'''
+if (resume_leftover_rollback_folder); then cut_rc=0; else cut_rc=$?; fi
+check test "$cut_rc" -eq 77
+''' + _NEXT_RUN_CONTINUES + r'''
+check content_is "$APP_DIR/venv/marker" new-venv
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_failed_rename_keeps_the_whole_saved_copy_for_the_next_run() -> None:
+    result = _run_update(_LATE_STUBS + _main_tail() + r'''
+run_update
+check test "$rc" -eq 0
+mv() {
+  if [ "${@: -1}" = "$ROLLBACK.discard" ]; then return 1; fi
+  command mv "$@"
+}
+if (main_tail); then late_rc=0; else late_rc=$?; fi
+check test "$late_rc" -eq 1
+unset -f mv
+check test -f "$ROLLBACK/landed"
+check content_is "$ROLLBACK/app/venv/marker" old-venv
+check resume_leftover_rollback_folder
+check test ! -e "$ROLLBACK"
+check test ! -e "$ROLLBACK.discard"
+check content_is "$APP_DIR/venv/marker" new-venv
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error: could not remove the rollback folder" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("stub", "warning"),
+    [
+        ("sync() { return 1; }", "Warning: could not flush the disk"),
+        (
+            'rm() { if [ "${@: -1}" = "$ROLLBACK.discard" ]; then return 1; fi; command rm "$@"; }',
+            "Warning: could not fully remove the old saved copy",
+        ),
+    ],
+    ids=["flush", "delete"],
+)
+def test_failure_after_the_rename_only_warns(stub: str, warning: str) -> None:
+    result = _run_update(_LATE_STUBS + _main_tail() + r'''
+run_update
+check test "$rc" -eq 0
+''' + stub + r'''
+if (main_tail); then late_rc=0; else late_rc=$?; fi
+check test "$late_rc" -eq 0
+unset -f sync rm
+check test ! -e "$ROLLBACK"
+check content_is "$ROLLBACK.discard/app/venv/marker" old-venv
+check content_is "$APP_DIR/venv/marker" new-venv
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert warning in result.stdout

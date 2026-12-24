@@ -1705,17 +1705,25 @@ rollback_dir_path() {
     printf '%s\n' "${APP_DIR}.rollback"
 }
 
-# Delete only an application or rollback directory, never a symlink.
+# A saved copy is renamed here before it is deleted. Nothing is ever restored
+# from this path, so a delete that is cut off partway is harmless.
+discarded_rollback_dir_path() {
+    printf '%s\n' "${APP_DIR}.rollback.discard"
+}
+
+# Delete only an application or discarded rollback directory, never a symlink.
+# The rollback folder itself is refused: discard_rollback_folder renames it
+# first.
 remove_checked_directory() {
-    local path="$1" rollback_dir
+    local path="$1" discard_dir
 
     if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
         echo "Error: APP_DIR is empty or unsafe. Refusing to delete $path."
         return 1
     fi
-    rollback_dir=$(rollback_dir_path)
+    discard_dir=$(discarded_rollback_dir_path)
     case "$path" in
-        "$APP_DIR"|"$rollback_dir") ;;
+        "$APP_DIR"|"$discard_dir") ;;
         *)
             echo "Error: refusing to delete unexpected path $path."
             return 1
@@ -1781,27 +1789,53 @@ refuse_legacy_rollback_folder() {
     return 1
 }
 
-# Older uninstallers could leave a discarded saved copy without a marker.
-# A failed removal or unexpected item at that legacy path is reported.
+# A cut-off install or uninstall can leave a discarded saved copy. It has to be
+# gone before an update starts, because the update needs the path at its end.
 remove_discarded_rollback_folder() {
     local discard_dir
 
-    if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
-        return 0
-    fi
-    discard_dir="${APP_DIR}.rollback.discard"
+    discard_dir=$(discarded_rollback_dir_path)
     if [ ! -e "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
         return 0
     fi
-    if [ -L "$discard_dir" ] || [ ! -d "$discard_dir" ]; then
-        echo "Warning: $discard_dir is not a normal folder, so it was left alone. Inspect it with: ls -la -- \"$discard_dir\""
+    if ! remove_checked_directory "$discard_dir"; then
+        echo "Error: could not clear $discard_dir, which the installer needs. The installed dashboard was not changed."
+        echo "Next step: inspect it with sudo ls -la -- \"$discard_dir\", move or remove it, and run the installer again."
+        return 1
+    fi
+    echo "Removed a discarded saved copy left by an earlier install or uninstall: $discard_dir"
+}
+
+# Rename the saved copy out of the recovery path in one step, then delete it.
+# Fails only while the saved copy is still at the recovery path. Once renamed,
+# a leftover is never restored from, so a failed flush or delete is a warning
+# and the next run clears it.
+discard_rollback_folder() {
+    local rollback_dir discard_dir
+
+    if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
+        echo "Error: APP_DIR is empty or unsafe. Refusing to discard a rollback folder."
+        return 1
+    fi
+    rollback_dir=$(rollback_dir_path)
+    discard_dir=$(discarded_rollback_dir_path)
+    if [ ! -e "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
         return 0
     fi
-    if rm -rf -- "$discard_dir"; then
-        echo "Removed the saved copy an interrupted uninstall set aside: $discard_dir"
-    else
-        echo "Warning: could not remove $discard_dir, which an interrupted uninstall set aside. Remove it yourself: sudo rm -r -- \"$discard_dir\""
+    if [ -L "$rollback_dir" ] || [ ! -d "$rollback_dir" ]; then
+        echo "Error: $rollback_dir is not a real directory. It was not removed."
+        return 1
     fi
+    remove_checked_directory "$discard_dir" || return 1
+    mv -T -- "$rollback_dir" "$discard_dir" || return 1
+    if ! sync; then
+        echo "Warning: could not flush the disk, so the old saved copy was kept at $discard_dir. The next installer run removes it."
+        return 0
+    fi
+    if ! remove_checked_directory "$discard_dir"; then
+        echo "Warning: could not fully remove the old saved copy at $discard_dir. It is no longer used, and the next installer run tries again."
+    fi
+    return 0
 }
 
 resume_leftover_rollback_folder() {
@@ -1828,8 +1862,12 @@ resume_leftover_rollback_folder() {
         fi
     done
     if [ -f "$rollback_dir/landed" ]; then
-        remove_checked_directory "$rollback_dir" || return 1
-        echo "Removed the saved copy left by a finished update."
+        if ! discard_rollback_folder; then
+            echo "Error: could not remove the saved copy a finished update left at $rollback_dir."
+            echo "Next step: fix the problem above and run the installer again."
+            return 1
+        fi
+        echo "Cleared the saved copy left by a finished update."
         return 0
     fi
     if [ -L "$rollback_dir/app" ] || { [ -e "$rollback_dir/app" ] && [ ! -d "$rollback_dir/app" ]; }; then
@@ -1854,8 +1892,12 @@ resume_leftover_rollback_folder() {
         exit 1
     fi
     if [ -d "$APP_DIR" ] && [ ! -L "$APP_DIR" ]; then
-        remove_checked_directory "$rollback_dir"
-        return
+        if ! discard_rollback_folder; then
+            echo "Error: could not remove the unused saved copy at $rollback_dir."
+            echo "Next step: fix the problem above and run the installer again."
+            return 1
+        fi
+        return 0
     fi
     echo "Error: cannot determine the recovery state at $rollback_dir."
     echo "Next step: inspect it with ls -la -- \"$rollback_dir\"."
@@ -1963,7 +2005,7 @@ read_unit_backend_port() {
 # Before the directory move the saved copies can simply be discarded.
 abandon_rollback_point_build() {
     local rollback_dir="$1"
-    if ! remove_checked_directory "$rollback_dir"; then
+    if ! discard_rollback_folder; then
         echo "Error: could not remove the unfinished rollback folder $rollback_dir."
     fi
     return 1
@@ -2059,7 +2101,7 @@ discard_rollback_point() {
         return 0
     fi
     rollback_dir=$(rollback_dir_path)
-    if ! remove_checked_directory "$rollback_dir"; then
+    if ! discard_rollback_folder; then
         echo "Error: could not remove the rollback folder $rollback_dir."
         echo "Next step: run the installer again to finish handling the saved copy."
         return 1
@@ -2786,7 +2828,9 @@ fi
 if ! parse_install_arguments "$@"; then
     exit 1
 fi
-remove_discarded_rollback_folder
+if ! remove_discarded_rollback_folder; then
+    exit 1
+fi
 if ! resume_leftover_rollback_folder; then
     exit 1
 fi
