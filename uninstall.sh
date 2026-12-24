@@ -1498,6 +1498,30 @@ fi
 # Done
 # ---------------------------------------------------------------------------
 
+if [ "$CADDY_REMOVAL_STATUS" != failed ] && [ "$CADDY_REMOVAL_STATUS" != incomplete ]; then
+    if ! flush_filesystem "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "$RESET_COMMAND" "$INSTALL_STATE" \
+        "/etc/systemd/system/$SERVICE_NAME.service" "$CADDY_HOME" "$CADDY_APT_SOURCE" \
+        "$CADDY_APT_KEYRING" "$CADDY_APP_CONFIG" "${CADDY_CONFIG_PATH:-$CADDY_CONFIG_DIR}"; then
+        echo "Error: could not flush the removal to disk."
+        report_unfinished_uninstall
+        exit 1
+    fi
+    if ! rm -f -- "$UNINSTALL_MARKER"; then
+        echo "Error: could not clear the uninstall marker at $UNINSTALL_MARKER."
+        report_unfinished_uninstall
+        exit 1
+    fi
+    # Leave any unexpected state files in place.
+    if ! rmdir "${UNINSTALL_MARKER%/*}" 2>/dev/null && [ -d "${UNINSTALL_MARKER%/*}" ]; then
+        echo "The state directory remains at ${UNINSTALL_MARKER%/*}. Inspect its contents with: sudo ls -la -- \"${UNINSTALL_MARKER%/*}\""
+    fi
+    if ! flush_filesystem "$UNINSTALL_MARKER"; then
+        echo "Error: everything was removed, but the disk could not confirm it."
+        echo "If a later install says an uninstall is unfinished, run sudo bash uninstall.sh --yes."
+        exit 1
+    fi
+fi
+
 echo ""
 echo "Simple Network Dashboard has been removed."
 case "$CADDY_REMOVAL_STATUS" in
@@ -1555,22 +1579,6 @@ fi
 if [ "$CADDY_REMOVAL_STATUS" = failed ] || [ "$CADDY_REMOVAL_STATUS" = incomplete ]; then
     report_unfinished_uninstall
     exit 1
-fi
-if ! flush_filesystem "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "$RESET_COMMAND" "$INSTALL_STATE" \
-    "/etc/systemd/system/$SERVICE_NAME.service" "$CADDY_HOME" "$CADDY_APT_SOURCE" \
-    "$CADDY_APT_KEYRING" "$CADDY_APP_CONFIG" "${CADDY_CONFIG_PATH:-$CADDY_CONFIG_DIR}"; then
-    echo "Error: could not flush the removal to disk."
-    report_unfinished_uninstall
-    exit 1
-fi
-if ! rm -f -- "$UNINSTALL_MARKER"; then
-    echo "Error: could not clear the uninstall marker at $UNINSTALL_MARKER."
-    report_unfinished_uninstall
-    exit 1
-fi
-# Leave any unexpected state files in place.
-if ! rmdir "${UNINSTALL_MARKER%/*}" 2>/dev/null && [ -d "${UNINSTALL_MARKER%/*}" ]; then
-    echo "The state directory remains at ${UNINSTALL_MARKER%/*}. Inspect its contents with: sudo ls -la -- \"${UNINSTALL_MARKER%/*}\""
 fi
 if [ "$UFW_CLEANUP_FAILED" = true ]; then
     exit 1

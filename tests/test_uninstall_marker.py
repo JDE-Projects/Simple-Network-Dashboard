@@ -318,6 +318,49 @@ def test_marker_cleared_when_only_ufw_failed(tmp_path):
     assert "sudo ufw status numbered" in result.stdout
 
 
+def test_final_uninstall_flush_failure_reports_unconfirmed_removal(tmp_path):
+    result = run_uninstall(tmp_path, r'''
+flush_filesystem() {
+    if [ "$*" = "$UNINSTALL_MARKER" ] && [ ! -e "$UNINSTALL_MARKER" ]; then
+        printf failed > "$TEST_ROOT/final-flush"
+        return 1
+    fi
+}
+main --yes
+''')
+    assert not (tmp_path / "app").exists()
+    assert not (tmp_path / "data").exists()
+    assert not (tmp_path / "logs").exists()
+    assert not marker(tmp_path).parent.exists()
+    assert_status(result, 1)
+    assert (tmp_path / "final-flush").read_text() == "failed"
+    assert "has been removed" not in result.stdout
+    assert "the disk could not confirm" in result.stdout
+    assert "sudo bash uninstall.sh --yes" in result.stdout
+
+
+def test_uninstall_announces_success_after_marker_removal_is_flushed(tmp_path):
+    result = run_uninstall(tmp_path, r'''
+flush_filesystem() {
+    if [ "$*" = "$UNINSTALL_MARKER" ] && [ ! -e "$UNINSTALL_MARKER" ]; then
+        [ ! -e "${UNINSTALL_MARKER%/*}" ] || exit 10
+        printf flushed > "$TEST_ROOT/final-flush"
+    fi
+}
+echo() {
+    if [ "$*" = "Simple Network Dashboard has been removed." ]; then
+        [ ! -e "$UNINSTALL_MARKER" ] && [ -f "$TEST_ROOT/final-flush" ] || exit 11
+    fi
+    builtin echo "$@"
+}
+main --yes
+''')
+    assert_status(result)
+    assert not (tmp_path / "app").exists()
+    assert not marker(tmp_path).parent.exists()
+    assert "Simple Network Dashboard has been removed." in result.stdout
+
+
 def test_marker_kept_when_caddy_failed(tmp_path):
     result = run_uninstall(tmp_path, r'''
 seed_record true
