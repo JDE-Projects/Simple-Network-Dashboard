@@ -278,6 +278,7 @@ def test_terminal_control_gates_typing_and_watcher_claims(page, app_server_with_
     box.locator("textarea").press_sequentially("before")
     assert not _messages(routes, "term_input")
     _send(routes, {"type": "term_control", "device_id": SEEDED_DEVICE_ID, "run_id": "run-one", "yours": True, "rev": 7})
+    expect(box).to_have_attribute("data-yours", "true")
     box.locator("textarea").press_sequentially("after")
     assert _wait_for(page, lambda: len(_messages(routes, "term_input"))) == 5
     assert "".join(message["data"] for message in _messages(routes, "term_input")) == "after"
@@ -298,6 +299,7 @@ def test_terminal_paste_chunks_without_splitting_surrogate_pairs(page, app_serve
     _, routes = _open_connected_page(page, app_server_with_device)
     _start(routes)
     _send(routes, {"type": "term_control", "device_id": SEEDED_DEVICE_ID, "run_id": "run-one", "yours": True, "rev": 4})
+    expect(_box(page)).to_have_attribute("data-yours", "true")
     text = "a" * 16383 + "😀" + "b" * 23615
     page.evaluate("args => LIVE_TERMINALS.get(args[0]).terminal.paste(args[1])", [SEEDED_DEVICE_ID, text])
     assert _wait_for(page, lambda: len(_messages(routes, "term_input"))) == 3
