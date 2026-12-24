@@ -252,18 +252,50 @@ publish_caddyfile() {
     fi
 }
 
+# Start Caddy only when systemd recorded a failure: a leftover dashboard import
+# may be what stopped it, and other sites may depend on it. A Caddy that will
+# not start does not block the uninstall, because its configuration is already
+# clean.
+start_caddy_if_failed() {
+    command -v caddy &>/dev/null || return 0
+    systemctl is-failed --quiet caddy || return 0
+    if systemctl start caddy; then
+        echo "Caddy had failed, so it was started again with the cleaned configuration."
+    else
+        echo "Warning: Caddy had failed and could not be started again. Any other sites it serves are still down."
+        echo "Check it with: systemctl status caddy"
+    fi
+}
+
+# Only a running Caddy can be reloaded. One that was stopped on purpose stays
+# stopped and reads the cleaned configuration when it next starts.
+apply_cleaned_caddy_config() {
+    if systemctl is-active --quiet caddy; then
+        systemctl reload caddy
+        return $?
+    fi
+    if systemctl is-failed --quiet caddy; then
+        start_caddy_if_failed
+    else
+        echo "Caddy is not running, so it was left stopped. It will use the cleaned configuration when it next starts."
+    fi
+}
+
 reload_caddy_on_resume() {
-    if [ "${MARKER_EXISTED:-false}" = true ] && systemctl is-active --quiet caddy; then
-        if ! systemctl reload caddy; then
-            echo "Error: Caddy reload failed while resuming cleanup of ${CADDY_CONFIG_PATH:-$CADDY_CONFIG_DIR}."
-            return 1
-        fi
+    [ "${MARKER_EXISTED:-false}" = true ] || return 0
+    if ! systemctl is-active --quiet caddy; then
+        start_caddy_if_failed
+        return 0
+    fi
+    if ! systemctl reload caddy; then
+        echo "Error: Caddy reload failed while resuming cleanup of ${CADDY_CONFIG_PATH:-$CADDY_CONFIG_DIR}."
+        return 1
     fi
 }
 
 remove_dashboard_caddy_integration() {
     local config_dir staged_caddyfile backup_caddyfile backup_app_config had_app_config=false import_counts import_count managed_import_count validate_output
-    local restore_failed=false leftover_only=false global_block block_end app_config_moved=false
+    local leftover_only=false global_block block_end
 
     if { [ -e "$CADDY_APP_CONFIG" ] || [ -L "$CADDY_APP_CONFIG" ]; } && ! is_owned_caddy_app_config; then
         echo "Error: dashboard Caddy proxy config is not a root-owned marked regular file; refusing to remove it."
@@ -349,58 +381,32 @@ remove_dashboard_caddy_integration() {
     if [ -f "$CADDY_APP_CONFIG" ]; then
         had_app_config=true
     fi
-    # mktemp already created the backup file, so only a completed move means
-    # it holds the proxy config and may be moved back.
-    if [ "$had_app_config" = true ]; then
-        mv -- "$CADDY_APP_CONFIG" "$backup_app_config" && app_config_moved=true
-    fi
-    if { [ "$had_app_config" = true ] && [ "$app_config_moved" = false ]; } \
-        || ! publish_caddyfile "$staged_caddyfile"; then
+    # Publish the cleaned Caddyfile, which is flushed to disk, before moving the
+    # proxy config it used to import. A power cut between the two then leaves
+    # an unused file, never an import of a missing one that stops Caddy.
+    if ! publish_caddyfile "$staged_caddyfile" \
+        || { [ "$had_app_config" = true ] && ! mv -- "$CADDY_APP_CONFIG" "$backup_app_config"; }; then
         echo "Error: Caddy cleanup publication failed; restoring the dashboard proxy configuration."
-        publish_caddyfile "$backup_caddyfile" || {
+        if ! publish_caddyfile "$backup_caddyfile"; then
             echo "Error: previous Caddyfile could not be restored."
-            restore_failed=true
-        }
-        if [ "$app_config_moved" = true ]; then
-            mv -- "$backup_app_config" "$CADDY_APP_CONFIG" || {
-                echo "Error: dashboard proxy config could not be restored."
-                restore_failed=true
-            }
-        fi
-        if [ "$restore_failed" = true ]; then
-            if [ "$app_config_moved" = true ] && [ -f "$backup_app_config" ]; then
-                trap 'rm -f -- "$staged_caddyfile"' RETURN
-                echo "Caddy backup files were kept at: $backup_caddyfile and $backup_app_config"
-            else
-                trap 'rm -f -- "$staged_caddyfile" "$backup_app_config"' RETURN
-                echo "Caddy backup files were kept at: $backup_caddyfile"
-            fi
+            trap 'rm -f -- "$staged_caddyfile" "$backup_app_config"' RETURN
+            echo "Caddy backup files were kept at: $backup_caddyfile"
         fi
         return 1
     fi
-    if { [ "$leftover_only" = false ] || systemctl is-active --quiet caddy; } \
-        && ! systemctl reload caddy; then
+    if ! apply_cleaned_caddy_config; then
         echo "Error: Caddy reload failed; restoring the dashboard proxy configuration."
-        publish_caddyfile "$backup_caddyfile" || {
+        # Put the proxy config back before the Caddyfile that imports it.
+        if [ "$had_app_config" = true ] && ! mv -- "$backup_app_config" "$CADDY_APP_CONFIG"; then
+            echo "Error: dashboard proxy config could not be restored, so the cleaned Caddyfile was left in place."
+            trap 'rm -f -- "$staged_caddyfile"' RETURN
+            echo "Caddy backup files were kept at: $backup_caddyfile and $backup_app_config"
+        elif ! publish_caddyfile "$backup_caddyfile"; then
             echo "Error: previous Caddyfile could not be restored."
-            restore_failed=true
-        }
-        if [ "$app_config_moved" = true ]; then
-            mv -- "$backup_app_config" "$CADDY_APP_CONFIG" || {
-                echo "Error: dashboard proxy config could not be restored."
-                restore_failed=true
-            }
+            trap 'rm -f -- "$staged_caddyfile" "$backup_app_config"' RETURN
+            echo "Caddy backup files were kept at: $backup_caddyfile"
         fi
         systemctl reload caddy || echo "Error: rollback reload of Caddy also failed."
-        if [ "$restore_failed" = true ]; then
-            if [ "$app_config_moved" = true ] && [ -f "$backup_app_config" ]; then
-                trap 'rm -f -- "$staged_caddyfile"' RETURN
-                echo "Caddy backup files were kept at: $backup_caddyfile and $backup_app_config"
-            else
-                trap 'rm -f -- "$staged_caddyfile" "$backup_app_config"' RETURN
-                echo "Caddy backup files were kept at: $backup_caddyfile"
-            fi
-        fi
         return 1
     fi
     rm -f -- "$backup_app_config"

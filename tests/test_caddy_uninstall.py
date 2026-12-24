@@ -88,6 +88,7 @@ cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
 cp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
 reload_count=0
 systemctl() {
+    [ "$1" = reload ] || return 0
     reload_count=$((reload_count + 1))
     [ "$reload_count" -gt 1 ]
 }
@@ -132,7 +133,7 @@ def test_uninstall_failed_reload_and_app_restore_keeps_backups() -> None:
         + r'''
 cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
 cp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
-systemctl() { return 1; }
+systemctl() { [ "$1" = is-active ]; }
 mv() {
     [ "${@: -1}" != "$CADDY_APP_CONFIG" ] || return 1
     command mv "$@"
@@ -159,7 +160,7 @@ def test_uninstall_failed_reload_with_successful_restore_removes_backups() -> No
         + r'''
 cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
 cp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
-systemctl() { return 1; }
+systemctl() { [ "$1" = is-active ]; }
 if remove_dashboard_caddy_integration; then exit 10; fi
 cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/original-caddy"
 cmp "$CADDY_APP_CONFIG" "$TEST_ROOT/original-app"
@@ -511,7 +512,7 @@ remove_dashboard_caddy_integration
 [ ! -s "$CADDY_CONFIG_PATH" ]
 [ ! -e "$CADDY_APP_CONFIG" ]
 caddy_config_is_safe_to_remove
-printf 'validate\nreload caddy\n' > "$TEST_ROOT/expected-calls"
+printf 'validate\nis-active --quiet caddy\nis-failed --quiet caddy\n' > "$TEST_ROOT/expected-calls"
 cmp "$TEST_ROOT/calls" "$TEST_ROOT/expected-calls"
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
@@ -625,9 +626,125 @@ remove_dashboard_caddy_integration
 cat "$TEST_ROOT/calls"
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.splitlines() == ["validate", "is-active --quiet caddy"] + (
-        ["reload caddy"] if active else []
+    assert result.stdout.splitlines() == (
+        ["validate", "is-active --quiet caddy", "reload caddy"]
+        if active
+        else [
+            "Caddy is not running, so it was left stopped. It will use the cleaned configuration when it next starts.",
+            "validate",
+            "is-active --quiet caddy",
+            "is-failed --quiet caddy",
+        ]
     )
+
+
+def test_dashboard_import_is_never_left_without_its_proxy_config() -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + r'''
+add_dashboard_import
+check_pair() {
+    if grep -Fxq "$CADDY_IMPORT_LINE" "$CADDY_CONFIG_PATH" && [ ! -f "$CADDY_APP_CONFIG" ]; then
+        echo broken-pair
+    fi
+}
+# Every file move is a point where a power cut could stop the run.
+mv() {
+    local moved=0
+    check_pair
+    command mv "$@" || moved=$?
+    check_pair
+    echo moved
+    return "$moved"
+}
+reloads=0
+systemctl() {
+    case "$1" in
+        is-active) return 0 ;;
+        reload) reloads=$((reloads + 1)); [ "$reloads" -gt 1 ] ;;
+        *) return 1 ;;
+    esac
+}
+if remove_dashboard_caddy_integration; then exit 10; fi
+[ -f "$CADDY_APP_CONFIG" ] || exit 11
+grep -Fxq "$CADDY_IMPORT_LINE" "$CADDY_CONFIG_PATH" || exit 12
+remove_dashboard_caddy_integration || exit 13
+[ ! -e "$CADDY_APP_CONFIG" ] || exit 14
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "broken-pair" not in result.stdout
+    # Four moves in the run that is undone, two in the run that succeeds.
+    assert result.stdout.splitlines().count("moved") == 6
+
+
+# "import-left" is an import whose proxy config is already gone;
+# "proxy-left" is a proxy config that nothing imports any more.
+@pytest.mark.parametrize("cutoff", ["none", "import-left", "proxy-left"])
+@pytest.mark.parametrize("state", ["stopped", "failed", "will-not-start"])
+def test_cleanup_finishes_when_caddy_is_not_running(cutoff: str, state: str) -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + f'''
+cutoff={cutoff}
+state={state}
+''' + r'''
+printf 'example.test { respond "shared" }\n' > "$CADDY_CONFIG_PATH"
+cp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected"
+add_dashboard_import
+case "$cutoff" in
+    import-left) rm -- "$CADDY_APP_CONFIG" ;;
+    proxy-left) cp "$TEST_ROOT/expected" "$CADDY_CONFIG_PATH" ;;
+esac
+[ "$cutoff" = none ] || MARKER_EXISTED=true
+systemctl() {
+    echo "$*" >> "$TEST_ROOT/calls"
+    case "$1" in
+        is-failed) [ "$state" != stopped ] ;;
+        start)
+            cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected" || exit 11
+            [ "$state" = failed ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+remove_dashboard_caddy_integration || exit 12
+cmp "$CADDY_CONFIG_PATH" "$TEST_ROOT/expected" || exit 13
+[ ! -e "$CADDY_APP_CONFIG" ] || exit 14
+if grep -q reload "$TEST_ROOT/calls"; then exit 15; fi
+echo "starts=$(grep -c '^start caddy$' "$TEST_ROOT/calls")"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"starts={0 if state == 'stopped' else 1}" in result.stdout
+    message = {
+        "stopped": "Caddy is not running, so it was left stopped.",
+        "failed": "it was started again with the cleaned configuration.",
+        "will-not-start": "Warning: Caddy had failed and could not be started again.",
+    }[state]
+    assert message in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("resuming", "failed", "starts"),
+    [(True, True, 1), (True, False, 0), (False, True, 0)],
+)
+def test_resume_starts_failed_caddy_when_configuration_is_already_clean(
+    resuming: bool, failed: bool, starts: int
+) -> None:
+    result = _run_shell(_GLOBAL_BLOCK_SETUP + f'''
+MARKER_EXISTED={str(resuming).lower()}
+failed={str(failed).lower()}
+''' + r'''
+printf 'example.test { respond "shared" }\n' > "$CADDY_CONFIG_PATH"
+: > "$TEST_ROOT/calls"
+systemctl() {
+    echo "$*" >> "$TEST_ROOT/calls"
+    case "$1" in
+        is-failed) [ "$failed" = true ] ;;
+        start) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+remove_dashboard_caddy_integration || exit 12
+echo "starts=$(grep -c '^start caddy$' "$TEST_ROOT/calls")"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"starts={starts}" in result.stdout
 
 
 def test_no_integration_returns_without_changes() -> None:
@@ -663,7 +780,7 @@ mv() {{
     command mv "$@"
 }}
 systemctl() {{
-    [ "$1" = reload ] || return 1
+    [ "$1" = reload ] || return 0
     reload_count=$((reload_count + 1))
     [ "$failure" != reload ] || [ "$reload_count" -gt 1 ]
 }}
