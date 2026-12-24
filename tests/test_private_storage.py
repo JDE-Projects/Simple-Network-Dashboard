@@ -1221,6 +1221,7 @@ id() {
   command id "$@"
 }
 require_root() { :; }
+take_setup_lock() { :; }
 create_private_backup_dir() { :; }
 runuser() { return 1; }
 pwd() { printf '%s\\n' "$TEST_ROOT"; }

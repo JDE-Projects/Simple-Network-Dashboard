@@ -1298,6 +1298,7 @@ sync() { :; }
 stat() { printf '0:0:600\n'; }
 mkdir -p "$APP_DIR" "$DATA_DIR" "$LOG_DIR"
 require_root() { :; }
+take_setup_lock() { :; }
 id() { echo tester; }
 classify_uninstall_account_state() { REMOVE_SND_IDENTITIES=false; RETAIN_SND_REASON="this is a test"; }
 has_private_config() { return 1; }

@@ -43,6 +43,7 @@ CADDY_APT_KEYRING="$TEST_ROOT/caddy-keyring"
 SERVICE_NAME="snd-marker-test-$$"
 mkdir -p "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "$TEST_ROOT/state"
 require_root() { :; }
+take_setup_lock() { :; }
 SUDO_USER=tester
 MOCK_USER=false
 MOCK_GROUP=false
@@ -100,6 +101,7 @@ def calls(tmp_path: Path) -> list[str]:
 
 INSTALL_SETUP = r'''
 UNINSTALL_MARKER="$TEST_ROOT/uninstalling"
+take_setup_lock() { :; }
 eval "$(declare -f main | sed 's/"$EUID" -ne 0/0 -ne 0/')"
 parse_install_arguments() { echo parsed >> "$TEST_ROOT/calls"; return 1; }
 '''

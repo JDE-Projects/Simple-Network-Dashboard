@@ -9,6 +9,7 @@ RESET_COMMAND="/usr/local/sbin/snd-reset-password"
 RESET_COMMAND_MARKER="# Simple Network Dashboard managed password reset command v1"
 INSTALL_STATE="/etc/simple-network-dashboard/install-state"
 UNINSTALL_MARKER="/etc/simple-network-dashboard/uninstalling"
+SETUP_LOCK="/run/simple-network-dashboard-setup.lock"
 CADDY_APP_CONFIG="/etc/caddy/simple-network-dashboard.caddy"
 CADDY_IMPORT_LINE="import ${CADDY_APP_CONFIG}"
 UFW_COMMENT="Simple Network Dashboard HTTPS"
@@ -1025,10 +1026,48 @@ report_discarded_rollback_folder() {
     fi
 }
 
+# Hold one lock for the whole run so an install and an uninstall never overlap.
+# The kernel releases it when this script and every program it started have
+# ended. The file is private so other accounts cannot hold the lock, and it is
+# never deleted, because two runs could then lock different files.
+take_setup_lock() {
+    local previous_umask opened=true status=0
+
+    if ! command -v flock &>/dev/null; then
+        echo "Error: flock not found, so a second install or uninstall could not be ruled out. No setup changes were made."
+        echo "Install it with: sudo apt install util-linux"
+        return 1
+    fi
+    previous_umask=$(umask)
+    umask 077
+    { exec 9>>"$SETUP_LOCK"; } 2>/dev/null || opened=false
+    umask "$previous_umask"
+    if [ "$opened" = false ]; then
+        echo "Error: could not open the setup lock file $SETUP_LOCK. No setup changes were made."
+        return 1
+    fi
+    flock -n -E 75 9 || status=$?
+    if [ "$status" -eq 75 ]; then
+        echo "Error: another Simple Network Dashboard install or uninstall is running. No setup changes were made."
+        echo "Let it finish, including any question it is waiting on, then run this again."
+        echo "If it was stopped partway, a program it started, such as apt-get, may still be finishing."
+        return 1
+    fi
+    if [ "$status" -ne 0 ]; then
+        echo "Error: could not lock $SETUP_LOCK (flock exit code $status). No setup changes were made."
+        return 1
+    fi
+}
+
 main() {
 if ! require_root; then
     report_unfinished_uninstall
     return 1
+fi
+
+# A run that is still going is not an unfinished uninstall, so no report here.
+if ! take_setup_lock; then
+    exit 1
 fi
 
 parse_uninstall_flags "$@"

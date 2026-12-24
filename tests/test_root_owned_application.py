@@ -124,6 +124,7 @@ grep -q '127.0.0.1:3008' "$CADDY_APP_CONFIG"
 def test_main_creates_root_owned_directories_without_adding_group_member(tmp_path, member):
     result = run_shell(tmp_path, r'''
 source <(sed 's/"$EUID" -ne 0/0 -ne 0/' install.sh)
+take_setup_lock() { :; }
 APP_DIR="$1/app"
 UNIT_DEST="$1/unit"
 SUDO_USER=deploy
