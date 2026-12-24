@@ -1211,8 +1211,12 @@ def test_uninstall_failure_restores_owned_proxy(failure: str) -> None:
     failure_override = {
         # Only moving the proxy config aside fails; moving it back still works.
         "move": 'mv() { [ "${@: -2:1}" != "$CADDY_APP_CONFIG" ] || return 1; command mv "$@"; }',
-        "publish": 'cp() { [ "${@: -1}" != "$CADDY_CONFIG_PATH" ] || return 1; command cp "$@"; }',
-        "reload": 'systemctl() { reload_count=$((reload_count + 1)); [ "$reload_count" -gt 1 ]; }',
+        # Only publishing the cleaned Caddyfile fails; restoring the backup works.
+        "publish": (
+            'publish_count=0; mv() { if [ "${@: -1}" = "$CADDY_CONFIG_PATH" ]; then '
+            'publish_count=$((publish_count + 1)); [ "$publish_count" -gt 1 ] || return 1; fi; command mv "$@"; }'
+        ),
+        "reload": 'systemctl() { [ "$1" = reload ] || return 0; reload_count=$((reload_count + 1)); [ "$reload_count" -gt 1 ]; }',
     }[failure]
     result = _run_uninstall(
         f'''
@@ -1237,7 +1241,8 @@ rm -rf "$tmp"
     )
 
     assert result.returncode == 0, result.stderr
-    assert "restoring the dashboard proxy configuration" in result.stdout
+    problem = "Caddy reload failed" if failure == "reload" else "Caddy cleanup publication failed"
+    assert f"{problem}; restoring the dashboard proxy configuration" in result.stdout
 
 
 def test_multiple_labelled_ufw_rules_delete_descending_and_failure_is_reported() -> None:
