@@ -1270,6 +1270,7 @@ def test_main_flow_restores_previous_version_when_a_step_fails() -> None:
 # Whole-directory update and interrupted update recovery.
 
 _MAIN_PREFLIGHT_STUBS = r"""
+take_setup_lock() { :; }
 eval "$(declare -f main | sed 's/"$EUID" -ne 0/0 -ne 0/')"
 SUDO_USER=deploy
 parse_install_arguments() { :; }
