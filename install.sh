@@ -1866,7 +1866,7 @@ discard_rollback_folder() {
 }
 
 resume_leftover_rollback_folder() {
-    local rollback_dir marker
+    local rollback_dir marker old_layout=false
     rollback_dir=$(rollback_dir_path)
     if [ ! -e "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
         return 0
@@ -1876,8 +1876,13 @@ resume_leftover_rollback_folder() {
         echo "Next step: inspect it with ls -la -- \"$rollback_dir\" and remove it."
         return 1
     fi
-    if [ -L "$rollback_dir/manifest" ] || [ ! -f "$rollback_dir/manifest" ] \
-        || ! grep -qx 'layout 2' "$rollback_dir/manifest" 2>/dev/null; then
+    if [ -L "$rollback_dir/manifest" ] || [ ! -f "$rollback_dir/manifest" ]; then
+        refuse_legacy_rollback_folder
+        return 1
+    fi
+    if grep -qx 'layout 2' "$rollback_dir/manifest" 2>/dev/null; then
+        old_layout=true
+    elif ! grep -qx 'layout 3' "$rollback_dir/manifest" 2>/dev/null; then
         refuse_legacy_rollback_folder
         return 1
     fi
@@ -1900,6 +1905,17 @@ resume_leftover_rollback_folder() {
     if [ -L "$rollback_dir/app" ] || { [ -e "$rollback_dir/app" ] && [ ! -d "$rollback_dir/app" ]; }; then
         echo "Error: the saved application at $rollback_dir/app is unsafe."
         echo "Next step: inspect it with ls -la -- \"$rollback_dir\"."
+        return 1
+    fi
+    if [ "$old_layout" = true ] && { [ -d "$rollback_dir/app" ] || [ -f "$rollback_dir/restoring" ] \
+        || [ ! -d "$APP_DIR" ] || [ -L "$APP_DIR" ]; }; then
+        echo "Error: found a saved copy from v1.10.0 at $rollback_dir. Nothing was changed."
+        echo "If the dashboard works, the last update finished and this is a leftover."
+        echo "Move it aside and run this installer again:"
+        echo "  sudo mv -T -- \"$rollback_dir\" \"$rollback_dir.old\""
+        echo "Delete the .old folder once the dashboard works."
+        echo "If the dashboard does not work, the v1.10.0 update was cut off."
+        echo "Run the v1.10.0 installer to put the previous version back, then run this installer."
         return 1
     fi
     if [ -d "$rollback_dir/app" ] || [ -f "$rollback_dir/restoring" ]; then
@@ -2133,7 +2149,7 @@ create_rollback_point() {
         abandon_rollback_point_build
         return 1
     fi
-    if ! printf 'layout 2\n' >> "$build_dir/manifest" || ! touch "$build_dir/ready"; then
+    if ! printf 'layout 3\n' >> "$build_dir/manifest" || ! touch "$build_dir/ready"; then
         echo "Error: could not finish the rollback point."
         abandon_rollback_point_build
         return 1
@@ -2384,6 +2400,17 @@ restore_saved_caddy_state() (
         echo "Next step: correct the configuration reported above and run the installer again."
         return 1
     fi
+    if [ ! -f "$record/app-config-absent" ] && ! cmp -s -- "$app_config" "$CADDY_APP_CONFIG" \
+        && ! install -m 0644 -- "$app_config" "$CADDY_APP_CONFIG"; then
+        echo "Error: could not restore $CADDY_APP_CONFIG."
+        echo "Next step: check disk space and directory permissions, then run the installer again."
+        return 1
+    fi
+    if [ "$restore_caddyfile" = true ] && ! publish_caddyfile "$caddyfile"; then
+        echo "Error: could not restore $CADDY_CONFIG_PATH."
+        echo "Next step: check disk space and Caddyfile permissions, then run the installer again."
+        return 1
+    fi
     if [ -f "$record/app-config-absent" ]; then
         if [ -n "$import_comment_line" ] && ! publish_caddyfile "$validation_caddyfile"; then
             echo "Error: could not remove the dashboard import from $CADDY_CONFIG_PATH."
@@ -2398,15 +2425,6 @@ restore_saved_caddy_state() (
             echo "Next step: check its directory permissions and run the installer again."
             return 1
         fi
-    elif ! cmp -s -- "$app_config" "$CADDY_APP_CONFIG" && ! install -m 0644 -- "$app_config" "$CADDY_APP_CONFIG"; then
-        echo "Error: could not restore $CADDY_APP_CONFIG."
-        echo "Next step: check disk space and directory permissions, then run the installer again."
-        return 1
-    fi
-    if [ "$restore_caddyfile" = true ] && ! publish_caddyfile "$caddyfile"; then
-        echo "Error: could not restore $CADDY_CONFIG_PATH."
-        echo "Next step: check disk space and Caddyfile permissions, then run the installer again."
-        return 1
     fi
     if ! reload_or_start_caddy; then
         echo "Error: could not reload or start Caddy during rollback recovery."
@@ -2485,10 +2503,16 @@ restore_saved_ufw_state() {
     fi
 }
 
-# A restoring marker makes a retry safe even after the saved app moves back.
+# A restoring marker makes a retry safe even after the saved app moves back. If
+# it cannot be flushed, recovery still goes on, because stopping here could leave
+# no installed application. The flush at the end decides whether the saved files
+# can be given up.
 finish_rollback_recovery() {
     local rollback_dir="$1" key reset_command_state
     touch "$rollback_dir/restoring" || return 1
+    if ! flush_filesystem "$rollback_dir/restoring"; then
+        echo "Warning: could not flush the recovery marker to disk. Putting the previous version back anyway."
+    fi
     if [ -e "$UNIT_DEST" ] || systemctl is-active --quiet "$SERVICE_NAME"; then
         if ! systemctl stop "$SERVICE_NAME"; then
             echo "Error: could not stop the dashboard service."
@@ -3061,7 +3085,13 @@ if ! flush_installation; then
     exit 1
 fi
 if [ "$ROLLBACK_ACTIVE" = true ]; then
-    if ! : > "$(rollback_dir_path)/landed"; then
+    landed_marker="$(rollback_dir_path)/landed"
+    if ! : > "$landed_marker" || ! flush_filesystem "$landed_marker"; then
+        if ! rm -f -- "$landed_marker" && ! { [ -d "$landed_marker" ] && rmdir -- "$landed_marker"; }; then
+            echo "Error: the new version is installed and running but could not be confirmed on disk."
+            echo "Could not remove the update marker at $landed_marker."
+            exit 1
+        fi
         FAILURE_CAUSE="the finished update could not be recorded"
         undo_dashboard_ufw_change || true
         rollback_caddy_proxy_config || true

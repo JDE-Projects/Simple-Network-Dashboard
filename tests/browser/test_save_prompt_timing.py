@@ -31,6 +31,7 @@ def test_custom_save_offer_waits_for_terminal_end_without_stealing_input(page, a
     box.locator(".terminal-frame").click()
     assert _wait_for(page, lambda: len(_messages(routes, "term_claim"))) == 1
     _send(routes, {"type": "term_control", "device_id": SEEDED_DEVICE_ID, "run_id": "save-after-end", "yours": True, "rev": 1})
+    expect(box).to_have_attribute("data-yours", "true")
     page.keyboard.type("secret-text")
     page.keyboard.press("Enter")
     assert _wait_for(page, lambda: "".join(message["data"] for message in _messages(routes, "term_input"))) == "secret-text\r"

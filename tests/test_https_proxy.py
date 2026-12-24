@@ -49,6 +49,38 @@ def _run_uninstall(body: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_cut_off_during_caddy_recovery_never_leaves_a_missing_import(tmp_path: Path) -> None:
+    result = _run_install(f"tmp={shlex.quote(tmp_path.as_posix())}\n" + r'''
+case "$OSTYPE" in msys*|cygwin*) tmp=$(cygpath -u "$tmp") || exit 78 ;; esac
+CADDY_CONFIG_PATH="$tmp/Caddyfile"
+CADDY_APP_CONFIG="$tmp/proxy"
+CADDY_BINARY=caddy
+record="$tmp/saved"
+mkdir "$record"
+printf ':80 {\n    respond ok\n}\n' > "$record/Caddyfile"
+printf 'import %s\n' "$CADDY_APP_CONFIG" > "$CADDY_CONFIG_PATH"
+printf 'dashboard proxy\n' > "$CADDY_APP_CONFIG"
+printf '%s\n' "$CADDY_CONFIG_PATH" > "$record/config-path"
+sha256sum -- "$CADDY_CONFIG_PATH" > "$record/published-caddyfile.sha256"
+touch "$record/app-config-absent"
+inspect_caddy_state() { :; }
+is_owned_caddy_app_config() { :; }
+caddy() { :; }
+sync() { :; }
+eval "$(declare -f publish_caddyfile | sed '1s/^publish_caddyfile /publish_before_cutoff /')"
+publish_caddyfile() { publish_before_cutoff "$@" || return 1; exit 77; }
+rm() {
+    command rm "$@" || return 1
+    if [ "${@: -1}" = "$CADDY_APP_CONFIG" ]; then exit 77; fi
+}
+restore_saved_caddy_state "$record"
+''')
+    assert result.returncode == 77, result.stdout + result.stderr
+    caddyfile = tmp_path / "Caddyfile"
+    assert caddyfile.read_bytes() == (tmp_path / "saved" / "Caddyfile").read_bytes()
+    assert (tmp_path / "proxy").read_text() == "dashboard proxy\n"
+
+
 def test_backend_port_selection_covers_auto_override_update_and_exhaustion() -> None:
     result = _run_install(
         r'''
