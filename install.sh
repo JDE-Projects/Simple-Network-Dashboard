@@ -2321,10 +2321,10 @@ restore_saved_caddy_state() (
         echo "Next step: restore the saved proxy file and run the installer again."
         return 1
     fi
-    if [ -f "$record/app-config-absent" ] && [ "$edited_caddyfile" = true ]; then
+    if [ "$edited_caddyfile" = true ]; then
         import_counts=$(count_caddy_imports "$caddyfile") || return 1
         read -r import_count managed_import_count <<< "$import_counts"
-        if [ "$import_count" -ne 0 ]; then
+        if [ -f "$record/app-config-absent" ] && [ "$import_count" -ne 0 ]; then
             if [ "$import_count" -ne 1 ] || [ "$managed_import_count" -ne 1 ]; then
                 echo "Error: Caddyfile contains an unowned or duplicate dashboard import."
                 echo "Next step: delete the line '$CADDY_IMPORT_LINE' and run the installer again."
@@ -2395,6 +2395,10 @@ restore_saved_caddy_state() (
     if [ "$edited_caddyfile" = true ]; then
         if [ -f "$record/app-config-absent" ]; then
             echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The restored version does not use Caddy."
+        elif [ "$import_count" -eq 0 ]; then
+            echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The dashboard import line is missing from it, so the dashboard may not open over HTTPS."
+            echo "Next step: run the installer again, which adds the line back. To add it by hand instead, put these two lines at the end of $CADDY_CONFIG_PATH and run sudo systemctl reload caddy:"
+            printf '%s\n%s\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE"
         else
             echo "Note: $CADDY_CONFIG_PATH was edited after the update, so it was kept. The dashboard proxy is restored and the dashboard still works."
         fi

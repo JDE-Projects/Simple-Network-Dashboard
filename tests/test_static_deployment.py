@@ -1809,7 +1809,33 @@ check test ! -e "$ROLLBACK"
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
     assert "edited after the update" in result.stdout
+    assert "The dashboard proxy is restored and the dashboard still works." in result.stdout
+    assert "import line is missing" not in result.stdout
     assert "auto_https disable_redirects" in result.stdout
+
+
+@pytest.mark.parametrize("commented_out", [False, True])
+def test_recovery_reports_import_missing_from_edited_caddyfile(commented_out: bool) -> None:
+    result = _run_update(_CADDY_RECOVERY_SETUP + f"\ncommented_out={str(commented_out).lower()}\n" + r'''
+printf ':80 { respond "new" }\n' > "$CADDY_CONFIG_PATH"
+if [ "$commented_out" = true ]; then
+    printf '# %s\n' "$CADDY_IMPORT_LINE" >> "$CADDY_CONFIG_PATH"
+fi
+cp "$CADDY_CONFIG_PATH" "$tmp/edited"
+caddy() { echo validated >> "$tmp/caddy.log"; }
+check restore_previous_installation > "$tmp/recovery-output"
+cat "$tmp/recovery-output"
+check cmp "$CADDY_CONFIG_PATH" "$tmp/edited"
+check cmp "$tmp/caddy.log" <(printf 'validated\nreloaded\n')
+check grep -A1 -Fx "$CADDY_IMPORT_COMMENT" "$tmp/recovery-output" > "$tmp/shown-lines"
+check cmp "$tmp/shown-lines" <(printf '%s\n%s\n' "$CADDY_IMPORT_COMMENT" "$CADDY_IMPORT_LINE")
+check test ! -e "$ROLLBACK"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "edited after the update, so it was kept" in result.stdout
+    assert "The dashboard import line is missing" in result.stdout
+    assert "Next step:" in result.stdout
+    assert "still works" not in result.stdout
 
 
 def test_recovery_refuses_unowned_proxy_file() -> None:
