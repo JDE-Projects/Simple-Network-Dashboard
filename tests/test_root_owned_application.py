@@ -84,7 +84,7 @@ def test_caddy_state_save_failure_publishes_nothing(tmp_path, failed_sync):
 printf '%s\nold proxy\n' "$CADDY_APP_MARKER" > "$CADDY_APP_CONFIG"
 cp "$CADDY_APP_CONFIG" "$1/original-app"
 sync_count=0
-sync() { sync_count=$((sync_count + 1)); [ "$sync_count" -ne "$failed_sync" ]; }
+sync() { [ "$1" = -f ] || return 0; sync_count=$((sync_count + 1)); [ "$sync_count" -ne "$failed_sync" ]; }
 if write_caddy_proxy_config; then exit 10; fi
 cmp "$CADDY_CONFIG_PATH" "$1/original-caddy"
 cmp "$CADDY_APP_CONFIG" "$1/original-app"
@@ -431,3 +431,33 @@ verify_reset_command_destination
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "was not used to verify" in result.stdout
+
+
+@pytest.mark.parametrize("record_kind", ["caddy", "ufw"])
+@pytest.mark.parametrize("failed_sync", [1, 2, 3])
+def test_failed_flush_while_replacing_a_record_leaves_it_unusable(tmp_path, record_kind, failed_sync):
+    result = run_shell(tmp_path, _CADDY_SAVE_SETUP + f"\nrecord_kind={record_kind}\nfailed_sync={failed_sync}\n" + r"""
+chmod() { :; }
+chown() { :; }
+save_record() {
+    if [ "$record_kind" = caddy ]; then
+        save_caddy_rollback_state "$record" "$1/original-caddy" "" false "$1/original-caddy" "$1/original-caddy"
+    else
+        UFW_SNAPSHOT_RULES=8443/tcp
+        save_ufw_rollback_state "$record"
+    fi
+}
+save_record "$1" || exit 11
+[ -f "$record/saved" ] || exit 12
+sync_count=0
+sync() {
+    [ "$1" = -f ] || return 0
+    [ "${@: -1}" = "$record" ] || exit 98
+    sync_count=$((sync_count + 1))
+    [ "$sync_count" -ne "$failed_sync" ]
+}
+if save_record "$1"; then exit 10; fi
+[ "$sync_count" -eq "$failed_sync" ] || exit 13
+[ ! -e "$record/saved" ] || exit 14
+""")
+    assert result.returncode == 0, result.stdout + result.stderr

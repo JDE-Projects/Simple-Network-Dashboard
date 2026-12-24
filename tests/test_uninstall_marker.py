@@ -308,7 +308,7 @@ main --yes
     assert not marker(tmp_path).exists()
     assert not marker(tmp_path).parent.exists()
     history = calls(tmp_path)
-    assert history[history.index("clear") - 1] == "sync:"
+    assert history[history.index("clear") - 1].startswith("sync:-f -- ")
 
 
 def test_marker_cleared_when_only_ufw_failed(tmp_path):
@@ -418,10 +418,79 @@ mv() {
     command mv "$@"
 }
 detach_rollback_folder() {
-    [ -f "$UNINSTALL_MARKER" ] && [ "$(tail -n 1 "$TEST_ROOT/calls")" = sync: ]
+    [ -f "$UNINSTALL_MARKER" ] && [ "$(tail -n 1 "$TEST_ROOT/calls")" = "sync:-f -- $UNINSTALL_MARKER" ]
 }
 main --yes
 ''')
     assert_status(result)
     history = calls(tmp_path)
-    assert history[history.index("publish-marker") + 1] == "sync:"
+    assert history[history.index("publish-marker") + 1].startswith("sync:-f -- ")
+
+
+def test_failed_marker_flush_removes_nothing(tmp_path):
+    result = run_uninstall(tmp_path, r'''
+sync() { [ "$1" != -f ] || [ "${@: -1}" != "$UNINSTALL_MARKER" ]; }
+main --yes
+''')
+    assert_status(result, 1)
+    assert "could not write uninstall marker" in result.stdout
+    assert (tmp_path / "app").is_dir()
+    assert (tmp_path / "data").is_dir()
+
+
+def test_failed_backup_flush_removes_nothing(tmp_path):
+    result = run_uninstall(tmp_path, r'''
+has_private_config() { return 0; }
+create_private_backup_dir() { BACKUP_DIR="$TEST_ROOT/backup"; mkdir "$BACKUP_DIR"; }
+backup_private_config() { :; }
+finalize_private_backup_dir() { :; }
+sync() { [ "$1" != -f ] || [ "${@: -1}" != "$TEST_ROOT/backup" ]; }
+main --yes
+''')
+    assert_status(result, 1)
+    assert "configuration backup could not be completed safely. Nothing was removed." in result.stdout
+    assert "Config backed up to" not in result.stdout
+    assert (tmp_path / "app").is_dir()
+    assert (tmp_path / "data").is_dir()
+    assert not marker(tmp_path).exists()
+
+
+def test_failed_account_flush_keeps_the_record_and_a_rerun_finishes(tmp_path):
+    result = run_uninstall(tmp_path, r'''
+seed_record false
+MOCK_USER=true
+MOCK_GROUP=true
+sync() { [ "$1" != -f ] || [ "${@: -1}" != /etc ]; }
+if (main --yes); then exit 10; else [ "$?" -eq 1 ] || exit 11; fi
+[ -f "$INSTALL_STATE" ] && [ -f "$UNINSTALL_MARKER" ] || exit 12
+MOCK_USER=false
+MOCK_GROUP=false
+sync() { :; }
+main --yes
+''')
+    assert_status(result)
+    assert "could not flush snd account deletion" in result.stdout
+    assert not marker(tmp_path).exists()
+
+
+@pytest.mark.parametrize("name", [
+    "app", "data", "logs", "reset", "state", "caddy-home", "caddy-source", "caddy-keyring", "proxy", "Caddyfile",
+])
+def test_failed_removal_flush_keeps_the_marker_and_a_rerun_finishes(tmp_path, name):
+    result = run_uninstall(tmp_path, f"bad={name}\n" + r'''
+# Sees the original paths, so each one can fail on its own.
+flush_filesystem() {
+    local path
+    [ "$#" -gt 1 ] || return 0
+    for path in "$@"; do
+        case "$path" in "$TEST_ROOT/$bad"|"$TEST_ROOT/$bad"/*) return 1 ;; esac
+    done
+}
+if (main --yes); then exit 10; else [ "$?" -eq 1 ] || exit 11; fi
+[ -f "$UNINSTALL_MARKER" ] || exit 12
+bad=none
+main --yes
+''')
+    assert_status(result)
+    assert "could not flush the removal to disk" in result.stdout
+    assert not marker(tmp_path).exists()

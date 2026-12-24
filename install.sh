@@ -686,6 +686,8 @@ discard_caddy_proxy_rollback() {
 # same owner, group, permissions, and access lists, then rename it over the
 # live file, flushing to disk before and after, so a power cut leaves the old
 # or new file whole. A second hard link to the Caddyfile keeps the old content.
+# The proxy config is flushed first as well, since the Caddyfile may import it
+# from another filesystem.
 publish_caddyfile() {
     local config_dir staged link_count
 
@@ -699,7 +701,7 @@ publish_caddyfile() {
         return 1
     }
     if ! cp -T -- "$1" "$staged" \
-        || ! sync \
+        || ! flush_filesystem "$staged" "$CADDY_APP_CONFIG" \
         || ! cp --attributes-only --preserve=mode,ownership -T -- "$CADDY_CONFIG_PATH" "$staged"; then
         rm -f -- "$staged"
         echo "Error: could not stage the new Caddyfile beside $CADDY_CONFIG_PATH"
@@ -714,7 +716,7 @@ publish_caddyfile() {
     if [ "$link_count" -gt 1 ]; then
         echo "Note: the Caddyfile had other hard links; they still hold the previous content: $CADDY_CONFIG_PATH"
     fi
-    if ! sync; then
+    if ! flush_filesystem "$CADDY_CONFIG_PATH"; then
         echo "Error: could not flush the new Caddyfile to disk: $CADDY_CONFIG_PATH"
         return 1
     fi
@@ -770,7 +772,7 @@ save_caddy_rollback_state() {
     mkdir -p -- "$record" && chown root:root -- "$record" \
         && chmod 0700 -- "$record" || return 1
     if [ -f "$record/saved" ]; then
-        rm -f -- "$record/saved" && sync || return 1
+        rm -f -- "$record/saved" && flush_filesystem "$record" || return 1
     fi
     cp -- "$backup_caddyfile" "$record/Caddyfile" \
         && cmp -s -- "$CADDY_CONFIG_PATH" "$record/Caddyfile" || return 1
@@ -784,8 +786,8 @@ save_caddy_rollback_state() {
     printf '%s\n' "$CADDY_CONFIG_PATH" > "$record/config-path" \
         && sha256sum -- "$staged_caddyfile" > "$record/published-caddyfile.sha256" \
         && sha256sum -- "$staged_app_config" > "$record/published-app-config.sha256" \
-        && sync && touch "$record/saved" || return 1
-    if ! sync; then
+        && flush_filesystem "$record" && touch "$record/saved" || return 1
+    if ! flush_filesystem "$record"; then
         rm -f -- "$record/saved"
         return 1
     fi
@@ -1853,7 +1855,7 @@ discard_rollback_folder() {
     fi
     remove_checked_directory "$discard_dir" || return 1
     mv -T -- "$rollback_dir" "$discard_dir" || return 1
-    if ! sync; then
+    if ! flush_filesystem "$discard_dir"; then
         echo "Warning: could not flush the disk, so the old saved copy was kept at $discard_dir. The next installer run removes it."
         return 0
     fi
@@ -2040,9 +2042,28 @@ abandon_rollback_point_build() {
     return 1
 }
 
-# Flush the filesystem holding a path. Plain sync cannot report a write error.
+# Flush every filesystem holding the given paths. Plain sync cannot report a
+# write error. A path that no longer exists stands for its nearest existing
+# parent folder, so a removal can be flushed too.
 flush_filesystem() {
-    sync -f -- "$1"
+    local path
+    local -a targets=()
+
+    for path in "$@"; do
+        while [ ! -e "$path" ] && [[ "$path" == /?* ]]; do
+            path="${path%/*}"
+            path="${path:-/}"
+        done
+        targets+=("$path")
+    done
+    sync -f -- "${targets[@]}"
+}
+
+# Flush everything an install or a restore writes. The saved copy of the previous
+# version may be given up only after this succeeds.
+flush_installation() {
+    flush_filesystem "$APP_DIR" "$UNIT_DEST" "$RESET_COMMAND" "$INSTALL_STATE" "$DATA_DIR" \
+        "$CADDY_APP_CONFIG" "${CADDY_CONFIG_PATH:-$CADDY_APP_CONFIG}"
 }
 
 # Build the saved copy at the discard path, which every run clears and nothing is
@@ -2543,6 +2564,15 @@ restore_previous_installation() {
             responding=false
         fi
     fi
+    if ! flush_installation; then
+        echo "Error: the restored previous version could not be flushed to disk."
+        if [ -n "$FAILURE_CAUSE" ]; then
+            echo "The update failed: $FAILURE_CAUSE."
+        fi
+        echo "The previous version's recovery files were kept in: $rollback_dir"
+        echo "Next step: check the disk, then run the installer again (sudo bash install.sh). It will finish putting the previous version back."
+        return 1
+    fi
     if ! discard_rollback_point; then
         return 1
     fi
@@ -2775,15 +2805,15 @@ save_ufw_rollback_state() {
     local record="$1"
     mkdir -p -- "$record" && chmod 0700 -- "$record" || return 1
     if [ -f "$record/saved" ]; then
-        rm -f -- "$record/saved" && sync || return 1
+        rm -f -- "$record/saved" && flush_filesystem "$record" || return 1
     fi
     if [ -n "$UFW_SNAPSHOT_RULES" ]; then
         printf '%s\n' "$UFW_SNAPSHOT_RULES" > "$record/rules" || return 1
     else
         : > "$record/rules" || return 1
     fi
-    sync && touch "$record/saved" || return 1
-    if ! sync; then
+    flush_filesystem "$record" && touch "$record/saved" || return 1
+    if ! flush_filesystem "$record"; then
         rm -f -- "$record/saved"
         return 1
     fi
@@ -3019,7 +3049,17 @@ if ! publish_dashboard_endpoint; then
     restore_after_failed_update || true
     exit 1
 fi
-# The new version is fully working. Mark it before deleting the saved copy.
+# The new version is fully working. Confirm it is on disk, then mark it before
+# deleting the saved copy.
+if ! flush_installation; then
+    FAILURE_CAUSE="the finished installation could not be flushed to disk"
+    echo "Error: $FAILURE_CAUSE."
+    undo_dashboard_ufw_change || true
+    rollback_caddy_proxy_config || true
+    restore_after_failed_update || true
+    echo "Check the disk before running the installer again."
+    exit 1
+fi
 if [ "$ROLLBACK_ACTIVE" = true ]; then
     if ! : > "$(rollback_dir_path)/landed"; then
         FAILURE_CAUSE="the finished update could not be recorded"

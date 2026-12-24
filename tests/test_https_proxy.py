@@ -763,7 +763,7 @@ def test_failed_publish_caddyfile_keeps_original_whole(script: str, step: str) -
     failure = {
         "copy": 'cp() { [ "${@: -2:1}" != "$tmp/source" ] || return 1; command cp "$@"; }',
         "rename": 'mv() { return 1; }',
-        "flush": 'sync() { return 1; }',
+        "flush": 'sync() { [ "$1" != -f ]; }',
     }[step]
     result = run(
         r"""
@@ -798,7 +798,7 @@ CADDY_CONFIG_PATH="$tmp/Caddyfile"
 printf 'original\n' > "$CADDY_CONFIG_PATH"
 printf 'replacement\n' > "$tmp/source"
 sync_count=0
-sync() { sync_count=$((sync_count + 1)); [ "$sync_count" -lt 2 ]; }
+sync() { [ "$1" = -f ] || return 0; sync_count=$((sync_count + 1)); [ "$sync_count" -lt 2 ]; }
 if publish_caddyfile "$tmp/source"; then exit 10; fi
 cmp "$CADDY_CONFIG_PATH" "$tmp/source"
 """
@@ -2136,6 +2136,53 @@ remove_dashboard_caddy_integration
 [ ! -s "$CADDY_CONFIG_PATH" ]
 [ ! -e "$CADDY_APP_CONFIG" ]
 '''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _shell_tmp(tmp_path: Path) -> str:
+    path = shlex.quote(tmp_path.as_posix())
+    return f'tmp="$(cygpath -u {path})"\n' if os.name == "nt" else f"tmp={path}\n"
+
+
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+def test_publish_caddyfile_flushes_the_proxy_config_before_the_rename(tmp_path: Path, script: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    result = run(
+        _shell_tmp(tmp_path)
+        + r"""
+mkdir "$tmp/custom" "$tmp/caddy"
+CADDY_CONFIG_PATH="$tmp/custom/Caddyfile"
+CADDY_APP_CONFIG="$tmp/caddy/proxy.caddy"
+printf 'original\n' > "$CADDY_CONFIG_PATH"
+printf 'proxy\n' > "$CADDY_APP_CONFIG"
+printf 'replacement\n' > "$tmp/source"
+sync() { echo "sync ${*: -2}" >> "$tmp/order"; }
+mv() { echo rename >> "$tmp/order"; command mv "$@"; }
+publish_caddyfile "$tmp/source" || exit 10
+mapfile -t order < "$tmp/order"
+[ "${#order[@]}" -eq 3 ] || exit 11
+[[ "${order[0]}" == "sync $tmp/custom/.simple-network-dashboard-Caddyfile-publish."*" $CADDY_APP_CONFIG" ]] || exit 12
+[ "${order[1]}" = rename ] || exit 13
+[ "${order[2]}" = "sync -- $CADDY_CONFIG_PATH" ] || exit 14
+"""
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("script", ["install", "uninstall"])
+def test_flush_uses_the_nearest_existing_folder_for_a_removed_path(tmp_path: Path, script: str) -> None:
+    run = _run_install if script == "install" else _run_uninstall
+    result = run(
+        _shell_tmp(tmp_path)
+        + r"""
+touch "$tmp/kept file"
+sync() { printf '<%s>' "$@"; }
+flushed=$(flush_filesystem "$tmp/kept file" "$tmp/gone/deeper/file" /snd-missing-folder/file)
+[ "$flushed" = "<-f><--><$tmp/kept file><$tmp></>" ] || { echo "$flushed"; exit 10; }
+"""
     )
 
     assert result.returncode == 0, result.stdout + result.stderr

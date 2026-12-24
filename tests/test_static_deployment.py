@@ -2824,7 +2824,10 @@ check content_is "$APP_DIR/venv/marker" new-venv
 @pytest.mark.parametrize(
     ("stub", "warning"),
     [
-        ("sync() { return 1; }", "Warning: could not flush the disk"),
+        (
+            'sync() { [ "${@: -1}" != "$ROLLBACK.discard" ]; }',
+            "Warning: could not flush the disk",
+        ),
         (
             'rm() { if [ "${@: -1}" = "$ROLLBACK.discard" ]; then return 1; fi; command rm "$@"; }',
             "Warning: could not fully remove the old saved copy",
@@ -2847,3 +2850,119 @@ check content_is "$APP_DIR/venv/marker" new-venv
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert warning in result.stdout
+
+
+_INSTALLED_PATHS = (
+    "APP_DIR", "UNIT_DEST", "RESET_COMMAND", "INSTALL_STATE", "DATA_DIR", "CADDY_APP_CONFIG", "CADDY_CONFIG_PATH",
+)
+
+# Gives every installed path a folder of its own, so one can fail at a time.
+_FLUSH_PATHS = r'''
+command mkdir -p "$tmp/f/state" "$tmp/f/data" "$tmp/f/proxy" "$tmp/f/caddy"
+INSTALL_STATE="$tmp/f/state/install-state"
+DATA_DIR="$tmp/f/data"
+CADDY_APP_CONFIG="$tmp/f/proxy/app.caddy"
+CADDY_CONFIG_PATH="$tmp/f/caddy/Caddyfile"
+touch "$INSTALL_STATE" "$CADDY_APP_CONFIG" "$CADDY_CONFIG_PATH"
+'''
+
+
+@pytest.mark.parametrize("failing", _INSTALLED_PATHS)
+def test_installation_flush_reports_a_failure_on_any_installed_path(failing: str) -> None:
+    result = _run_update(_FLUSH_PATHS + f'bad="${failing}"\n' + r'''
+sync() {
+  local path
+  [ "$1" = -f ] || return 0
+  for path in "${@:3}"; do if [ "$path" = "$bad" ]; then return 1; fi; done
+}
+if flush_installation; then exit 10; fi
+bad=none
+check flush_installation
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_failed_flush_of_a_finished_update_restores_the_previous_version() -> None:
+    result = _run_update(_LATE_STUBS + _main_tail() + _FLUSH_PATHS + r'''
+READY_RESULTS="0 0"
+run_update
+check test "$rc" -eq 0
+# Linux can report a write error once and then succeed.
+sync() {
+  if [ "$1" = -f ] && [ "$3" = "$APP_DIR" ] && [ ! -e "$tmp/reported" ]; then
+    if [ -e "$ROLLBACK/landed" ]; then exit 98; fi
+    touch "$tmp/reported"
+    return 1
+  fi
+}
+if (main_tail); then late_rc=0; else late_rc=$?; fi
+unset -f sync
+check test "$late_rc" -eq 1
+check_old_install_back
+check test ! -e "$ROLLBACK"
+check test "$(tail -n 2 "$tmp/late.log")" = "ufw-undo
+caddy-rollback"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The update failed: the finished installation could not be flushed to disk." in result.stdout
+    assert "The previous version is restored and running." in result.stdout
+
+
+def test_failed_flush_of_a_fresh_install_is_reported() -> None:
+    result = _run_update(_LATE_STUBS + _main_tail() + _FLUSH_PATHS + r'''
+command mv -- "$APP_DIR" "$tmp/unused-app"
+command mv -- "$UNIT_DEST" "$tmp/unused-unit"
+command mkdir -p "$APP_DIR"
+DASHBOARD_WAS_ACTIVE=false
+run_update
+check test "$rc" -eq 0
+check test "$UPDATE_ELIGIBLE" = false
+sync() { [ "$1" != -f ]; }
+if (main_tail); then late_rc=0; else late_rc=$?; fi
+check test "$late_rc" -eq 1
+check test "$(tail -n 2 "$tmp/late.log")" = "ufw-undo
+caddy-rollback"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error: the finished installation could not be flushed to disk." in result.stdout
+    assert "Check the disk before running the installer again." in result.stdout
+
+
+def test_failed_flush_of_a_restored_version_keeps_recovery_for_the_next_run() -> None:
+    result = _run_update(_FLUSH_PATHS + r'''
+PIP_RC=1
+READY_RESULTS="0 0 0"
+sync() { [ "$1" != -f ] || [ "$3" != "$APP_DIR" ]; }
+run_update
+check test "$rc" -ne 0
+check content_is "$APP_DIR/venv/marker" old-venv
+check test -f "$ROLLBACK/restoring"
+check test ! -e "$ROLLBACK/landed"
+unset -f sync
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the restored previous version could not be flushed to disk" in result.stdout
+    assert "The previous version's recovery files were kept in:" in result.stdout
+
+
+def test_uninstaller_repeats_a_failed_flush_of_the_set_aside_folder() -> None:
+    result = _run_uninstall_functions(r'''
+mkdir -p "$APP_DIR.rollback/app"
+sync() { [ "$1" != -f ] || [ "$3" != "$APP_DIR.rollback.discard" ]; }
+if detach_rollback_folder; then exit 10; fi
+test ! -e "$APP_DIR.rollback" || exit 13
+if detach_rollback_folder; then exit 11; fi
+sync() { :; }
+detach_rollback_folder || exit 12
+test -d "$APP_DIR.rollback.discard" || exit 14
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
