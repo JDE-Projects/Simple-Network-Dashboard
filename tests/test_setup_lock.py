@@ -113,7 +113,7 @@ exec 9>&-
 @REAL_FLOCK
 def test_real_lock_outlives_a_killed_run_only_while_its_child_runs(tmp_path) -> None:
     result = run_shell(tmp_path, "install.sh", r'''
-( take_setup_lock || exit 1; sleep 60 & echo $! > "$TEST_ROOT/child"; kill -9 $BASHPID )
+( take_setup_lock || exit 1; sleep 20 >/dev/null 2>&1 & echo $! > "$TEST_ROOT/child"; kill -9 $BASHPID ) || true
 child=$(cat "$TEST_ROOT/child")
 if ( take_setup_lock ); then kill "$child"; exit 91; fi
 kill "$child"
