@@ -42,6 +42,23 @@ dpkg_was_interrupted() {
     [ -n "$audit_output" ]
 }
 
+# Flush every filesystem holding the given paths. Plain sync cannot report a
+# write error. A path that no longer exists stands for its nearest existing
+# parent folder, so a removal can be flushed too.
+flush_filesystem() {
+    local path
+    local -a targets=()
+
+    for path in "$@"; do
+        while [ ! -e "$path" ] && [[ "$path" == /?* ]]; do
+            path="${path%/*}"
+            path="${path:-/}"
+        done
+        targets+=("$path")
+    done
+    sync -f -- "${targets[@]}"
+}
+
 read_uninstall_marker() {
     local metadata contents
     local -a lines
@@ -76,7 +93,7 @@ write_uninstall_marker() {
         return 1
     fi
     # Flush the rename and, if newly created, the state directory's entry.
-    sync || return 1
+    flush_filesystem "$UNINSTALL_MARKER" || return 1
 }
 
 report_unfinished_uninstall() {
@@ -218,6 +235,8 @@ inspect_caddy_for_cleanup() {
 # same owner, group, permissions, and access lists, then rename it over the
 # live file, flushing to disk before and after, so a power cut leaves the old
 # or new file whole. A second hard link to the Caddyfile keeps the old content.
+# The proxy config is flushed first as well, since the Caddyfile may import it
+# from another filesystem.
 publish_caddyfile() {
     local config_dir staged link_count
 
@@ -231,7 +250,7 @@ publish_caddyfile() {
         return 1
     }
     if ! cp -T -- "$1" "$staged" \
-        || ! sync \
+        || ! flush_filesystem "$staged" "$CADDY_APP_CONFIG" \
         || ! cp --attributes-only --preserve=mode,ownership -T -- "$CADDY_CONFIG_PATH" "$staged"; then
         rm -f -- "$staged"
         echo "Error: could not stage the new Caddyfile beside $CADDY_CONFIG_PATH"
@@ -246,7 +265,7 @@ publish_caddyfile() {
     if [ "$link_count" -gt 1 ]; then
         echo "Note: the Caddyfile had other hard links; they still hold the previous content: $CADDY_CONFIG_PATH"
     fi
-    if ! sync; then
+    if ! flush_filesystem "$CADDY_CONFIG_PATH"; then
         echo "Error: could not flush the new Caddyfile to disk: $CADDY_CONFIG_PATH"
         return 1
     fi
@@ -849,7 +868,8 @@ remove_snd_identities_if_verified() {
         echo "Error: could not check the remaining snd group; the installation record was retained at $INSTALL_STATE."
         return 1
     fi
-    if ! sync; then
+    # The account files are in /etc.
+    if ! flush_filesystem /etc; then
         echo "Error: could not flush snd account deletion. The record was retained at $INSTALL_STATE."
         return 1
     fi
@@ -994,6 +1014,10 @@ detach_rollback_folder() {
     rollback_dir=$(rollback_dir_path)
     discard_dir=$(discarded_rollback_dir_path)
     if [ ! -d "$rollback_dir" ] || [ -L "$rollback_dir" ]; then
+        # An earlier run may have renamed the folder and then failed to flush it.
+        if [ -d "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
+            flush_filesystem "$discard_dir" || return 1
+        fi
         return 0
     fi
     # A copy discarded by an earlier, cut-off run is older than this one.
@@ -1001,7 +1025,7 @@ detach_rollback_folder() {
         rm -rf -- "$discard_dir" || return 1
     fi
     mv -T -- "$rollback_dir" "$discard_dir" || return 1
-    sync || return 1
+    flush_filesystem "$discard_dir" || return 1
     echo "Cancelled the unfinished update's recovery. Its saved copy of the previous version is at $discard_dir until removal finishes."
 }
 
@@ -1243,7 +1267,8 @@ if [ "$HAS_CONFIG" = true ]; then
 
         if ! create_private_backup_dir \
             || ! backup_private_config \
-            || ! finalize_private_backup_dir; then
+            || ! finalize_private_backup_dir \
+            || ! flush_filesystem "$BACKUP_DIR"; then
             echo "Error: configuration backup could not be completed safely. Nothing was removed."
             report_unfinished_uninstall
             exit 1
@@ -1531,7 +1556,9 @@ if [ "$CADDY_REMOVAL_STATUS" = failed ] || [ "$CADDY_REMOVAL_STATUS" = incomplet
     report_unfinished_uninstall
     exit 1
 fi
-if ! sync; then
+if ! flush_filesystem "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "$RESET_COMMAND" "$INSTALL_STATE" \
+    "/etc/systemd/system/$SERVICE_NAME.service" "$CADDY_HOME" "$CADDY_APT_SOURCE" \
+    "$CADDY_APT_KEYRING" "$CADDY_APP_CONFIG" "${CADDY_CONFIG_PATH:-$CADDY_CONFIG_DIR}"; then
     echo "Error: could not flush the removal to disk."
     report_unfinished_uninstall
     exit 1
