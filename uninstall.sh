@@ -990,7 +990,7 @@ detach_rollback_folder() {
     if [ ! -d "$rollback_dir" ] || [ -L "$rollback_dir" ]; then
         return 0
     fi
-    # A copy discarded by an earlier, cut-off uninstall is older than this one.
+    # A copy discarded by an earlier, cut-off run is older than this one.
     if [ -d "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
         rm -rf -- "$discard_dir" || return 1
     fi
@@ -1013,15 +1013,16 @@ remove_rollback_folder() {
     done
 }
 
-# The application folder left beside a discarded copy may be a half-finished
-# update, so a stopped uninstall says where the previous version's copy went.
+# A discarded copy comes from an unfinished update this uninstaller cancelled,
+# or from an installer cleanup that was cut off. A stopped uninstall cannot tell
+# which, so it says where the copy is and what the application folder may hold.
 report_discarded_rollback_folder() {
     local discard_dir
 
     discard_dir=$(discarded_rollback_dir_path)
     if [ -d "$discard_dir" ] && [ ! -L "$discard_dir" ]; then
-        echo "The unfinished update's recovery was cancelled, so the application folder may hold a half-finished update."
-        echo "The previous version's saved copy is at $discard_dir. The uninstall is not finished."
+        echo "If the last update did not finish, the application folder may hold a half-finished update."
+        echo "The previous version's saved copy, or what is left of it, is at $discard_dir. The uninstall is not finished."
         echo "Fix the problem above and run the uninstaller again to remove the saved copy: sudo bash uninstall.sh --yes"
     fi
 }
@@ -1179,7 +1180,7 @@ if [ -e "${APP_DIR}.rollback" ] || [ -L "${APP_DIR}.rollback" ]; then
     echo "  - leftover update rollback folder: ${APP_DIR}.rollback"
 fi
 if [ -e "${APP_DIR}.rollback.discard" ] || [ -L "${APP_DIR}.rollback.discard" ]; then
-    echo "  - rollback folder discarded by an earlier uninstall: ${APP_DIR}.rollback.discard"
+    echo "  - discarded rollback folder left by an earlier install or uninstall: ${APP_DIR}.rollback.discard"
 fi
 echo "  - private runtime data: $DATA_DIR"
 echo "  - debug logs: $LOG_DIR"
