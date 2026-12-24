@@ -1448,6 +1448,32 @@ def test_startup_recovery_keeps_copy_when_marker_removal_fails(storage, legacy_m
     assert (storage / "snmp-credentials.json").read_bytes() == snmp
 
 
+def test_startup_recovery_confirms_marker_before_undoing(storage, legacy_marker, monkeypatch):
+    marker, _, snmp = legacy_marker
+    contents = marker.read_bytes()
+    live = storage / "snmp-credentials.json"
+    actual_fsync = persistence._fsync_data_directory
+    observed = []
+
+    def observe_fsync(*args, **kwargs):
+        observed.append((marker.exists(), live.read_bytes()))
+        if len(observed) == 1:
+            raise OSError("test fsync failure")
+        return actual_fsync(*args, **kwargs)
+
+    monkeypatch.setattr(persistence, "_fsync_data_directory", observe_fsync)
+    # The marker cannot be confirmed on disk, so nothing is undone.
+    assert backup.recover_interrupted() is False
+    assert observed == [(True, b"new contents")]
+    assert marker.read_bytes() == contents
+    assert live.read_bytes() == b"new contents"
+    # The next start confirms the marker first, then puts the previous data back.
+    assert backup.recover_interrupted() is True
+    assert observed[1] == (True, b"new contents")
+    assert live.read_bytes() == snmp
+    assert not marker.exists()
+
+
 def test_startup_without_marker_removes_leftover_copy(storage, monkeypatch):
     copy_path = _leftover_snmp_copy(storage)
     actual_fsync = persistence._fsync_data_directory

@@ -425,7 +425,8 @@ def recover_interrupted() -> bool:
     """Restore the verified previous files before any startup data loads."""
     try:
         try:
-            record = json.loads(Path(RESTORE_MARKER_FILE).read_text(encoding="utf-8"))
+            marker_contents = Path(RESTORE_MARKER_FILE).read_bytes()
+            record = json.loads(marker_contents.decode("utf-8"))
         except FileNotFoundError:
             pass
         else:
@@ -447,6 +448,10 @@ def recover_interrupted() -> bool:
                         snapshot = Path(PRE_RESTORE_DIR) / name
                         with snapshot.open("rb"):
                             originals[name] = snapshot
+                # A visible marker may not be confirmed on disk. Write it again
+                # before undoing anything, so a power cut part way through
+                # still leaves a marker for the next start.
+                persistence._write_private_payload(RESTORE_MARKER_FILE, marker_contents)
                 _restore_originals(originals)
             elif stage != "copying":
                 raise ValueError("Invalid restore marker")
