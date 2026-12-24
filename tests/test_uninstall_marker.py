@@ -259,6 +259,24 @@ def test_resume_reloads_caddy_when_nothing_left(tmp_path):
     assert "systemctl:reload caddy" in calls(tmp_path)
 
 
+def test_resumed_uninstall_removes_abandoned_temp_files(tmp_path):
+    result = run_uninstall(tmp_path, RESUME_CADDY + r'''
+working="$TEST_ROOT/.simple-network-dashboard-uninstall.Ab12Cd"
+backup="$TEST_ROOT/.simple-network-dashboard-uninstall-backup.Ab12Cd"
+printf 'working copy' > "$working"
+printf 'saved configuration' > "$backup"
+main --yes
+''')
+    assert_status(result)
+    assert not (tmp_path / ".simple-network-dashboard-uninstall.Ab12Cd").exists()
+    assert (tmp_path / ".simple-network-dashboard-uninstall-backup.Ab12Cd").read_text() == "saved configuration"
+    assert any(line.strip().endswith(f"/{tmp_path.name}/.simple-network-dashboard-uninstall-backup.Ab12Cd")
+               for line in result.stdout.splitlines())
+    assert "interrupted or failed run" in result.stdout
+    assert "systemctl:reload caddy" in calls(tmp_path)
+    assert not marker(tmp_path).exists()
+
+
 def test_resume_reload_failure_fails_caddy_step(tmp_path):
     result = run_uninstall(tmp_path, RESUME_CADDY + '\nRELOAD_STATUS=1\nmain --yes\n')
     assert_status(result, 1)

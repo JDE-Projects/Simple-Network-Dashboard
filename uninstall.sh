@@ -19,6 +19,7 @@ CADDY_HOME="/var/lib/caddy"
 CADDY_APT_SOURCE="/etc/apt/sources.list.d/caddy-stable.list"
 CADDY_APT_KEYRING="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
 CADDY_CONFIG_DIR="/etc/caddy"
+CADDY_TEMP_DIR=""
 # How long apt-get waits for another package manager (such as Ubuntu's daily
 # automatic update) to release its lock before giving up, in seconds.
 APT_LOCK_WAIT_SECONDS=300
@@ -402,6 +403,71 @@ remove_dashboard_caddy_integration() {
         return 1
     fi
     rm -f -- "$backup_app_config"
+}
+
+remove_abandoned_caddy_temp_files() {
+    local config_dir names name path
+
+    CADDY_TEMP_DIR=""
+    if [ -n "$CADDY_CONFIG_PATH" ]; then
+        if ! config_dir=$(dirname -- "$CADDY_CONFIG_PATH"); then
+            echo "Warning: could not determine the folder for $CADDY_CONFIG_PATH."
+            return 0
+        fi
+    else
+        config_dir="$CADDY_CONFIG_DIR"
+        if [ -L "$config_dir" ]; then
+            echo "Warning: Caddy temporary file cleanup refused the symbolic link $config_dir."
+            return 0
+        fi
+    fi
+    if [[ "$config_dir" != /* ]]; then
+        echo "Warning: Caddy temporary file cleanup requires an absolute folder path: $config_dir"
+        return 0
+    fi
+    if [ ! -e "$config_dir" ] && [ ! -L "$config_dir" ]; then
+        return 0
+    fi
+    # Only exact working copy names are safe to remove. Keep backup copies.
+    if [ ! -d "$config_dir" ] || ! names=$(LC_ALL=C find -H "$config_dir" \
+        -regextype posix-extended -mindepth 1 -maxdepth 1 -type f \
+        -regex '.*/\.simple-network-dashboard-(uninstall|Caddyfile-publish|Caddyfile|Caddyfile-base|proxy|validation|global)\.[A-Za-z0-9]{6}' \
+        -printf '%f\n' 2>/dev/null); then
+        echo "Warning: could not list Caddy temporary files in $config_dir."
+        return 0
+    fi
+    CADDY_TEMP_DIR="$config_dir"
+    [ -n "$names" ] || return 0
+    while IFS= builtin read -r name; do
+        path="${config_dir%/}/$name"
+        if [ -n "$name" ] && [ -f "$path" ] && [ ! -L "$path" ]; then
+            if rm -- "$path"; then
+                printf 'Removed abandoned Caddy temporary file: %s\n' "$path"
+            else
+                printf 'Warning: could not remove Caddy temporary file: %s\n' "$path"
+            fi
+        fi
+    done <<< "$names"
+    return 0
+}
+
+report_kept_caddy_backups() {
+    local names name
+
+    [ -n "$CADDY_TEMP_DIR" ] && [ -d "$CADDY_TEMP_DIR" ] || return 0
+    if ! names=$(LC_ALL=C find -H "$CADDY_TEMP_DIR" \
+        -regextype posix-extended -mindepth 1 -maxdepth 1 -type f \
+        -regex '.*/\.simple-network-dashboard-(uninstall-backup|Caddyfile-backup|proxy-backup)\.[A-Za-z0-9]{6}' \
+        -printf '%f\n' 2>/dev/null); then
+        echo "Warning: could not list Caddy backup files in $CADDY_TEMP_DIR."
+        return 0
+    fi
+    [ -n "$names" ] || return 0
+    echo "These Caddy backup copies were left by an earlier interrupted or failed run and can be deleted if they are no longer needed."
+    while IFS= builtin read -r name; do
+        printf '%s/%s\n' "${CADDY_TEMP_DIR%/}" "$name"
+    done <<< "$names"
+    return 0
 }
 
 parse_uninstall_flags() {
@@ -1197,6 +1263,7 @@ if ! remove_dashboard_caddy_integration; then
     report_unfinished_uninstall
     exit 1
 fi
+remove_abandoned_caddy_temp_files
 UFW_CLEANUP_FAILED=false
 if ! remove_dashboard_ufw_rules; then
     UFW_CLEANUP_FAILED=true
@@ -1401,6 +1468,7 @@ case "$CADDY_REMOVAL_STATUS" in
         echo "Then run from this release package folder: sudo bash uninstall.sh --yes"
         ;;
 esac
+report_kept_caddy_backups
 echo ""
 if [ "$SND_IDENTITIES_REMOVED" = true ]; then
     echo "If your account was previously added to the snd group, that membership"
@@ -1437,5 +1505,8 @@ fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    # Only a path found by inspecting Caddy may choose the cleanup folder,
+    # never one inherited from the environment.
+    CADDY_CONFIG_PATH=""
     main "$@"
 fi

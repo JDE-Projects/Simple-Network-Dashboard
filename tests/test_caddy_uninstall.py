@@ -771,3 +771,207 @@ report_unfinished_uninstall
     repair = result.stdout.index("sudo dpkg --configure -a")
     rerun = result.stdout.index("sudo bash uninstall.sh --yes --remove-caddy")
     assert repair < rerun
+
+
+@pytest.mark.parametrize("kind", [
+    "uninstall", "Caddyfile-publish", "Caddyfile", "Caddyfile-base",
+    "proxy", "validation", "global",
+])
+def test_abandoned_temp_files_removed(kind: str) -> None:
+    result = _run_shell(f'''
+CADDY_CONFIG_PATH="$TEST_ROOT/Caddyfile"
+path="$TEST_ROOT/.simple-network-dashboard-{kind}.Ab12Cd"
+touch "$path"
+remove_abandoned_caddy_temp_files
+[ ! -e "$path" ]
+printf 'expected path: %s\\n' "$path"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    deletion, expected = result.stdout.splitlines()
+    assert expected.removeprefix("expected path: ") in deletion
+
+
+@pytest.mark.parametrize("kind", ["uninstall-backup", "Caddyfile-backup", "proxy-backup"])
+def test_backups_survive_temp_cleanup(kind: str) -> None:
+    result = _run_shell(f'''
+CADDY_CONFIG_PATH="$TEST_ROOT/Caddyfile"
+path="$TEST_ROOT/.simple-network-dashboard-{kind}.Ab12Cd"
+printf 'saved configuration' > "$path"
+remove_abandoned_caddy_temp_files
+[ "$(cat "$path")" = 'saved configuration' ]
+# The listing must use the same folder even if Caddy was inspected again.
+CADDY_CONFIG_PATH="$TEST_ROOT/other/Caddyfile"
+report_kept_caddy_backups
+printf 'expected path: %s\\n' "$path"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    heading, path, expected = result.stdout.splitlines()
+    assert "interrupted or failed run" in heading
+    assert "deleted if" in heading
+    assert path.strip() == expected.removeprefix("expected path: ")
+
+
+def test_lookalike_names_survive_temp_cleanup() -> None:
+    result = _run_shell(r'''
+CADDY_CONFIG_PATH="$TEST_ROOT/Caddyfile"
+names=(.simple-network-dashboard-uninstall.Ab12C
+       .simple-network-dashboard-uninstall.Ab12Cd7
+       .simple-network-dashboard-uninstall.Ab12-d
+       .simple-network-dashboard-unknown.Ab12Cd
+       simple-network-dashboard-uninstall.Ab12Cd
+       .simple-network-dashboard-uninstall.Ab12Cd.extra
+       .simple-network-dashboard-Uninstall.Ab12Cd
+       .simple-network-dashboard-uninstall.Ab12Cé)
+for name in "${names[@]}"; do touch "$TEST_ROOT/$name"; done
+mkdir "$TEST_ROOT/nested"
+touch "$TEST_ROOT/nested/.simple-network-dashboard-uninstall.Ab12Cd"
+shopt -s failglob nocasematch
+options_before=$(shopt -p || true)
+remove_abandoned_caddy_temp_files
+[ "$(shopt -p || true)" = "$options_before" ]
+for name in "${names[@]}"; do [ -f "$TEST_ROOT/$name" ]; done
+[ -f "$TEST_ROOT/nested/.simple-network-dashboard-uninstall.Ab12Cd" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == ""
+
+
+def test_links_and_folders_survive_temp_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name == "nt":
+        monkeypatch.setenv("MSYS", "winsymlinks:lnk")
+    result = _run_shell(r'''
+CADDY_CONFIG_PATH="$TEST_ROOT/Caddyfile"
+target="$TEST_ROOT/target"
+link="$TEST_ROOT/.simple-network-dashboard-uninstall.Ab12Cd"
+folder="$TEST_ROOT/.simple-network-dashboard-proxy.Ab12Cd"
+touch "$target"
+mkdir "$folder"
+ln -s "$target" "$link" || exit 77
+[ -L "$link" ] || exit 77
+remove_abandoned_caddy_temp_files
+[ -L "$link" ]
+[ -f "$target" ]
+[ -d "$folder" ]
+''')
+    if os.name == "nt" and result.returncode == 77:
+        pytest.skip("Symbolic links unavailable in this Bash environment")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == ""
+
+
+def test_temp_cleanup_uses_real_caddyfile_folder() -> None:
+    result = _run_shell(r'''
+CADDY_CONFIG_PATH="$TEST_ROOT/real/Caddyfile"
+CADDY_CONFIG_DIR="$TEST_ROOT/default"
+name=.simple-network-dashboard-uninstall.Ab12Cd
+mkdir "$TEST_ROOT/real" "$CADDY_CONFIG_DIR"
+touch "$TEST_ROOT/real/$name" "$CADDY_CONFIG_DIR/$name"
+remove_abandoned_caddy_temp_files
+[ ! -e "$TEST_ROOT/real/$name" ]
+[ -f "$CADDY_CONFIG_DIR/$name" ]
+[ "$CADDY_TEMP_DIR" = "$TEST_ROOT/real" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "/real/.simple-network-dashboard-uninstall.Ab12Cd" in result.stdout
+    assert "/default/" not in result.stdout
+
+
+def test_temp_cleanup_falls_back_to_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_shell(r'''
+CADDY_CONFIG_PATH=""
+CADDY_CONFIG_DIR="$TEST_ROOT/default"
+name=.simple-network-dashboard-uninstall.Ab12Cd
+mkdir "$CADDY_CONFIG_DIR"
+touch "$CADDY_CONFIG_DIR/$name"
+remove_abandoned_caddy_temp_files
+[ ! -e "$CADDY_CONFIG_DIR/$name" ]
+[ "$CADDY_TEMP_DIR" = "$CADDY_CONFIG_DIR" ]
+CADDY_CONFIG_DIR="$TEST_ROOT/missing"
+remove_abandoned_caddy_temp_files > "$TEST_ROOT/output" 2>&1
+[ ! -s "$TEST_ROOT/output" ]
+[ -z "$CADDY_TEMP_DIR" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "/default/.simple-network-dashboard-uninstall.Ab12Cd" in result.stdout
+
+    result = _run_shell(r'''
+CADDY_CONFIG_PATH="relative/Caddyfile"
+CADDY_CONFIG_DIR="$TEST_ROOT/default"
+mkdir "$CADDY_CONFIG_DIR"
+path="$CADDY_CONFIG_DIR/.simple-network-dashboard-uninstall.Ab12Cd"
+touch "$path"
+remove_abandoned_caddy_temp_files
+[ -f "$path" ]
+[ -z "$CADDY_TEMP_DIR" ]
+CADDY_CONFIG_PATH=""
+find() { return 1; }
+remove_abandoned_caddy_temp_files
+[ -f "$path" ]
+[ -z "$CADDY_TEMP_DIR" ]
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert any("Warning:" in line and "relative" in line for line in result.stdout.splitlines())
+    assert any("Warning:" in line and "/default" in line for line in result.stdout.splitlines())
+
+    if os.name == "nt":
+        monkeypatch.setenv("MSYS", "winsymlinks:lnk")
+    result = _run_shell(r'''
+CADDY_CONFIG_PATH=""
+CADDY_CONFIG_DIR="$TEST_ROOT/link"
+mkdir "$TEST_ROOT/real"
+path="$TEST_ROOT/real/.simple-network-dashboard-uninstall.Ab12Cd"
+touch "$path"
+ln -s "$TEST_ROOT/real" "$CADDY_CONFIG_DIR" || exit 77
+[ -L "$CADDY_CONFIG_DIR" ] || exit 77
+remove_abandoned_caddy_temp_files
+[ -f "$path" ]
+[ -z "$CADDY_TEMP_DIR" ]
+''')
+    if os.name != "nt" or result.returncode != 77:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Warning:" in result.stdout
+        assert "/link" in result.stdout
+
+
+def test_failed_temp_delete_warns_and_continues() -> None:
+    result = _run_shell(r'''
+set -e
+CADDY_CONFIG_PATH="$TEST_ROOT/Caddyfile"
+first="$TEST_ROOT/.simple-network-dashboard-uninstall.Ab12Cd"
+second="$TEST_ROOT/.simple-network-dashboard-uninstall.Ef34Gh"
+touch "$first" "$second"
+failed=""
+rm() {
+    if [ -z "$failed" ]; then
+        failed="${@: -1}"
+        return 1
+    fi
+    command rm "$@"
+}
+remove_abandoned_caddy_temp_files
+[ -f "$failed" ]
+if [ "$failed" = "$first" ]; then
+    [ ! -e "$second" ]
+else
+    [ "$failed" = "$second" ]
+    [ ! -e "$first" ]
+fi
+printf 'failed path: %s\n' "$failed"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    warning, deletion, failed = result.stdout.splitlines()
+    assert "Warning:" in warning
+    assert failed.removeprefix("failed path: ") in warning
+    assert failed.removeprefix("failed path: ") not in deletion
+    assert "Removed abandoned Caddy temporary file:" in deletion
+
+
+def test_no_backups_prints_nothing() -> None:
+    result = _run_shell(r'''
+CADDY_TEMP_DIR="$TEST_ROOT"
+report_kept_caddy_backups
+CADDY_TEMP_DIR=""
+report_kept_caddy_backups
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout + result.stderr == ""
