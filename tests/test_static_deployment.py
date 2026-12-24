@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -176,10 +177,12 @@ test -f "$APP_DIR/{PACKAGE}/__main__.py"
 # Update rollback and readiness
 # ---------------------------------------------------------------------------
 
-_UPDATE_HARNESS = r'''
+_UPDATE_TEMP = r'''
 tmp=$(mktemp -d) || exit 78
 trap 'rm -rf -- "$tmp"' EXIT
+'''
 
+_UPDATE_HARNESS = r'''
 # Brief Windows file locks can block moves of freshly written folders.
 # The installer runs on Linux. Use PATH so test mv functions can override this.
 case "$OSTYPE" in
@@ -284,8 +287,13 @@ check_old_install_back() {
 '''.replace("@PACKAGE@", PACKAGE)
 
 
-def _run_update(body: str) -> subprocess.CompletedProcess[str]:
-    return _run_install(_UPDATE_HARNESS + body)
+def _run_update(body: str, tmp_path: Path | None = None) -> subprocess.CompletedProcess[str]:
+    if tmp_path is None:
+        return _run_install(_UPDATE_TEMP + _UPDATE_HARNESS + body)
+    setup = f"tmp={shlex.quote(tmp_path.as_posix())}\n" + r'''
+case "$OSTYPE" in msys*|cygwin*) tmp=$(cygpath -u "$tmp") || exit 78 ;; esac
+'''
+    return _run_install(setup + _UPDATE_HARNESS + body)
 
 
 _UPDATE_MOVE_STUB = r'''
@@ -381,7 +389,7 @@ check cmp -s -- "$ROLLBACK/files/unit" "$UNIT_DEST"
 check test "$(ls "$ROLLBACK/files")" = "$(printf 'reset-command\nunit')"
 check content_is "$ROLLBACK/port" 3005
 check grep -qx 'unit present' "$ROLLBACK/manifest"
-check grep -qx 'layout 2' "$ROLLBACK/manifest"
+check grep -qx 'layout 3' "$ROLLBACK/manifest"
 check grep -q -- "mkdir -m 0700 -- $ROLLBACK.discard\$" "$tmp/mkdir.log"
 '''.replace("@PACKAGE@", PACKAGE) + ('\ncheck test -L "$ROLLBACK/app/uninstall.sh"\n' if symlink else "")
     )
@@ -845,7 +853,7 @@ if (remove_discarded_rollback_folder && resume_leftover_rollback_folder && exit 
 @pytest.mark.parametrize(
     ("cut_off", "left_at"),
     [
-        ('printf() { if [ "$1" = "layout 2\\n" ]; then exit 77; fi; builtin printf "$@"; }', "$ROLLBACK.discard"),
+        ('printf() { if [ "$1" = "layout 3\\n" ]; then exit 77; fi; builtin printf "$@"; }', "$ROLLBACK.discard"),
         ('mv() { if [ "${@: -1}" = "$ROLLBACK" ]; then exit 77; fi; command mv "$@"; }', "$ROLLBACK.discard"),
         ('mv() { if [ "${@: -1}" = "$ROLLBACK/app" ]; then exit 77; fi; command mv "$@"; }', "$ROLLBACK"),
     ],
@@ -1346,6 +1354,49 @@ check grep -qx landed "$tmp/late.log"
     assert "Error: could not remove temporary Caddy rollback files." in result.stdout
 
 
+@pytest.mark.parametrize("removable", [True, False], ids=["removed", "removal-fails"])
+def test_landed_flush_failure_respects_marker_removal(tmp_path: Path, removable: bool) -> None:
+    result = _run_update(_LATE_STUBS + _main_tail() + f"removable={str(removable).lower()}\n" + r'''
+run_update
+check test "$rc" -eq 0
+cp -R -- "$APP_DIR" "$tmp/live-copy"
+cp -R -- "$ROLLBACK/app" "$tmp/saved-copy"
+cp -- "$UNIT_DEST" "$tmp/unit-copy"
+: > "$tmp/systemctl.log"
+flush_filesystem() {
+  if [ "$*" = "$ROLLBACK/landed" ]; then
+    check test -f "$ROLLBACK/landed"
+    return 1
+  fi
+}
+rm() {
+  if [ "${@: -1}" = "$ROLLBACK/landed" ] && [ "$removable" = false ]; then return 1; fi
+  command rm "$@"
+}
+mv() {
+  if [ "${@: -2:1}" = "$ROLLBACK/app" ]; then check test ! -e "$ROLLBACK/landed"; fi
+  command mv "$@"
+}
+if (main_tail); then rc=0; else rc=$?; fi
+check test "$rc" -eq 1
+if [ "$removable" = true ]; then
+  check_old_install_back
+  check test ! -e "$ROLLBACK"
+else
+  check diff -r -- "$tmp/live-copy" "$APP_DIR"
+  check diff -r -- "$tmp/saved-copy" "$ROLLBACK/app"
+  check cmp -- "$tmp/unit-copy" "$UNIT_DEST"
+  check test -f "$ROLLBACK/landed"
+  check test ! -e "$ROLLBACK/restoring"
+  check test ! -s "$tmp/systemctl.log"
+  check_not grep -Eq '^(ufw-undo|caddy-rollback)$' "$tmp/late.log"
+fi
+''', tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    if not removable:
+        assert "installed and running but could not be confirmed on disk" in result.stdout
+
+
 def test_main_flow_orders_publication_and_cleanup_after_the_update() -> None:
     installer = _installer_text()
 
@@ -1669,6 +1720,97 @@ check test ! -e "$ROLLBACK"
 """)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "The previous version is restored; the service was left stopped, as it was before." in result.stdout
+
+
+@pytest.mark.parametrize("state", ["partial-app", "restoring", "landed", "unused"])
+def test_resume_layout_two_preserves_the_installed_application(tmp_path: Path, state: str) -> None:
+    result = _run_update(_MAIN_PREFLIGHT_STUBS + f"state={state}\n" + r'''
+UNINSTALL_MARKER="$tmp/uninstalling"
+verify_reset_command_destination() { exit 10; }
+mkdir -p "$ROLLBACK/files"
+printf 'layout 2\n' > "$ROLLBACK/manifest"
+printf '%s' "$OLD_UNIT" > "$ROLLBACK/files/unit"
+case "$state" in
+  partial-app|landed)
+    mkdir "$ROLLBACK/app"
+    printf partial > "$ROLLBACK/app/requirements.txt"
+    touch "$ROLLBACK/ready"
+    if [ "$state" = landed ]; then touch "$ROLLBACK/landed"; fi
+    ;;
+  restoring) touch "$ROLLBACK/restoring" ;;
+esac
+cp -R -- "$ROLLBACK" "$tmp/saved-copy"
+cp -R -- "$APP_DIR" "$tmp/live-copy"
+cp -- "$UNIT_DEST" "$tmp/unit-copy"
+if (main); then rc=0; else rc=$?; fi
+check diff -r -- "$tmp/live-copy" "$APP_DIR"
+check cmp -- "$tmp/unit-copy" "$UNIT_DEST"
+check test ! -s "$tmp/systemctl.log"
+case "$state" in
+  partial-app|restoring)
+    check diff -r -- "$tmp/saved-copy" "$ROLLBACK"
+    check test "$rc" -eq 1
+    ;;
+  landed|unused)
+    check test ! -e "$ROLLBACK"
+    check test "$rc" -eq 10
+    ;;
+esac
+''', tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    if state in {"partial-app", "restoring"}:
+        assert ".rollback" in result.stdout
+        assert "Nothing was changed." in result.stdout
+        assert 'sudo mv -T -- "' in result.stdout
+        assert "v1.10.0 installer" in result.stdout
+
+
+def test_resume_layout_three_restores_saved_application(tmp_path: Path) -> None:
+    result = _run_update(r'''
+run_update
+check test "$rc" -eq 0
+check grep -qx 'layout 3' "$ROLLBACK/manifest"
+check test -d "$ROLLBACK/app"
+check test ! -e "$ROLLBACK/landed"
+if (resume_leftover_rollback_folder; exit 10); then rc=0; else rc=$?; fi
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+''', tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_restoring_marker_flush_failure_still_puts_the_previous_version_back(tmp_path: Path) -> None:
+    result = _run_update(r'''
+run_update
+check test "$rc" -eq 0
+flush_filesystem() {
+  if [ "$*" = "$ROLLBACK/restoring" ]; then
+    check test -f "$ROLLBACK/restoring"
+    check test -d "$ROLLBACK/app"
+    printf flushed > "$tmp/marker-flush"
+    return 1
+  fi
+}
+restore_previous_installation || true
+check content_is "$tmp/marker-flush" flushed
+check_old_install_back
+''', tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Warning: could not flush the recovery marker to disk." in result.stdout
+
+
+def test_recovery_keeps_the_saved_files_when_nothing_can_be_flushed(tmp_path: Path) -> None:
+    result = _run_update(r'''
+run_update
+check test "$rc" -eq 0
+flush_filesystem() { return 1; }
+check_not restore_previous_installation
+check_old_install_back
+check test -f "$ROLLBACK/restoring"
+check test -f "$ROLLBACK/files/unit"
+''', tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_resume_landed_discards_saved_copy_and_continues() -> None:
