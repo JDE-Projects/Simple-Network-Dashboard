@@ -253,10 +253,11 @@ def _marker(stage: str, missing: list[str], snmp_copy: bytes | None = None) -> N
 
 
 class MarkerRemovalError(OSError):
-    """The marker is gone, but its removal is not confirmed on disk.
+    """Neither the marker's removal nor its write-back is confirmed on disk.
 
-    After a power cut the old marker can reappear, so saves must stay blocked
-    until a restart runs startup recovery.
+    The marker can be missing or visible now, and either way can differ after
+    a power cut, so saves must stay blocked until a restart runs startup
+    recovery.
     """
 
 
@@ -388,14 +389,15 @@ def apply(data: dict, store) -> str:
         _log(f"RESTORE FAILED: {type(error).__name__}")
         try:
             if live_writes_started:
-                if not Path(RESTORE_MARKER_FILE).exists():
+                if isinstance(error, MarkerRemovalError) or not Path(RESTORE_MARKER_FILE).exists():
                     # The marker's removal was not confirmed and its write-back
-                    # failed. Rolling back without a marker could leave a mix
-                    # of restored and previous files that startup recovery
-                    # cannot see, so put the marker back first. If that fails,
-                    # leave the fully restored files in place: either they
-                    # stay, or the old marker reappears and startup recovery
-                    # puts every previous file back.
+                    # failed. The marker can be visible yet not confirmed on
+                    # disk, so its presence proves nothing. Rolling back then
+                    # could leave a mix of restored and previous files that
+                    # startup recovery cannot see after a power cut, so write
+                    # the marker again first. If that fails, leave the fully
+                    # restored files in place: either they stay, or startup
+                    # recovery finds a marker and puts every previous file back.
                     try:
                         _marker("ready", missing, originals[Path(SNMP_CREDENTIALS_FILE).name])
                     except Exception as marker_error:  # noqa: BLE001 - no marker means no rollback
@@ -423,7 +425,8 @@ def recover_interrupted() -> bool:
     """Restore the verified previous files before any startup data loads."""
     try:
         try:
-            record = json.loads(Path(RESTORE_MARKER_FILE).read_text(encoding="utf-8"))
+            marker_contents = Path(RESTORE_MARKER_FILE).read_bytes()
+            record = json.loads(marker_contents.decode("utf-8"))
         except FileNotFoundError:
             pass
         else:
@@ -445,6 +448,10 @@ def recover_interrupted() -> bool:
                         snapshot = Path(PRE_RESTORE_DIR) / name
                         with snapshot.open("rb"):
                             originals[name] = snapshot
+                # A visible marker may not be confirmed on disk. Write it again
+                # before undoing anything, so a power cut part way through
+                # still leaves a marker for the next start.
+                persistence._write_private_payload(RESTORE_MARKER_FILE, marker_contents)
                 _restore_originals(originals)
             elif stage != "copying":
                 raise ValueError("Invalid restore marker")

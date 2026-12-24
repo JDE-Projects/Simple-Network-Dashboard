@@ -1204,6 +1204,61 @@ def test_unconfirmed_marker_removal_then_failed_rollback_recovers(client, storag
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("failed_flushes", [2, 3])
+def test_visible_unconfirmed_marker_is_rewritten_before_rollback(
+    client, storage, monkeypatch, original_files, failed_flushes,
+):
+    """The marker's removal flush fails, then so does the flush after its write-back is renamed into place."""
+    marker = storage / "restore-in-progress"
+    actual_fsync = persistence._fsync_data_directory
+    actual_write = persistence._write_private_payload
+    state = {"marker_seen": False, "removed": False, "failures": 0}
+    events = []
+
+    def fail_fsync(*args, **kwargs):
+        if marker.exists():
+            state["marker_seen"] = True
+        elif state["marker_seen"]:
+            state["removed"] = True
+        if state["removed"] and state["failures"] < failed_flushes:
+            state["failures"] += 1
+            events.append(("flush failed", marker.exists()))
+            raise OSError("test fsync failure")
+        return actual_fsync(*args, **kwargs)
+
+    def record_writes(path, contents, *args, **kwargs):
+        result = actual_write(path, contents, *args, **kwargs)
+        if state["removed"]:
+            events.append(("written", Path(path).name))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "_fsync_data_directory", fail_fsync)
+        patch.setattr(persistence, "_write_private_payload", record_writes)
+        response = _restore(client, "apply", _backup())
+    assert response.status_code == 500
+    assert response.json() == {"ok": False, "error": RECOVERY_FAILED_MESSAGE}
+    # The second failure happens with the marker already visible.
+    assert events[:2] == [("flush failed", False), ("flush failed", True)]
+    if failed_flushes == 2:
+        # The marker is confirmed on disk before any previous file is put back.
+        assert events[2] == ("written", marker.name)
+        assert ("written", "devices.json") in events[3:]
+        assert not marker.exists()
+    else:
+        # The marker never reached the disk, so nothing is undone.
+        assert events[2:] == [("flush failed", True)]
+        restored = _saved([_device()])
+        assert json.loads((storage / "devices.json").read_bytes()) == restored
+        assert json.loads((storage / "devices.json.bak").read_bytes()) == restored
+        assert json.loads((storage / "settings.json").read_bytes()) == {"auto_update_check": False}
+        assert marker.exists()
+    assert post_device(client).status_code == 503
+    assert backup.recover_interrupted() is True
+    assert {path: path.read_bytes() for path in original_files} == original_files
+    assert not marker.exists()
+
+
 def _logout_and_login(client):
     old_token = client.cookies[main.SESSION_COOKIE_NAME]
     response = client.post("/api/auth/logout", headers=_csrf_headers(client))
@@ -1391,6 +1446,32 @@ def test_startup_recovery_keeps_copy_when_marker_removal_fails(storage, legacy_m
     assert marker.exists()
     assert copy_path.read_bytes() == snmp
     assert (storage / "snmp-credentials.json").read_bytes() == snmp
+
+
+def test_startup_recovery_confirms_marker_before_undoing(storage, legacy_marker, monkeypatch):
+    marker, _, snmp = legacy_marker
+    contents = marker.read_bytes()
+    live = storage / "snmp-credentials.json"
+    actual_fsync = persistence._fsync_data_directory
+    observed = []
+
+    def observe_fsync(*args, **kwargs):
+        observed.append((marker.exists(), live.read_bytes()))
+        if len(observed) == 1:
+            raise OSError("test fsync failure")
+        return actual_fsync(*args, **kwargs)
+
+    monkeypatch.setattr(persistence, "_fsync_data_directory", observe_fsync)
+    # The marker cannot be confirmed on disk, so nothing is undone.
+    assert backup.recover_interrupted() is False
+    assert observed == [(True, b"new contents")]
+    assert marker.read_bytes() == contents
+    assert live.read_bytes() == b"new contents"
+    # The next start confirms the marker first, then puts the previous data back.
+    assert backup.recover_interrupted() is True
+    assert observed[1] == (True, b"new contents")
+    assert live.read_bytes() == snmp
+    assert not marker.exists()
 
 
 def test_startup_without_marker_removes_leftover_copy(storage, monkeypatch):
