@@ -894,7 +894,7 @@ async def check_restore(request: Request):
 
 @app.post("/api/restore/apply")
 async def apply_restore(request: Request):
-    global _restoring, _restarting, _restore_recovery_failed
+    global _restoring
     try:
         data = backup.validate(await request.body(), DeviceIn)
     except BackupError as error:
@@ -913,6 +913,14 @@ async def apply_restore(request: Request):
     if error:
         return JSONResponse({"ok": False, "error": error}, status_code=409)
     _restoring = True
+    # The restore runs as its own task so that a cancelled request cannot lift
+    # the block on saves while the worker thread is still replacing files.
+    return await asyncio.shield(asyncio.create_task(_run_restore(data)))
+
+
+async def _run_restore(data: dict):
+    """Replace the saved files on a worker thread, then lift the block on saves."""
+    global _restoring, _restarting, _restore_recovery_failed
     result = None
     try:
         try:
@@ -924,7 +932,7 @@ async def apply_restore(request: Request):
         async with _snmp_store.lock:
             if not _snmp_store.available:
                 return JSONResponse({"ok": False, "error": snmp_credentials.STORAGE_ERROR}, status_code=409)
-            result = backup.apply(data, _snmp_store)
+            result = await asyncio.to_thread(backup.apply, data, _snmp_store)
             applied = result == backup.APPLIED
             if applied:
                 _restarting = True

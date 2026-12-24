@@ -5,6 +5,7 @@ import base64
 import copy
 import errno
 import json
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -709,6 +710,76 @@ def test_apply_waits_for_inflight_snmp_save(client, storage, monkeypatch):
         copied = json.loads((storage / "pre-restore" / "devices.json").read_bytes())
         assert copied == _saved(saved.json()["devices"])
         assert json.loads((storage / "devices.json").read_bytes()) == _saved(_backup()["devices"])
+
+    client.portal.call(exercise)
+
+
+@asynccontextmanager
+async def _held_restore_copy(monkeypatch):
+    """Pause the restore's file work, as a copy of huge saved files would."""
+    entered = threading.Event()
+    release = threading.Event()
+    actual_copy = backup._copy_originals
+
+    def slow_copy(originals):
+        entered.set()
+        # Bounded, so file work on the event loop fails the test, not hangs it.
+        release.wait(5)
+        actual_copy(originals)
+
+    monkeypatch.setattr(backup, "_copy_originals", slow_copy)
+    try:
+        yield entered, release
+    finally:
+        release.set()
+
+
+def test_dashboard_answers_while_restore_copies_files(client, storage, monkeypatch):
+    assert post_device(client).json()["ok"]
+    before = (storage / "devices.json").read_bytes()
+    monkeypatch.setattr(main, "_shutdown_handler", lambda: None)
+
+    async def exercise():
+        async with _held_restore_copy(monkeypatch) as (entered, release):
+            apply = asyncio.create_task(asyncio.to_thread(_restore, client, "apply", _backup()))
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert (await asyncio.to_thread(client.get, "/api/devices")).status_code == 200
+            late_save = await asyncio.to_thread(post_device, client, name="Late write")
+            assert late_save.status_code == 503
+            assert (await asyncio.to_thread(client.get, "/api/backup")).status_code == 503
+            assert (await asyncio.to_thread(_restore, client, "apply", _backup())).status_code == 409
+            restart = await asyncio.to_thread(client.post, "/api/restart", headers=_csrf_headers(client))
+            assert restart.status_code == 409
+            assert not release.is_set() and not apply.done()
+            assert (storage / "devices.json").read_bytes() == before
+            release.set()
+            assert (await apply).status_code == 200
+        assert json.loads((storage / "devices.json").read_bytes()) == _saved(_backup()["devices"])
+        assert main._restarting and not main._restoring
+
+    client.portal.call(exercise)
+
+
+def test_cancelled_restore_request_keeps_saves_blocked(client, storage, monkeypatch):
+    class RestoreRequest:
+        async def body(self):
+            return json.dumps(_backup()).encode()
+
+    async def exercise():
+        async with _held_restore_copy(monkeypatch) as (entered, release):
+            request = asyncio.create_task(main.apply_restore(RestoreRequest()))
+            assert await asyncio.to_thread(entered.wait, 5)
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            assert request.cancelled()
+            assert main._restoring
+            assert (await asyncio.to_thread(post_device, client)).status_code == 503
+            release.set()
+            async with asyncio.timeout(5):
+                while main._restoring:
+                    await asyncio.sleep(0.01)
+        assert json.loads((storage / "devices.json").read_bytes()) == _saved(_backup()["devices"])
+        assert main._restarting
 
     client.portal.call(exercise)
 
