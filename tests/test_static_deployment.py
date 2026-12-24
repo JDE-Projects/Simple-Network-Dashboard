@@ -382,7 +382,7 @@ check test "$(ls "$ROLLBACK/files")" = "$(printf 'reset-command\nunit')"
 check content_is "$ROLLBACK/port" 3005
 check grep -qx 'unit present' "$ROLLBACK/manifest"
 check grep -qx 'layout 2' "$ROLLBACK/manifest"
-check grep -q -- "mkdir -m 0700 -- $ROLLBACK\$" "$tmp/mkdir.log"
+check grep -q -- "mkdir -m 0700 -- $ROLLBACK.discard\$" "$tmp/mkdir.log"
 '''.replace("@PACKAGE@", PACKAGE) + ('\ncheck test -L "$ROLLBACK/app/uninstall.sh"\n' if symlink else "")
     )
 
@@ -787,13 +787,157 @@ check test ! -e "$tmp/systemctl.log"
     assert result.returncode == 0, result.stderr
     assert "a previous update did not finish" in result.stdout
     assert "saved" in result.stdout
-    assert "sudo mv -T --" in result.stdout
+    assert "Do not delete it" in result.stdout
+    assert "sudo rm" not in result.stdout
 
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     main_body = installer[installer.index("\nmain() {"):]
     leftover = main_body.index("if ! resume_leftover_rollback_folder; then")
     assert leftover < main_body.index("if ! preflight_https; then")
     assert leftover < main_body.index('systemctl stop "$SERVICE_NAME"')
+
+
+@pytest.mark.parametrize(
+    ("package_state", "saved", "complete"),
+    [
+        ("present", ("venv", "simple_network_dashboard"), True),
+        ("absent", ("venv",), True),
+        ("present", ("venv",), False),
+        ("present", ("simple_network_dashboard",), False),
+        ("present", (), False),
+    ],
+    ids=["both", "flat-layout", "package-put-back", "venv-not-moved", "nothing-moved"],
+)
+def test_older_folder_prints_restore_commands_only_when_complete(
+    package_state: str, saved: tuple[str, ...], complete: bool
+) -> None:
+    folders = "\n".join(
+        f'command mkdir "$ROLLBACK/{name}"\nprintf saved > "$ROLLBACK/{name}/marker"' for name in saved
+    )
+    checks = "\n".join(f'check content_is "$ROLLBACK/{name}/marker" saved' for name in saved)
+    result = _run_update(
+        f'''
+command mkdir "$ROLLBACK"
+printf 'package {package_state}\\n' > "$ROLLBACK/manifest"
+{folders}
+if resume_leftover_rollback_folder; then exit 10; fi
+{checks}
+check test -f "$ROLLBACK/manifest"
+check content_is "$APP_DIR/venv/marker" old-venv
+check content_is "$APP_DIR/{PACKAGE}/old.py" old-package
+check test ! -e "$tmp/systemctl.log"
+'''
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("sudo rm" in result.stdout) is complete
+    assert ("Do not delete it" in result.stdout) is not complete
+
+
+# Runs the installer's leftover checks after a cut-off. Exit 10 means they
+# returned to the install instead of refusing or restoring.
+_RUN_LEFTOVER_CHECKS = r'''
+: > "$tmp/systemctl.log"
+if (remove_discarded_rollback_folder && resume_leftover_rollback_folder && exit 10); then rc=0; else rc=$?; fi
+'''
+
+
+@pytest.mark.parametrize(
+    ("cut_off", "left_at"),
+    [
+        ('printf() { if [ "$1" = "layout 2\\n" ]; then exit 77; fi; builtin printf "$@"; }', "$ROLLBACK.discard"),
+        ('mv() { if [ "${@: -1}" = "$ROLLBACK" ]; then exit 77; fi; command mv "$@"; }', "$ROLLBACK.discard"),
+        ('mv() { if [ "${@: -1}" = "$ROLLBACK/app" ]; then exit 77; fi; command mv "$@"; }', "$ROLLBACK"),
+    ],
+    ids=["before-layout-line", "before-rename", "after-rename"],
+)
+def test_cut_off_before_the_application_move_does_not_block_the_next_run(cut_off: str, left_at: str) -> None:
+    result = _run_update(cut_off + r'''
+if (create_rollback_point); then cut_rc=0; else cut_rc=$?; fi
+unset -f printf mv
+check test "$cut_rc" -eq 77
+check test -d "@LEFT@"
+'''.replace("@LEFT@", left_at) + _RUN_LEFTOVER_CHECKS + r'''
+check test "$rc" -eq 10
+check test ! -e "$ROLLBACK"
+check test ! -e "$ROLLBACK.discard"
+check content_is "$APP_DIR/@PACKAGE@/old.py" old-package
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -s "$tmp/systemctl.log"
+'''.replace("@PACKAGE@", PACKAGE))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cut_off_after_the_application_move_restores_the_old_version() -> None:
+    result = _run_update(r'''
+sync() { if [ -d "$ROLLBACK/app" ]; then exit 77; fi; }
+if (create_rollback_point); then cut_rc=0; else cut_rc=$?; fi
+unset -f sync
+check test "$cut_rc" -eq 77
+check test ! -e "$APP_DIR"
+''' + _RUN_LEFTOVER_CHECKS + r'''
+check test "$rc" -eq 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "The previous version was put back after an unfinished update" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        'sync() { case "$*" in *.discard) return 1 ;; esac; }',
+        'mv() { if [ "${@: -1}" = "$ROLLBACK" ]; then return 1; fi; command mv "$@"; }',
+        'sync() { case "$*" in *.rollback) return 1 ;; esac; }',
+    ],
+    ids=["first-flush", "rename", "flush-after-rename"],
+)
+def test_failure_before_the_application_move_leaves_it_in_place(failure: str) -> None:
+    result = _run_update(failure + r'''
+run_update
+check test "$rc" -ne 0
+check content_is "$APP_DIR/@PACKAGE@/old.py" old-package
+check content_is "$APP_DIR/venv/marker" old-venv
+check test ! -e "$ROLLBACK"
+check test ! -e "$ROLLBACK.discard"
+check content_is "$tmp/systemctl.log" "systemctl start $SERVICE_NAME"
+'''.replace("@PACKAGE@", PACKAGE))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Nothing was changed." in result.stdout
+    assert "The dashboard service was started again." in result.stdout
+
+
+def test_failed_flush_after_the_application_move_restores_the_old_version() -> None:
+    result = _run_update(r'''
+sync() { if [ "$1" = -f ] && [ -d "$ROLLBACK/app" ]; then return 1; fi; }
+run_update
+check test "$rc" -ne 0
+check_old_install_back
+check test ! -e "$ROLLBACK"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the move of the old application could not be flushed to disk" in result.stdout
+
+
+def test_rollback_point_is_flushed_around_the_rename_and_the_move() -> None:
+    result = _run_update(r'''
+sync() { echo "sync $*" >> "$tmp/order.log"; }
+mv() { echo "mv ${*: -2}" >> "$tmp/order.log"; command mv "$@"; }
+create_rollback_point
+unset -f sync mv
+check content_is "$tmp/order.log" "sync -f -- $ROLLBACK.discard
+mv $ROLLBACK.discard $ROLLBACK
+sync -f -- $ROLLBACK
+mv $APP_DIR $ROLLBACK/app
+sync -f -- $ROLLBACK"
+''')
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_low_disk_space_refuses_before_stopping_service() -> None:

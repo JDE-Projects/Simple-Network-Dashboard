@@ -1705,8 +1705,9 @@ rollback_dir_path() {
     printf '%s\n' "${APP_DIR}.rollback"
 }
 
-# A saved copy is renamed here before it is deleted. Nothing is ever restored
-# from this path, so a delete that is cut off partway is harmless.
+# A saved copy is built here before it is renamed into place, and renamed back
+# here before it is deleted. Nothing is ever restored from this path, so a
+# build or delete that is cut off partway is harmless.
 discarded_rollback_dir_path() {
     printf '%s\n' "${APP_DIR}.rollback.discard"
 }
@@ -1767,8 +1768,26 @@ print_rollback_restore_help() {
     echo "  sudo rm -r -- \"$rollback_dir\""
 }
 
-# Runs before anything is changed. A folder left by an unfinished update holds
-# the only copy of the previous version, so it is never overwritten or deleted.
+# True when an older installer's folder holds everything it moved out of the
+# application folder. It moved the Python environment last, and its restore put
+# the package back first, so both have to be checked.
+legacy_rollback_folder_is_complete() {
+    local rollback_dir="$1" name
+
+    for name in venv simple_network_dashboard; do
+        if [ -L "$rollback_dir/$name" ]; then
+            return 1
+        fi
+    done
+    [ -d "$rollback_dir/venv" ] || return 1
+    [ -d "$rollback_dir/simple_network_dashboard" ] \
+        || grep -qx 'package absent' "$rollback_dir/manifest" 2>/dev/null
+}
+
+# Runs before anything is changed. The folder may hold the only copy of the
+# previous version, so it is never overwritten or deleted. The restore commands
+# delete installed files, so they are printed only when the folder holds what
+# replaces them.
 refuse_legacy_rollback_folder() {
     local rollback_dir
 
@@ -1776,7 +1795,7 @@ refuse_legacy_rollback_folder() {
     if [ ! -e "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
         return 0
     fi
-    echo "Error: a previous update did not finish. Its saved copy of the old version is still at:"
+    echo "Error: a previous update did not finish. The folder it used to save the old version is still at:"
     echo "  $rollback_dir"
     echo "Nothing was changed, and the installer will not overwrite or delete that folder."
     if [ -d "$rollback_dir" ] && [ ! -L "$rollback_dir" ]; then
@@ -1785,7 +1804,13 @@ refuse_legacy_rollback_folder() {
     else
         echo "It is not a normal folder. Inspect it with: ls -la -- \"$rollback_dir\""
     fi
-    print_rollback_restore_help "$rollback_dir"
+    if legacy_rollback_folder_is_complete "$rollback_dir"; then
+        print_rollback_restore_help "$rollback_dir"
+    else
+        echo "It does not hold a complete copy of the old version that this installer recognizes."
+        echo "Do not delete it or $APP_DIR until you know which one holds the working version."
+        echo "Next step: compare them with: sudo ls -la -- \"$rollback_dir\" \"$APP_DIR\""
+    fi
     return 1
 }
 
@@ -2002,17 +2027,28 @@ read_unit_backend_port() {
     printf '%s\n' "${port:-3000}"
 }
 
-# Before the directory move the saved copies can simply be discarded.
+# Before the directory move the saved copies can simply be discarded, whether
+# or not the folder was already renamed into place.
 abandon_rollback_point_build() {
-    local rollback_dir="$1"
-    if ! discard_rollback_folder; then
-        echo "Error: could not remove the unfinished rollback folder $rollback_dir."
+    local build_dir
+
+    build_dir=$(discarded_rollback_dir_path)
+    if ! discard_rollback_folder || ! remove_checked_directory "$build_dir"; then
+        echo "Error: could not remove the unfinished rollback folder."
+        echo "Next step: fix the problem above and run the installer again."
     fi
     return 1
 }
 
+# Flush the filesystem holding a path. Plain sync cannot report a write error.
+flush_filesystem() {
+    sync -f -- "$1"
+}
+
+# Build the saved copy at the discard path, which every run clears and nothing is
+# restored from, and rename it to the recovery path only once it is complete.
 create_rollback_point() {
-    local rollback_dir key source_path port app_device rollback_device
+    local rollback_dir build_dir key source_path port app_device rollback_device
 
     ROLLBACK_ACTIVE=false
     if [ -z "${APP_DIR:-}" ] || [ "$APP_DIR" = "/" ]; then
@@ -2024,64 +2060,89 @@ create_rollback_point() {
         echo "Error: $rollback_dir already exists. Nothing was changed."
         return 1
     fi
-    if ! mkdir -m 0700 -- "$rollback_dir"; then
-        echo "Error: could not create the rollback folder $rollback_dir. Nothing was changed."
+    build_dir=$(discarded_rollback_dir_path)
+    if ! remove_checked_directory "$build_dir"; then
+        echo "Error: could not clear $build_dir. Nothing was changed."
         return 1
     fi
-    if ! chown root:root -- "$rollback_dir" || ! chmod 00700 -- "$rollback_dir" \
-        || ! mkdir -m 0700 -- "$rollback_dir/files"; then
-        echo "Error: could not secure the rollback folder $rollback_dir."
-        abandon_rollback_point_build "$rollback_dir"
+    if ! mkdir -m 0700 -- "$build_dir"; then
+        echo "Error: could not create the rollback folder $build_dir. Nothing was changed."
+        return 1
+    fi
+    if ! chown root:root -- "$build_dir" || ! chmod 00700 -- "$build_dir" \
+        || ! mkdir -m 0700 -- "$build_dir/files"; then
+        echo "Error: could not secure the rollback folder $build_dir."
+        abandon_rollback_point_build
         return 1
     fi
 
     if ! app_device=$(stat -c %d "$APP_DIR") \
-        || ! rollback_device=$(stat -c %d "$rollback_dir") \
+        || ! rollback_device=$(stat -c %d "$build_dir") \
         || [ "$app_device" != "$rollback_device" ]; then
         echo "Error: could not confirm the installed application and rollback folder are on the same filesystem. Nothing was changed."
-        abandon_rollback_point_build "$rollback_dir"
+        abandon_rollback_point_build
         return 1
     fi
 
-    : > "$rollback_dir/manifest" || { abandon_rollback_point_build "$rollback_dir"; return 1; }
+    : > "$build_dir/manifest" || { abandon_rollback_point_build; return 1; }
     for key in reset-command unit; do
-        source_path=$(rollback_small_file_path "$key") || { abandon_rollback_point_build "$rollback_dir"; return 1; }
+        source_path=$(rollback_small_file_path "$key") || { abandon_rollback_point_build; return 1; }
         if [ -L "$source_path" ] || { [ -e "$source_path" ] && [ ! -f "$source_path" ]; }; then
             echo "Error: $source_path is not a regular file. Nothing was changed."
-            abandon_rollback_point_build "$rollback_dir"
+            abandon_rollback_point_build
             return 1
         fi
         if [ -e "$source_path" ]; then
-            if ! cp -p -- "$source_path" "$rollback_dir/files/$key" \
-                || ! cmp -s -- "$source_path" "$rollback_dir/files/$key" \
-                || ! printf '%s present\n' "$key" >> "$rollback_dir/manifest"; then
+            if ! cp -p -- "$source_path" "$build_dir/files/$key" \
+                || ! cmp -s -- "$source_path" "$build_dir/files/$key" \
+                || ! printf '%s present\n' "$key" >> "$build_dir/manifest"; then
                 echo "Error: could not save a verified copy of $source_path. Nothing was changed."
-                abandon_rollback_point_build "$rollback_dir"
+                abandon_rollback_point_build
                 return 1
             fi
-        elif ! printf '%s absent\n' "$key" >> "$rollback_dir/manifest"; then
+        elif ! printf '%s absent\n' "$key" >> "$build_dir/manifest"; then
             echo "Error: could not write the rollback manifest. Nothing was changed."
-            abandon_rollback_point_build "$rollback_dir"
+            abandon_rollback_point_build
             return 1
         fi
     done
 
-    if ! port=$(read_unit_backend_port) || ! printf '%s\n' "$port" > "$rollback_dir/port"; then
+    if ! port=$(read_unit_backend_port) || ! printf '%s\n' "$port" > "$build_dir/port"; then
         echo "Error: could not record the current backend port. Nothing was changed."
-        abandon_rollback_point_build "$rollback_dir"
+        abandon_rollback_point_build
         return 1
     fi
-    if ! printf 'layout 2\n' >> "$rollback_dir/manifest" || ! touch "$rollback_dir/ready"; then
+    if ! printf 'layout 2\n' >> "$build_dir/manifest" || ! touch "$build_dir/ready"; then
         echo "Error: could not finish the rollback point."
-        abandon_rollback_point_build "$rollback_dir"
+        abandon_rollback_point_build
+        return 1
+    fi
+    # The folder is flushed before it is renamed, so a power cut cannot leave
+    # an empty manifest at the recovery path. The rename is flushed before the
+    # application moves in.
+    if ! flush_filesystem "$build_dir"; then
+        echo "Error: could not flush the rollback folder to disk. Nothing was changed."
+        abandon_rollback_point_build
+        return 1
+    fi
+    if ! mv -T -- "$build_dir" "$rollback_dir" || ! flush_filesystem "$rollback_dir"; then
+        echo "Error: could not put the finished rollback folder in place. Nothing was changed."
+        abandon_rollback_point_build
         return 1
     fi
     if ! mv -T -- "$APP_DIR" "$rollback_dir/app"; then
         echo "Error: could not move the installed application into the rollback folder."
-        abandon_rollback_point_build "$rollback_dir"
+        abandon_rollback_point_build
         return 1
     fi
     ROLLBACK_ACTIVE=true
+    # The service file and reset command can be on another filesystem, so the
+    # move has to be on disk before either is replaced.
+    if ! flush_filesystem "$rollback_dir"; then
+        FAILURE_CAUSE="the move of the old application could not be flushed to disk"
+        echo "Error: $FAILURE_CAUSE."
+        return 1
+    fi
     if ! mkdir -m 00755 -- "$APP_DIR" || ! chown root:root "$APP_DIR" || ! chmod 00755 "$APP_DIR"; then
         FAILURE_CAUSE="the new application directory could not be created"
         echo "Error: $FAILURE_CAUSE."
